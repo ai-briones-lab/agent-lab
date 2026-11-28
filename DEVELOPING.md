@@ -21,8 +21,28 @@ The lab is developed inside itself: a chat agent works on this repository in the
 `lab` is the CLI (bash). `labstat.py` and `labdash.py` are status and the dashboard (Python standard library only). `worker/` is the agent image and its loop. `templates/` is copied into new worker-team projects. `host/` holds example files for running the lab in a VM.
 
 ## What is planned next
-1. Closing sessions: `./lab chat-stop <name>`, `./lab control --restart` to drop all control-room sessions, and open chat sessions listed in `./lab status`.
-2. Delegation: `./lab ask <name> "message"` sends a task to a project's chat agent (headless `claude -p` in its container, same login) and returns the answer; the control room's instructions say when to open a chat project, launch a worker team, or delegate. Unverified: whether `claude -p` can run beside the Remote Control server with the same login.
-3. Tools per project, changed on demand: a tool list kept with the project and `./lab tools <name> add|remove|list <package...>`, which builds a small image layer on the worker image and recreates that project's containers. It must survive container recreation and show in `./lab status`. No predefined tool sets.
-4. Project documents: a per-project `files/` directory the human fills, mounted in the project's containers, for documents that are not in git.
-5. Later: waking a waiting agent instead of restarting sessions, board timestamps stamped by the lab, pause noticed by agents idling in the done state.
+Items A to D come from the control room's request of 2026-11-28, after a three-agent run that cost about 50 USD in four hours. Work on them one agent at a time, with tests, and have a second agent review before telling the human that something is ready for `./lab upgrade`.
+
+A. Cut context rereading in worker sessions (`templates/` prompts and `worker/loop.sh`). Findings: every session starts near 19k tokens and grows 1 to 1.5k per tool call; no compaction ever happened; sessions that chained several tasks reached 150 to 210k tokens and cost 5 to 8 USD each (over half the bill), against 1 to 2 USD for sessions of about 40 turns. Almost all of the cost was cache reads.
+  1. One task per session: after the task is pushed and its lock released, the agent ends the session instead of claiming another task.
+  2. Keep tool output small: tests run with a failures-only summary written to a file, of which only the tail is read; large files are searched, never read whole.
+  3. Fewer merge conflicts: agents lost many turns resolving conflicts in `tasks.json` and `NOTES.md`, which all of them edit. One file per task (status inside it) and per-agent or append-only notes.
+  4. No scope creep: the task list grew from 30 to 45 because agents kept adding tasks after the definition of done was met. An agent may add a task only when the spec's definition of done requires it; otherwise it notes the idea and stops. When everything in the definition of done is verified, it writes `DONE.md`.
+  5. Steering arrives too late: a steer message is only read at the start of the next session. Agents should look for new human messages each time they pull.
+
+B. Switching worker billing between API and plan usage: `./lab auth status | plan | api`.
+  - Both credentials stay stored under `secrets/` (the plan token from `claude setup-token`, and the API key); the command only selects which one workers get. It never prints a credential, and the control room never has to read `secrets/`.
+  - `./lab auth status`, `./lab status` and `./lab doctor` show the current mode and whether each credential is present. In plan mode, costs are labelled as API-equivalent estimates, not a bill.
+  - Running agents keep their mode until their project is stopped and started: say so clearly, and offer a flag that restarts them.
+  - A way for the human to store or replace a credential without it passing through the control-room chat (for example a prompt in an SSH terminal).
+  - Control-room permissions: `auth status` without a prompt; switching mode asks the human, since it changes who pays. `CLAUDE.md` says so, and the change is pointed out to the human.
+
+C. Nice to have: per-session context size (start, peak) and turns in `./lab status --json` and the dashboard, so that long sessions are visible without parsing logs.
+
+D. Delegation, raised in priority: `./lab ask <name> "message"` sends a message from the control room to a project's chat agent, which acts on it without the human relaying it (`./lab steer` only commits to `NOTES.md`, which a running chat session never sees). It works while the human's chat session is open, or says clearly why it cannot; returns the agent's answer, or at least an acknowledgement; runs on the same claude.ai login (plan usage, not the API); and needs no permission prompt in the control room. The control room's instructions say when to open a chat project, launch a worker team, or delegate. Open chat sessions are listed in `./lab status`: a project whose only agent is a chat agent was reported as stopped while the human was talking to it.
+
+Then, as before:
+1. Closing sessions: `./lab chat-stop <name>`, and `./lab control --restart` to drop all control-room sessions.
+2. Tools per project, changed on demand: a tool list kept with the project and `./lab tools <name> add|remove|list <package...>`, which builds a small image layer on the worker image and recreates that project's containers. It must survive container recreation and show in `./lab status`. No predefined tool sets.
+3. Project documents: a per-project `files/` directory the human fills, mounted in the project's containers, for documents that are not in git.
+4. Later: waking a waiting agent instead of restarting sessions, board timestamps stamped by the lab, pause noticed by agents idling in the done state.
