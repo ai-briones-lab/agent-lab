@@ -24,7 +24,8 @@ WORK=/work/repo
 [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] || unset CLAUDE_CODE_OAUTH_TOKEN
 
 # The container runs as the host user's uid, which has no home dir in the image.
-export HOME=/tmp/home
+# Chat agents get a persistent one mounted at /home/chat (it holds their login).
+if [ "${MODE:-}" = chat ]; then export HOME=/home/chat; else export HOME=/tmp/home; fi
 mkdir -p "$HOME" "$LOGS"
 git config --global user.name "agent-$AGENT_ID"
 git config --global user.email "agent-$AGENT_ID@lab.local"
@@ -75,6 +76,48 @@ on_signal() {
   [ -n "$cpid" ] && kill -INT "$cpid" 2>/dev/null
 }
 trap on_signal TERM INT
+
+# Chat mode: one Remote Control server instead of headless sessions, so the human can
+# talk to this agent from the Claude app. Needs a claude.ai login in the persistent
+# $HOME (./lab chat-login); the worker token can't drive Remote Control.
+if [ "${MODE:-}" = chat ]; then
+  unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN   # would take priority over the login
+  [ -n "${MODEL:-}" ] && export ANTHROPIC_MODEL="$MODEL"
+  if [ ! -d "$WORK/.git" ]; then
+    rm -rf "$WORK"
+    git clone -q "$UPSTREAM" "$WORK" 2>>"$LOGS/loop.err" || { state error "git clone failed, see loop.err"; nap 60; exit 1; }
+  fi
+  cd "$WORK" || exit 1
+  # Nobody can answer the workspace trust dialog or the "Enable Remote Control?" prompt
+  # in here: accept both up front.
+  trust_repo() {
+    local cfg="$HOME/.claude.json"
+    [ -s "$cfg" ] || echo '{}' > "$cfg"
+    jq --arg d "$WORK" '.hasCompletedOnboarding = true | .remoteDialogSeen = true
+      | .projects[$d] = ((.projects[$d] // {}) + {hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true})' \
+      "$cfg" > "$cfg.tmp" && mv -f "$cfg.tmp" "$cfg"
+  }
+  while [ "$stopping" = 0 ]; do
+    if ! claude auth status >/dev/null 2>&1; then
+      state needs-login "run ./lab chat-login $PROJECT"; nap 20; continue
+    fi
+    if [ -e "$CONTROL/PAUSE" ]; then state paused; nap 20; continue; fi
+    trust_repo
+    state running "Remote Control: open \"$PROJECT\" in the Claude app (${MODEL:-default model})"
+    claude remote-control --name "$PROJECT" --remote-control-session-name-prefix "$PROJECT" \
+      --spawn same-dir --capacity 4 --permission-mode bypassPermissions \
+      >>"$LOGS/remote-control.log" 2>&1 &
+    cpid=$!
+    wait "$cpid"; rc=$?
+    if [ "$stopping" = 1 ]; then wait "$cpid" 2>/dev/null; fi
+    cpid=""
+    [ "$stopping" = 1 ] && break
+    state backoff "remote-control exited ($rc), restarting in 30s"
+    nap 30
+  done
+  state stopped "container stopped"
+  exit 0
+fi
 
 backoff=60
 while [ "$stopping" = 0 ]; do

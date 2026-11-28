@@ -15,6 +15,7 @@ fi
 : "${LAB_SESSION_TIMEOUT:=3h}"
 : "${LAB_MAX_BUDGET_USD:=}"
 : "${LAB_MODEL:=}"
+: "${LAB_CHAT_MODEL:=claude-fable-5-2}"
 : "${LAB_KEEP_LOGS:=200}"
 : "${LAB_RC_CAPACITY:=8}"
 : "${LAB_DASHBOARD_BIND:=127.0.0.1}"
@@ -56,6 +57,11 @@ Watching
 
 Steering
   lab steer <name> "message"        leave a top-priority message for the agents in NOTES.md
+
+Chat
+  lab chat <name> [--model M]       an agent you talk to from the Claude app (Remote Control),
+                                    in a new or existing project; default model: LAB_CHAT_MODEL
+  lab chat-login <name> [--code C]  sign the chat agent in to claude.ai (once)
 
 Setup
   lab build                         build the worker image
@@ -173,19 +179,19 @@ cmd_start() {
   local name="${1:-}"; [ -n "$name" ] || die "usage: lab start <name> [--agents N]"; shift
   need_project "$name"
   local p; p="$(pdir "$name")"
-  local AGENTS=1 ROLES="" MODEL=""
+  local AGENTS=1 ROLES="" MODEL="" CHAT_MODEL=""
   # shellcheck source=/dev/null
   . "$p/project.env"
   if [ "${1:-}" = "--agents" ]; then
     [[ "${2:-}" =~ ^[0-9]+$ ]] && [ "$2" -ge 1 ] && [ "$2" -le 32 ] || die "--agents must be 1 to 32"
     AGENTS="$2"; set_env "$p" AGENTS "$AGENTS"
   fi
-  has_token || die "put a worker token in secrets/worker.env first (README, step 3)"
   "$DOCKER" image inspect "$LAB_IMAGE" >/dev/null 2>&1 || die "worker image not built yet: run ./lab build"
   rm -f "$p/control/PAUSE"
 
   local roles=() i role c st
   IFS=',' read -r -a roles <<< "${ROLES:-}"
+  [ "$AGENTS" -gt 0 ] && ! has_token && die "put a worker token in secrets/worker.env first (README, step 3)"
   for ((i = 1; i <= AGENTS; i++)); do
     role="${roles[$((i - 1))]:-builder}"
     c="$(cname "$name" "$i")"
@@ -208,6 +214,7 @@ cmd_start() {
       "$LAB_IMAGE" >/dev/null
     say "started agent $i ($role)"
   done
+  if [ -n "${CHAT_MODEL:-}" ]; then start_chat "$name" "$CHAT_MODEL"; fi
 
   local n
   for n in $("$DOCKER" ps -a --filter "label=lab.project=$name" --format '{{.Label "lab.agent"}}'); do
@@ -335,6 +342,86 @@ cmd_publish() {
   say "published $name at $LAB_GITHUB_URL/$repo ($(git -C "$(pdir "$name")/view" rev-parse --short origin/main))"
 }
 
+chat_running() { [ "$("$DOCKER" inspect -f '{{.State.Status}}' "$(cname "$1" chat)" 2>/dev/null)" = running ]; }
+
+# The chat agent: one container running Remote Control in the project's repo, so the
+# human talks to it from the Claude app. Its claude.ai login lives in chat-home/.
+start_chat() { # start_chat <name> <model>
+  local name="$1" model="$2" p c st; p="$(pdir "$name")"; c="$(cname "$name" chat)"
+  st="$("$DOCKER" inspect -f '{{.State.Status}}' "$c" 2>/dev/null || true)"
+  if [ "$st" = running ]; then say "chat agent already running"; return 0; fi
+  if [ -n "$st" ]; then "$DOCKER" start "$c" >/dev/null; say "restarted the chat agent"; return 0; fi
+  mkdir -p "$p/logs/chat" "$p/chat-home"; chmod 700 "$p/chat-home"
+  "$DOCKER" run -d -t --init --name "$c" \
+    --restart unless-stopped --stop-timeout 30 \
+    --user "$(id -u):$(id -g)" \
+    --label "lab.project=$name" --label "lab.agent=chat" \
+    --cpus "$LAB_CPUS" --memory "$LAB_MEMORY" \
+    -e MODE=chat -e AGENT_ID=0 -e ROLE=chat -e "PROJECT=$name" -e "MODEL=$model" \
+    -v "$p/upstream.git:/upstream" \
+    -v "$p/logs/chat:/logs" \
+    -v "$p/control:/control:ro" \
+    -v "$p/chat-home:/home/chat" \
+    "$LAB_IMAGE" >/dev/null
+  say "started the chat agent ($model)"
+}
+
+cmd_chat() {
+  local name="${1:-}"; [ -n "$name" ] || die "usage: lab chat <name> [--model M]"; shift
+  local model="$LAB_CHAT_MODEL"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --model) model="${2:?--model needs a name}"; shift 2 ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+  valid_name "$name"
+  local model_re='^[][A-Za-z0-9._:-]+$'
+  [[ "$model" =~ $model_re ]] || die "bad model name: $model"
+  "$DOCKER" image inspect "$LAB_IMAGE" >/dev/null 2>&1 || die "worker image not built yet: run ./lab build"
+  local p; p="$(pdir "$name")"
+  if [ ! -d "$p/upstream.git" ]; then
+    local spec; spec="$(mktemp)"
+    printf '# %s\n\nA chat workspace: the human gives instructions directly in the chat.\n' "$name" > "$spec"
+    cmd_new "$name" --spec "$spec" --agents 1 --no-start >/dev/null
+    rm -f "$spec"
+    set_env "$p" AGENTS 0
+    say "created $name (chat only)"
+  fi
+  set_env "$p" CHAT_MODEL "$model"
+  start_chat "$name" "$model"
+  if [ -f "$p/chat-home/.claude/.credentials.json" ]; then
+    say "open the \"$name\" session in the Claude app (Code tab)"
+  else
+    say "first time: sign it in with ./lab chat-login $name"
+  fi
+}
+
+# chat-login <name> [--code CODE]: run "claude auth login" in the chat container inside tmux,
+# print the sign-in URL, then type the code the browser gives back.
+cmd_chat_login() {
+  local name="${1:-}"; [ -n "$name" ] || die "usage: lab chat-login <name> [--code CODE]"; shift
+  need_project "$name"
+  command -v tmux >/dev/null || die "tmux is required"
+  chat_running "$name" || die "chat agent not running: ./lab chat $name"
+  local s="lab-login-$name" c; c="$(cname "$name" chat)"
+  if [ "${1:-}" = "--code" ]; then
+    [ -n "${2:-}" ] || die "--code needs the code from the browser"
+    tmux has-session -t "$s" 2>/dev/null || die "no login in progress: ./lab chat-login $name"
+    tmux send-keys -t "$s" -l "$2"; tmux send-keys -t "$s" Enter
+    sleep 6
+  elif ! tmux has-session -t "$s" 2>/dev/null; then
+    tmux new-session -d -s "$s" -x 300 -y 50 \
+      "$DOCKER exec -it -e HOME=/home/chat $c claude auth login --claudeai; echo '[login finished]'; sleep 900"
+    sleep 6
+  fi
+  tmux capture-pane -p -J -t "$s" | grep -v '^[[:space:]]*$' | tail -n 15
+  if "$DOCKER" exec -e HOME=/home/chat "$c" claude auth status >/dev/null 2>&1; then
+    tmux kill-session -t "$s" 2>/dev/null || true
+    say "signed in. Remote Control starts within 20s: open the \"$name\" session in the Claude app"
+  fi
+}
+
 cmd_list() {
   local d found=0
   for d in "$PROJECTS"/*/; do
@@ -408,6 +495,8 @@ case "$cmd" in
   pause) cmd_pause "$@" ;;
   resume) cmd_resume "$@" ;;
   steer) cmd_steer "$@" ;;
+  chat) cmd_chat "$@" ;;
+  chat-login) cmd_chat_login "$@" ;;
   rm) cmd_rm "$@" ;;
   publish) cmd_publish "$@" ;;
   list) cmd_list ;;
