@@ -1,0 +1,13 @@
+# Rules to merge into the host's nftables ruleset. UPLINK is the host's Internet-facing interface.
+# Result: the VM reaches the Internet only; no private network, and nothing on the host itself.
+
+# nat, postrouting chain
+iifname "labtap0" oifname "UPLINK" ip saddr 10.77.0.0/24 counter masquerade
+
+# filter, input chain (after the established/related rule)
+iifname "labtap0" counter reject
+
+# filter, forward chain (default: reject)
+iifname "UPLINK" oifname "labtap0" ct state related,established counter accept
+iifname "labtap0" oifname "UPLINK" ct state related,established counter accept
+iifname "labtap0" oifname "UPLINK" ip saddr 10.77.0.0/24 ip daddr != { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } ct state new counter accept

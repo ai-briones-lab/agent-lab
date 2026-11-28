@@ -1,0 +1,24 @@
+#cloud-config
+hostname: labvm
+manage_etc_hosts: true
+disable_root: false
+ssh_pwauth: false
+users:
+  - name: root
+    ssh_authorized_keys:
+      - ADMIN_PUBLIC_KEY
+  - name: lab
+    shell: /bin/bash
+    lock_passwd: true
+    ssh_authorized_keys:
+      - ADMIN_PUBLIC_KEY
+package_update: true
+packages: [ca-certificates, curl, git, python3, tmux, jq, rsync, unattended-upgrades]
+write_files:
+  - path: /etc/apt/apt.conf.d/52labvm
+    content: |
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+      Unattended-Upgrade::Origins-Pattern:: "origin=Docker";
+      Unattended-Upgrade::Automatic-Reboot "true";
+      Unattended-Upgrade::Automatic-Reboot-Time "04:30";

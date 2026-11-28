@@ -1,0 +1,28 @@
+[Unit]
+Description=Agent Lab VM (QEMU/KVM, isolated network labtap0)
+After=network-online.target nftables.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+RuntimeDirectory=labvm
+LogsDirectory=labvm
+ExecStartPre=/bin/sh -c 'ip link show labtap0 >/dev/null 2>&1 || ip tuntap add dev labtap0 mode tap'
+ExecStartPre=/bin/sh -c 'sysctl -q -w net.ipv6.conf.labtap0.disable_ipv6=1; ip addr replace 10.77.0.1/24 dev labtap0 && ip link set labtap0 up'
+# QEMU opens the disk, the tap and /dev/kvm as root, then drops to the unprivileged user labvm.
+ExecStart=/usr/bin/qemu-system-x86_64 -name labvm -machine q35,accel=kvm -cpu host -smp 8 -m 16G \
+  -drive file=/dev/VG/labvm,format=raw,if=virtio,cache=none,aio=native,discard=unmap \
+  -drive file=/var/lib/labvm/seed.iso,media=cdrom,readonly=on \
+  -netdev tap,id=n0,ifname=labtap0,script=no,downscript=no,vhost=on \
+  -device virtio-net-pci,netdev=n0,mac=52:54:00:4c:41:42 \
+  -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
+  -display none -serial file:/var/log/labvm/console.log \
+  -monitor unix:/run/labvm/monitor.sock,server=on,wait=off -run-with user=labvm
+ExecStop=/usr/local/sbin/labvm-stop $MAINPID
+ExecStopPost=-/sbin/ip link del labtap0
+TimeoutStopSec=150
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
