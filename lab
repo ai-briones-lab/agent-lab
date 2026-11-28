@@ -19,9 +19,15 @@ fi
 : "${LAB_RC_CAPACITY:=8}"
 : "${LAB_DASHBOARD_BIND:=127.0.0.1}"
 : "${LAB_DASHBOARD_PORT:=8787}"
+: "${LAB_GITHUB_OWNER:=}"
+: "${LAB_PUBLISH_LICENSE:=}"
+: "${LAB_GITHUB_API:=https://api.github.com}"
+: "${LAB_GITHUB_URL:=https://github.com}"
 DOCKER="${LAB_DOCKER:-docker}"   # override only for testing
+CURL="${LAB_CURL:-curl}"         # override only for testing
 PROJECTS="$LAB_ROOT/projects"
 SECRETS="$LAB_ROOT/secrets/worker.env"
+GH_SECRETS="$LAB_ROOT/secrets/github.env"
 STAT=(python3 "$LAB_ROOT/labstat.py")
 HUMAN=(-c user.name=human -c user.email=human@lab.local)
 
@@ -38,6 +44,7 @@ Projects
   lab scale <name> <N>              change the number of agents
   lab pause <name> | resume <name>  agents finish their current session, then wait
   lab stop <name>                   stop and remove the agent containers, clear task locks
+  lab publish <name> [--public]     push the project to GitHub (private unless --public), see lab.conf
   lab rm <name> --yes               delete a project and all its history
   lab list
 
@@ -259,6 +266,75 @@ cmd_rm() {
   say "deleted $name"
 }
 
+# ---- publishing to GitHub
+
+gh_api() { # gh_api <METHOD> <path> [json body]: prints the HTTP status code
+  local body="${3:-}"
+  # The token goes to curl on stdin so it never shows up in the process list.
+  printf 'header = "Authorization: Bearer %s"\n' "$GITHUB_TOKEN" | "$CURL" -sS -K - -o /dev/null -w '%{http_code}' \
+    -X "$1" -H "Accept: application/vnd.github+json" ${body:+-d "$body"} "$LAB_GITHUB_API$2"
+}
+
+apply_license() {
+  if compgen -G "$1/LICEN[SC]E*" >/dev/null || compgen -G "$1/COPYING*" >/dev/null; then return 0; fi
+  cp "$2" "$1/LICENSE"
+}
+
+cmd_publish() {
+  local name="${1:-}" private=true
+  [ -n "$name" ] || die "usage: lab publish <name> [--public]"
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --public) private=false ;;
+      *) die "usage: lab publish <name> [--public]" ;;
+    esac
+    shift
+  done
+  need_project "$name"
+  [ -n "$LAB_GITHUB_OWNER" ] || die "set LAB_GITHUB_OWNER in lab.conf (the GitHub organization or user that receives the projects)"
+  [[ "$LAB_GITHUB_OWNER" =~ ^[A-Za-z0-9-]+$ ]] || die "LAB_GITHUB_OWNER is not a GitHub name: '$LAB_GITHUB_OWNER'"
+  [ -f "$GH_SECRETS" ] || die "put GITHUB_TOKEN=... in secrets/github.env first (README, Publishing)"
+  [ "$(stat -c %a "$GH_SECRETS")" = 600 ] || die "secrets/github.env must be private: run chmod 600 secrets/github.env"
+  local GITHUB_TOKEN
+  GITHUB_TOKEN="$(sed -n 's/^GITHUB_TOKEN=//p' "$GH_SECRETS" | head -n 1)"
+  [ -n "$GITHUB_TOKEN" ] || die "no GITHUB_TOKEN=... line in secrets/github.env"
+
+  local repo="$LAB_GITHUB_OWNER/$name" code
+  code="$(gh_api GET "/repos/$repo")" || die "couldn't reach GitHub"
+  case "$code" in
+    200) say "$repo exists on GitHub; its visibility is left as it is" ;;
+    404)
+      local body="{\"name\":\"$name\",\"private\":$private}"
+      code="$(gh_api POST "/orgs/$LAB_GITHUB_OWNER/repos" "$body")" || die "couldn't reach GitHub"
+      # 404 here means the owner is a user account, not an organization.
+      if [ "$code" = 404 ]; then code="$(gh_api POST /user/repos "$body")" || die "couldn't reach GitHub"; fi
+      [ "$code" = 201 ] || die "GitHub refused to create $repo (HTTP $code). The token needs Administration and Contents read/write on $LAB_GITHUB_OWNER."
+      if [ "$private" = true ]; then say "created private repository $repo"; else say "created PUBLIC repository $repo"; fi
+      ;;
+    401) die "GitHub rejected the token in secrets/github.env (expired or revoked?)" ;;
+    *) die "GitHub answered HTTP $code for $repo" ;;
+  esac
+
+  if [ -n "$LAB_PUBLISH_LICENSE" ]; then
+    local lic="$LAB_PUBLISH_LICENSE"
+    [[ "$lic" = /* ]] || lic="$LAB_ROOT/$lic"
+    [ -f "$lic" ] || die "LAB_PUBLISH_LICENSE points to a missing file: $lic"
+    with_view "$name" "add a license before publishing" apply_license "$lic" >/dev/null
+  fi
+
+  # Push from the view, never from upstream.git: agents can write to that repo's config and
+  # hooks, and this push carries the token.
+  view_sync "$name"
+  GITHUB_TOKEN="$GITHUB_TOKEN" git -C "$(pdir "$name")/view" \
+    -c core.hooksPath=/dev/null -c credential.helper= \
+    -c credential.helper='!f() { echo username=x-access-token; echo "password=$GITHUB_TOKEN"; }; f' \
+    push -q "$LAB_GITHUB_URL/$repo.git" refs/remotes/origin/main:refs/heads/main \
+    || die "push to $repo failed"
+  set_env "$(pdir "$name")" PUBLISHED "$LAB_GITHUB_URL/$repo"
+  say "published $name at $LAB_GITHUB_URL/$repo ($(git -C "$(pdir "$name")/view" rev-parse --short origin/main))"
+}
+
 cmd_list() {
   local d found=0
   for d in "$PROJECTS"/*/; do
@@ -333,6 +409,7 @@ case "$cmd" in
   resume) cmd_resume "$@" ;;
   steer) cmd_steer "$@" ;;
   rm) cmd_rm "$@" ;;
+  publish) cmd_publish "$@" ;;
   list) cmd_list ;;
   status) exec "${STAT[@]}" status "$@" ;;
   logs) exec "${STAT[@]}" logs "$@" ;;

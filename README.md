@@ -89,15 +89,20 @@ agent-lab/
   templates/                    prompts, NOTES.md and SPEC template copied into new projects
   drafts/                       specs the control room writes before launching
   secrets/worker.env            worker credential (chmod 600)
+  secrets/github.env            optional GitHub token for ./lab publish (chmod 600)
   projects/<name>/
     upstream.git                the shared repo: the real project
     view/                       a clone for you to read; ./lab steer pushes from here
     logs/agent-N/               session logs (stream-json), sessions.tsv, state.json
     control/PAUSE               present = paused
-    project.env                 agent count, roles, model
+    project.env                 agent count, roles, model, where it was published
 ```
 
-To publish a project: `git -C projects/<name>/upstream.git push <your-remote-url> main`.
+### Publishing a project to GitHub
+
+`./lab publish <name>` creates a repository named after the project under `LAB_GITHUB_OWNER` (set it in `lab.conf`) and pushes the project's `main` branch to it. The repository is private unless you add `--public`. Running it again pushes the new commits; it never changes the visibility of a repository that already exists. If the project has no license file, the one named by `LAB_PUBLISH_LICENSE` is added first (by default the lab's own, GPL v3).
+
+It needs a GitHub token in `secrets/github.env`, as a single line `GITHUB_TOKEN=...`, with `chmod 600`. Use a fine-grained token limited to that organization, with Administration and Contents set to read and write: a dedicated organization keeps the token away from your personal repositories. The token is used by `./lab` on the server only. Agent containers never see it.
 
 ## Costs and safety
 

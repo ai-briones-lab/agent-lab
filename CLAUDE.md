@@ -25,6 +25,7 @@ Roles: builder (default), tester, reviewer, docs. Good defaults: for 3 agents, t
 - `./lab pause <name>` / `./lab resume <name>`: agents finish their current session, then wait.
 - `./lab scale <name> N`, `./lab stop <name>` (stops containers and clears task locks), `./lab start <name>`.
 - `./lab rm <name> --yes` deletes a project and its history. Only after the user explicitly confirms.
+- `./lab publish <name>` pushes a project to GitHub as a private repository. Run it only when the user asks. Add `--public` only when the user explicitly asks for a public repository: it makes the code visible to everyone.
 
 ## Watch and notify
 When the user asks to be told when something happens ("ping me when it's done", "tell me if it gets stuck"), run `./lab wait <name>` in the background. Its first line says what happened (DONE, STUCK, STALLED, STOPPED, PAUSED, or STILL RUNNING after 110 minutes). When it returns, send the user a push notification with that line and a one-line status. On STILL RUNNING with a healthy project, start it again without notifying.
