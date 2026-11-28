@@ -36,6 +36,7 @@ def run(cmd, timeout=10):
         return 1, ""
 
 
+# Reads go through "main" by name: the shared repo's HEAD is parked on an unused branch.
 def git(pdir, *args):
     rc, out = run(["git", "--git-dir", str(pdir / "upstream.git"), *args])
     return out if rc == 0 else ""
@@ -265,24 +266,24 @@ def project_info(pdir, now=None):
     roles = [r.strip() for r in env.get("ROLES", "").split(",")]
 
     commits = []
-    for line in git(pdir, "log", "-n", "10", "--format=%h%x09%ct%x09%an%x09%s").splitlines():
+    for line in git(pdir, "log", "main", "-n", "10", "--format=%h%x09%ct%x09%an%x09%s").splitlines():
         p = line.split("\t", 3)
         if len(p) == 4 and p[1].isdigit():
             commits.append({"sha": p[0], "time": int(p[1]), "author": p[2], "subject": p[3]})
-    count = git(pdir, "rev-list", "--count", "HEAD").strip()
+    count = git(pdir, "rev-list", "--count", "main").strip()
 
     def exists(path):
-        return bool(git(pdir, "ls-tree", "--name-only", "HEAD", path).strip())
+        return bool(git(pdir, "ls-tree", "--name-only", "main", path).strip())
 
     locks = []
-    for path in git(pdir, "ls-tree", "--name-only", "HEAD", "current_tasks/").splitlines():
+    for path in git(pdir, "ls-tree", "--name-only", "main", "current_tasks/").splitlines():
         if path.endswith(".gitkeep"):
             continue
-        first = git(pdir, "show", f"HEAD:{path}").strip().splitlines()
+        first = git(pdir, "show", f"main:{path}").strip().splitlines()
         locks.append({"task": Path(path).stem, "info": short(first[0] if first else "", 100)})
 
     tasks = None
-    raw = git(pdir, "show", "HEAD:tasks.json")
+    raw = git(pdir, "show", "main:tasks.json")
     if raw:
         try:
             data = json.loads(raw)
@@ -294,7 +295,7 @@ def project_info(pdir, now=None):
         except ValueError:
             tasks = {"error": "tasks.json is not valid JSON"}
 
-    notes = git(pdir, "show", "HEAD:NOTES.md")
+    notes = git(pdir, "show", "main:NOTES.md")
     dock = docker_agents(name)
     try:
         n_agents = int(env.get("AGENTS", "0") or 0)

@@ -40,6 +40,13 @@ git -C "$T/lab/projects/demo/view" push -q origin HEAD:main || fail "the human s
 git --git-dir "$U" log --format=%s main | grep -q "from the human" || fail "the push did not reach main"
 ok "pushes to main do not need the shared repo's HEAD"
 
+if command -v python3 >/dev/null; then
+  "$T/lab/lab" status demo | grep -q 'from the human' || fail "status does not show main's commits"
+  ok "status reads main although HEAD is parked"
+else
+  echo "skip status reads main although HEAD is parked (no python3 here)"
+fi
+
 echo 'ref: refs/heads/main' > "$U/HEAD"   # a project created by an older kit
 "$T/lab/lab" stop demo >/dev/null 2>&1; "$T/lab/lab" start demo >/dev/null 2>&1 || fail "lab start failed"
 [ "$(cat "$U/HEAD")" != "ref: refs/heads/main" ] || fail "start did not fix an older project's HEAD"
@@ -50,4 +57,4 @@ ok "starting an older project moves its HEAD off main"
 check_mounts "$(grep '^run ' "$CALLS")"
 ok "the chat container cannot either"
 
-echo "PASS $passed/4"
+echo "PASS $passed"
