@@ -12,7 +12,7 @@ passed=0
 ok() { passed=$((passed + 1)); echo "ok   $*"; }
 
 mkdir -p "$T/lab/secrets"
-cp -r "$SRC/lab" "$SRC/templates" "$T/lab/"
+cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/templates" "$T/lab/"
 : > "$T/lab/lab.conf"
 echo 'ANTHROPIC_API_KEY=test' > "$T/lab/secrets/worker.env"
 printf '#!/usr/bin/env bash\necho "$*" >> "$CALLS"\n[ "$1 $2" = "inspect -f" ] && exit 1\nexit 0\n' > "$T/docker"
