@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# Agent Lab worker loop. Runs inside each agent container.
+# One iteration = a fresh clone of the shared repo + one headless Claude Code session.
+#
+# Mounts (set up by ./lab start):
+#   /upstream  shared bare git repo (read-write)
+#   /logs      this agent's log folder on the host (read-write)
+#   /control   project control folder on the host (read-only; PAUSE file lives here)
+set -uo pipefail
+
+AGENT_ID="${AGENT_ID:?AGENT_ID is required}"
+AGENT_COUNT="${AGENT_COUNT:-1}"
+ROLE="${ROLE:-builder}"
+PROJECT="${PROJECT:-project}"
+SESSION_TIMEOUT="${SESSION_TIMEOUT:-3h}"
+KEEP_LOGS="${KEEP_LOGS:-200}"
+UPSTREAM=/upstream
+LOGS=/logs
+CONTROL=/control
+WORK=/work/repo
+
+# Empty lines in secrets/worker.env arrive as empty variables: drop them so they can't shadow the real credential.
+[ -n "${ANTHROPIC_API_KEY:-}" ] || unset ANTHROPIC_API_KEY
+[ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] || unset CLAUDE_CODE_OAUTH_TOKEN
+
+# The container runs as the host user's uid, which has no home dir in the image.
+export HOME=/tmp/home
+mkdir -p "$HOME" "$LOGS"
+git config --global user.name "agent-$AGENT_ID"
+git config --global user.email "agent-$AGENT_ID@lab.local"
+git config --global --add safe.directory '*'
+git config --global pull.rebase true
+git config --global init.defaultBranch main
+
+state() { # state <state> [detail]  -> /logs/state.json, read by the dashboard
+  local detail="${2:-}"
+  detail="${detail//\\/}"; detail="${detail//\"/}"
+  printf '{"state":"%s","detail":"%s","since":%s,"agent":%s,"role":"%s"}\n' \
+    "$1" "$detail" "$(date +%s)" "$AGENT_ID" "$ROLE" > "$LOGS/state.json.tmp" \
+    && mv -f "$LOGS/state.json.tmp" "$LOGS/state.json"
+}
+
+header() {
+  cat <<EOF
+# Session context (written by the lab loop)
+- You are agent $AGENT_ID of $AGENT_COUNT working in parallel on project "$PROJECT". Your role: $ROLE.
+- Session started $(date -u '+%Y-%m-%d %H:%M UTC'). Hard time limit: $SESSION_TIMEOUT, then you are stopped mid-work. Commit and push early and often.
+- No human is watching this session and nobody will answer questions. Make reasonable decisions and record them in NOTES.md.
+- The environment variable AGENT_ID=$AGENT_ID is set; use it to seed anything random (like test sampling).
+
+---
+
+EOF
+}
+
+result_field() { # result_field <log> <jq expr>: field from the final "result" event
+  jq -rR "fromjson? | select(.type==\"result\") | $2" "$1" 2>/dev/null | tail -n1
+}
+
+prune_logs() {
+  local old
+  old="$(ls -1t "$LOGS"/*.jsonl 2>/dev/null | tail -n +"$((KEEP_LOGS + 1))")" || true
+  [ -n "$old" ] || return 0
+  while IFS= read -r f; do rm -f -- "$f" "${f%.jsonl}.stderr"; done <<< "$old"
+}
+
+nap() { sleep "$1" & wait $! || true; }   # interruptible sleep
+
+stopping=0
+cpid=""
+on_signal() {
+  stopping=1
+  state stopping "container is being stopped"
+  # SIGINT lets Claude Code end its turn cleanly; timeout forwards it to claude.
+  [ -n "$cpid" ] && kill -INT "$cpid" 2>/dev/null
+}
+trap on_signal TERM INT
+
+backoff=60
+while [ "$stopping" = 0 ]; do
+  if [ -e "$CONTROL/PAUSE" ]; then state paused; nap 20; continue; fi
+
+  cd /
+  rm -rf "$WORK"
+  if ! git clone -q "$UPSTREAM" "$WORK" 2>>"$LOGS/loop.err"; then
+    state error "git clone failed, see loop.err"; nap 60; continue
+  fi
+  cd "$WORK" || continue
+
+  if [ -e DONE.md ]; then
+    # Finished. Idle cheaply; resume if someone deletes DONE.md.
+    state "done" "DONE.md present"; nap 300; continue
+  fi
+
+  if [ -e .lab/bootstrapped ]; then
+    prompt_file=.lab/AGENT_PROMPT.md; kind=work
+  elif [ "$AGENT_ID" = 1 ]; then
+    prompt_file=.lab/INIT_PROMPT.md; kind=init
+  else
+    state waiting "agent 1 is bootstrapping the project"; nap 60; continue
+  fi
+  if [ ! -f "$prompt_file" ]; then state error "missing $prompt_file in repo"; nap 300; continue; fi
+
+  head="$(git rev-parse --short=8 HEAD)"
+  log="$LOGS/$(date -u +%Y%m%d-%H%M%S)_${head}.jsonl"
+  prompt="$(header)$(cat "$prompt_file")"
+
+  args=(-p "$prompt" --dangerously-skip-permissions --permission-prompts none
+        --output-format stream-json --verbose)
+  [ -n "${MODEL:-}" ] && args+=(--model "$MODEL")
+  [ -n "${MAX_BUDGET_USD:-}" ] && args+=(--max-budget-usd "$MAX_BUDGET_USD")
+
+  state running "$kind session from $head"
+  start=$(date +%s)
+  timeout --signal=INT --kill-after=120 "$SESSION_TIMEOUT" \
+    claude "${args[@]}" >"$log" 2>"${log%.jsonl}.stderr" </dev/null &
+  cpid=$!
+  wait "$cpid"; rc=$?
+  if [ "$stopping" = 1 ]; then wait "$cpid" 2>/dev/null; rc=$?; fi
+  cpid=""
+  end=$(date +%s)
+
+  cost="$(result_field "$log" '.total_cost_usd // 0')"
+  turns="$(result_field "$log" '.num_turns // 0')"
+  is_error="$(result_field "$log" '.is_error // false')"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$start" "$end" "$rc" "${cost:-0}" "${turns:-0}" \
+    "${is_error:-unknown}" "$kind" "$(basename "$log")" >> "$LOGS/sessions.tsv"
+  [ -s "${log%.jsonl}.stderr" ] || rm -f "${log%.jsonl}.stderr"
+  prune_logs
+
+  [ "$stopping" = 1 ] && break
+
+  # Fast failures usually mean auth problems or usage limits: back off instead of hammering.
+  # 124 = hit the session time limit, which is normal.
+  if { [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; } || [ "$is_error" = true ]; then
+    if [ $((end - start)) -lt 300 ]; then
+      state backoff "session failed fast (exit $rc), retrying in ${backoff}s"
+      nap "$backoff"
+      backoff=$(( backoff * 2 > 1800 ? 1800 : backoff * 2 ))
+      continue
+    fi
+  fi
+  backoff=60
+  nap 5
+done
+
+state stopped "container stopped"
+exit 0

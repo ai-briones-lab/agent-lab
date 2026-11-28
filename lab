@@ -1,0 +1,346 @@
+#!/usr/bin/env bash
+# lab: run and control an autonomous multi-agent lab on this machine.
+# Run "./lab help" for the commands.
+set -euo pipefail
+
+LAB_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+export LAB_ROOT
+if [ -f "$LAB_ROOT/lab.conf" ]; then
+  # shellcheck source=/dev/null
+  . "$LAB_ROOT/lab.conf"
+fi
+: "${LAB_IMAGE:=lab-worker:latest}"
+: "${LAB_CPUS:=2}"
+: "${LAB_MEMORY:=4g}"
+: "${LAB_SESSION_TIMEOUT:=3h}"
+: "${LAB_MAX_BUDGET_USD:=}"
+: "${LAB_MODEL:=}"
+: "${LAB_KEEP_LOGS:=200}"
+: "${LAB_RC_CAPACITY:=8}"
+: "${LAB_DASHBOARD_BIND:=127.0.0.1}"
+: "${LAB_DASHBOARD_PORT:=8787}"
+DOCKER="${LAB_DOCKER:-docker}"   # override only for testing
+PROJECTS="$LAB_ROOT/projects"
+SECRETS="$LAB_ROOT/secrets/worker.env"
+STAT=(python3 "$LAB_ROOT/labstat.py")
+HUMAN=(-c user.name=human -c user.email=human@lab.local)
+
+die() { echo "lab: $*" >&2; exit 1; }
+say() { echo "lab: $*"; }
+
+usage() {
+  cat <<'EOF'
+Agent Lab: parallel Claude agents in Docker, coordinating through git.
+
+Projects
+  lab new <name> --spec FILE [--agents N] [--roles r1,r2,...] [--model M] [--from GIT_URL] [--no-start]
+  lab start <name> [--agents N]     start (or restart) the agents
+  lab scale <name> <N>              change the number of agents
+  lab pause <name> | resume <name>  agents finish their current session, then wait
+  lab stop <name>                   stop and remove the agent containers, clear task locks
+  lab rm <name> --yes               delete a project and all its history
+  lab list
+
+Watching
+  lab status [name] [--json]        progress, what each agent is doing, cost
+  lab logs <name> [agent] [-n 40]   recent activity of one or all agents
+  lab wait <name> [--timeout-min 110]   block until done, stuck, stalled or stopped
+  lab dashboard                     web dashboard (read-only), see lab.conf for bind/port
+
+Steering
+  lab steer <name> "message"        leave a top-priority message for the agents in NOTES.md
+
+Setup
+  lab build                         build the worker image
+  lab control                       start the Remote Control "control room" in tmux
+  lab doctor                        check that everything is set up
+
+Roles: builder (default), tester, reviewer, docs.
+EOF
+}
+
+valid_name() {
+  [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] \
+    || die "project names use lowercase letters, digits and dashes (max 40): '$1'"
+}
+pdir() { echo "$PROJECTS/$1"; }
+need_project() { valid_name "$1"; [ -d "$(pdir "$1")/upstream.git" ] || die "no such project: $1 (see ./lab list)"; }
+cname() { echo "lab-$1-$2"; }
+has_token() { [ -f "$SECRETS" ] && grep -Eq '^(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY)=.+' "$SECRETS"; }
+
+set_env() { # set_env <project dir> <key> <value>
+  local f="$1/project.env"
+  { grep -v "^$2=" "$f" 2>/dev/null || true; echo "$2=$3"; } > "$f.tmp"
+  mv "$f.tmp" "$f"
+}
+
+# The view is a clone of the shared repo that the human side reads and steers through.
+view_sync() {
+  local p v; p="$(pdir "$1")"; v="$p/view"
+  [ -d "$v/.git" ] || git clone -q -c core.symlinks=false "$p/upstream.git" "$v"   # agent-made symlinks stay plain files
+  git -C "$v" fetch -q origin
+  git -C "$v" reset -q --hard origin/main
+  git -C "$v" clean -qfd
+}
+
+# with_view <name> <commit msg> <fn> [args...]: run "fn <view dir> args..." on a fresh view,
+# then commit and push, retrying if agents pushed in the meantime.
+with_view() {
+  local name="$1" msg="$2" fn="$3"; shift 3
+  local v i; v="$(pdir "$name")/view"
+  for i in 1 2 3 4 5; do
+    view_sync "$name"
+    "$fn" "$v" "$@"
+    git -C "$v" add -A
+    if git -C "$v" diff --cached --quiet; then say "nothing to change"; return 0; fi
+    git -C "$v" "${HUMAN[@]}" commit -q -m "$msg"
+    if git -C "$v" push -q origin HEAD:main 2>/dev/null; then return 0; fi
+    sleep $((i * 2))
+  done
+  die "couldn't push after 5 tries (agents pushing constantly?). Try again."
+}
+
+apply_message() { "${STAT[@]}" _insert-message -- "$1/NOTES.md" "$2"; }
+apply_clear_locks() { (cd "$1" && find current_tasks -type f ! -name .gitkeep -delete 2>/dev/null || true); }
+
+agent_containers() { "$DOCKER" ps -aq --filter "label=lab.project=$1"; }
+
+# ---------------------------------------------------------------- commands
+
+cmd_new() {
+  [ $# -ge 1 ] || die "usage: lab new <name> --spec FILE [--agents N] [--roles r1,r2] [--model M] [--from GIT_URL] [--no-start]"
+  local name="$1"; shift
+  local spec="" agents=3 roles="" model="$LAB_MODEL" from="" start=1
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --spec) spec="${2:?--spec needs a file}"; shift 2 ;;
+      --agents) agents="${2:?--agents needs a number}"; shift 2 ;;
+      --roles) roles="${2:?--roles needs a list}"; shift 2 ;;
+      --model) model="${2:?--model needs a name}"; shift 2 ;;
+      --from) from="${2:?--from needs a git URL or path}"; shift 2 ;;
+      --no-start) start=0; shift ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+  valid_name "$name"
+  [[ "$agents" =~ ^[0-9]+$ ]] && [ "$agents" -ge 1 ] && [ "$agents" -le 32 ] || die "--agents must be 1 to 32"
+  [[ "$roles" =~ ^[a-z,]*$ ]] || die "--roles is a comma-separated list like builder,builder,tester"
+  local model_re='^[][A-Za-z0-9._:-]*$'
+  [[ "$model" =~ $model_re ]] || die "bad model name: $model"
+  [ -n "$spec" ] && [ -f "$spec" ] || die "--spec FILE is required (start from templates/SPEC.example.md)"
+  local p; p="$(pdir "$name")"
+  [ -e "$p" ] && die "project already exists: $name"
+
+  mkdir -p "$p/logs" "$p/control"
+  git init -q --bare "$p/upstream.git"
+  git --git-dir "$p/upstream.git" symbolic-ref HEAD refs/heads/main
+  git --git-dir "$p/upstream.git" config receive.denyNonFastForwards true   # no force-pushes
+  git --git-dir "$p/upstream.git" config receive.denyDeletes true
+
+  local seed r; seed="$(mktemp -d)"; r="$seed/repo"
+  if [ -n "$from" ]; then
+    [[ "$from" != -* ]] || { rm -rf "$p" "$seed"; die "--from must be a git URL or path"; }
+    git clone -q -- "$from" "$r" || { rm -rf "$p" "$seed"; die "couldn't clone $from"; }
+    git -C "$r" checkout -q -B main
+  else
+    git init -q "$r"
+    git -C "$r" symbolic-ref HEAD refs/heads/main
+  fi
+  mkdir -p "$r/.lab" "$r/current_tasks"
+  cp "$LAB_ROOT/templates/AGENT_PROMPT.md" "$LAB_ROOT/templates/INIT_PROMPT.md" "$r/.lab/"
+  rm -f "$r/.lab/bootstrapped"
+  cp "$spec" "$r/SPEC.md"
+  [ -f "$r/NOTES.md" ] || cp "$LAB_ROOT/templates/NOTES.md" "$r/NOTES.md"
+  touch "$r/current_tasks/.gitkeep"
+  git -C "$r" add -A
+  git -C "$r" "${HUMAN[@]}" commit -q -m "new project $name"
+  git -C "$r" push -q "$p/upstream.git" HEAD:refs/heads/main
+  rm -rf "$seed"
+  git clone -q -c core.symlinks=false "$p/upstream.git" "$p/view"
+  { echo "AGENTS=$agents"; echo "ROLES=$roles"; echo "MODEL=$model"; echo "CREATED=$(date +%s)"; } > "$p/project.env"
+  say "created $name ($agents agents). Agent 1 bootstraps first: test harness + task list."
+  if [ "$start" = 1 ]; then cmd_start "$name"; fi
+}
+
+cmd_start() {
+  local name="${1:-}"; [ -n "$name" ] || die "usage: lab start <name> [--agents N]"; shift
+  need_project "$name"
+  local p; p="$(pdir "$name")"
+  local AGENTS=1 ROLES="" MODEL=""
+  # shellcheck source=/dev/null
+  . "$p/project.env"
+  if [ "${1:-}" = "--agents" ]; then
+    [[ "${2:-}" =~ ^[0-9]+$ ]] && [ "$2" -ge 1 ] && [ "$2" -le 32 ] || die "--agents must be 1 to 32"
+    AGENTS="$2"; set_env "$p" AGENTS "$AGENTS"
+  fi
+  has_token || die "put a worker token in secrets/worker.env first (README, step 3)"
+  "$DOCKER" image inspect "$LAB_IMAGE" >/dev/null 2>&1 || die "worker image not built yet: run ./lab build"
+  rm -f "$p/control/PAUSE"
+
+  local roles=() i role c st
+  IFS=',' read -r -a roles <<< "${ROLES:-}"
+  for ((i = 1; i <= AGENTS; i++)); do
+    role="${roles[$((i - 1))]:-builder}"
+    c="$(cname "$name" "$i")"
+    st="$("$DOCKER" inspect -f '{{.State.Status}}' "$c" 2>/dev/null || true)"
+    if [ "$st" = running ]; then continue; fi
+    if [ -n "$st" ]; then "$DOCKER" start "$c" >/dev/null; say "restarted agent $i"; continue; fi
+    mkdir -p "$p/logs/agent-$i"
+    "$DOCKER" run -d --init --name "$c" \
+      --restart unless-stopped --stop-timeout 60 \
+      --user "$(id -u):$(id -g)" \
+      --label "lab.project=$name" --label "lab.agent=$i" \
+      --cpus "$LAB_CPUS" --memory "$LAB_MEMORY" \
+      --env-file "$SECRETS" \
+      -e "AGENT_ID=$i" -e "AGENT_COUNT=$AGENTS" -e "ROLE=$role" -e "PROJECT=$name" \
+      -e "MODEL=$MODEL" -e "SESSION_TIMEOUT=$LAB_SESSION_TIMEOUT" \
+      -e "MAX_BUDGET_USD=$LAB_MAX_BUDGET_USD" -e "KEEP_LOGS=$LAB_KEEP_LOGS" \
+      -v "$p/upstream.git:/upstream" \
+      -v "$p/logs/agent-$i:/logs" \
+      -v "$p/control:/control:ro" \
+      "$LAB_IMAGE" >/dev/null
+    say "started agent $i ($role)"
+  done
+
+  local n
+  for n in $("$DOCKER" ps -a --filter "label=lab.project=$name" --format '{{.Label "lab.agent"}}'); do
+    if [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -gt "$AGENTS" ]; then
+      say "stopping agent $n (scaled down)"
+      "$DOCKER" stop -t 60 "$(cname "$name" "$n")" >/dev/null || true
+      "$DOCKER" rm "$(cname "$name" "$n")" >/dev/null || true
+    fi
+  done
+}
+
+cmd_stop() {
+  local name="${1:-}"; [ -n "$name" ] || die "usage: lab stop <name>"
+  need_project "$name"
+  local ids=()
+  mapfile -t ids < <(agent_containers "$name")
+  if [ "${#ids[@]}" -gt 0 ]; then
+    say "stopping ${#ids[@]} agent(s); each gets up to 60s to wrap up..."
+    "$DOCKER" stop -t 60 "${ids[@]}" >/dev/null || true
+    "$DOCKER" rm "${ids[@]}" >/dev/null || true
+  fi
+  with_view "$name" "clear task locks after stop" apply_clear_locks
+  say "stopped $name"
+}
+
+cmd_pause() {
+  local name="${1:-}"; [ -n "$name" ] || die "usage: lab pause <name>"
+  need_project "$name"
+  touch "$(pdir "$name")/control/PAUSE"
+  say "paused $name: agents finish their current session, then wait (./lab resume $name)"
+}
+
+cmd_resume() {
+  local name="${1:-}"; [ -n "$name" ] || die "usage: lab resume <name>"
+  need_project "$name"
+  rm -f "$(pdir "$name")/control/PAUSE"
+  say "resumed $name"
+}
+
+cmd_steer() {
+  local name="${1:-}" msg="${2:-}"
+  [ -n "$name" ] && [ -n "$msg" ] || die 'usage: lab steer <name> "message"'
+  need_project "$name"
+  with_view "$name" "message for the agents" apply_message "$msg"
+  say "message added to NOTES.md; agents read it at the start of their next session"
+}
+
+cmd_rm() {
+  local name="${1:-}"; [ -n "$name" ] || die "usage: lab rm <name> --yes"
+  need_project "$name"
+  [ "${2:-}" = "--yes" ] || die "this deletes $name and all its history. Re-run with --yes to confirm."
+  local ids=()
+  mapfile -t ids < <(agent_containers "$name")
+  if [ "${#ids[@]}" -gt 0 ]; then "$DOCKER" rm -f "${ids[@]}" >/dev/null || true; fi
+  rm -rf "$(pdir "$name")"
+  say "deleted $name"
+}
+
+cmd_list() {
+  local d found=0
+  for d in "$PROJECTS"/*/; do
+    [ -d "$d/upstream.git" ] || continue
+    basename "$d"; found=1
+  done
+  [ "$found" = 1 ] || echo "no projects yet"
+}
+
+cmd_build() {
+  "$DOCKER" build -t "$LAB_IMAGE" "$LAB_ROOT/worker"
+}
+
+cmd_control() {
+  if [ "${1:-}" = "--foreground" ]; then
+    cd "$LAB_ROOT"
+    # Remote Control needs your claude.ai login, not an API key or setup-token.
+    unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN
+    export PATH="$HOME/.local/bin:$PATH"
+    while true; do
+      claude remote-control --name "Agent Lab" --remote-control-session-name-prefix lab \
+        --spawn same-dir --capacity "$LAB_RC_CAPACITY" --permission-mode default || true
+      echo "remote-control exited; restarting in 15s (Ctrl+C now to quit)"
+      sleep 15
+    done
+  fi
+  command -v tmux >/dev/null || die "tmux is required for the control room"
+  if tmux has-session -t lab-control 2>/dev/null; then
+    say "control room already running (attach: tmux attach -t lab-control)"; return 0
+  fi
+  tmux new-session -d -s lab-control "$LAB_ROOT/lab control --foreground"
+  say "control room started in tmux session 'lab-control'."
+  say "First time: run 'tmux attach -t lab-control', answer the one-time prompts, press space for the QR code, then Ctrl+B D to detach."
+}
+
+check() { # check <label> <hint> <command...>
+  local label="$1" hint="$2"; shift 2
+  if "$@" >/dev/null 2>&1; then echo "  ok    $label"; else echo "  FAIL  $label: $hint"; DOCTOR_OK=0; fi
+}
+py_ok() { python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))'; }
+claude_ok() { command -v claude || [ -x "$HOME/.local/bin/claude" ]; }
+secrets_private() { [ "$(stat -c %a "$SECRETS")" = 600 ]; }
+
+cmd_doctor() {
+  DOCTOR_OK=1
+  check "docker reachable" "install Docker and add yourself to the docker group" "$DOCKER" info
+  check "git" "install git" git --version
+  check "python3 >= 3.8" "install python3" py_ok
+  check "tmux" "install tmux (needed for the control room)" command -v tmux
+  check "claude on the host" "install Claude Code, then run claude and /login with your claude.ai account" claude_ok
+  check "worker image" "run ./lab build" "$DOCKER" image inspect "$LAB_IMAGE"
+  check "worker token in secrets/worker.env" "see README, step 3" has_token
+  if [ -f "$SECRETS" ]; then check "secrets/worker.env is private" "run chmod 600 secrets/worker.env" secrets_private; fi
+  check "control room running" "run ./lab control" tmux has-session -t lab-control
+  if [ "$(id -u)" = 0 ]; then
+    echo "  note  you're running as root. Use a normal user in the docker group instead: agents run with your uid, and Claude Code may refuse to skip permission prompts as root."
+  fi
+  if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
+    echo "  note  ANTHROPIC_API_KEY is set in this shell. That's fine: ./lab control unsets it, because Remote Control needs your claude.ai login."
+  fi
+  [ "$DOCTOR_OK" = 1 ]
+}
+
+cmd="${1:-help}"
+[ $# -gt 0 ] && shift
+case "$cmd" in
+  new) cmd_new "$@" ;;
+  start) cmd_start "$@" ;;
+  scale) [ $# -eq 2 ] || die "usage: lab scale <name> <N>"; cmd_start "$1" --agents "$2" ;;
+  stop) cmd_stop "$@" ;;
+  pause) cmd_pause "$@" ;;
+  resume) cmd_resume "$@" ;;
+  steer) cmd_steer "$@" ;;
+  rm) cmd_rm "$@" ;;
+  list) cmd_list ;;
+  status) exec "${STAT[@]}" status "$@" ;;
+  logs) exec "${STAT[@]}" logs "$@" ;;
+  wait) exec "${STAT[@]}" wait "$@" ;;
+  dashboard) exec "${STAT[@]}" serve --bind "$LAB_DASHBOARD_BIND" --port "$LAB_DASHBOARD_PORT" "$@" ;;
+  build) cmd_build ;;
+  control) cmd_control "$@" ;;
+  doctor) cmd_doctor ;;
+  help | -h | --help) usage ;;
+  *) die "unknown command: $cmd (try ./lab help)" ;;
+esac

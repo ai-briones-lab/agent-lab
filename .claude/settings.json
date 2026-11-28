@@ -1,0 +1,17 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(./lab *)",
+      "Bash(git -C projects/*)",
+      "Edit(./drafts/**)"
+    ],
+    "ask": [
+      "Bash(./lab rm *)"
+    ],
+    "deny": [
+      "Read(./secrets/**)",
+      "Edit(./secrets/**)",
+      "Bash(cat secrets*)"
+    ]
+  }
+}

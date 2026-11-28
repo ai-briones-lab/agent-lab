@@ -1,0 +1,4 @@
+projects/
+secrets/
+drafts/*
+!drafts/.gitkeep
