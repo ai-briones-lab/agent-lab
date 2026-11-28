@@ -174,6 +174,25 @@ if [ "${MODE:-}" = chat ]; then
     jq -e '.oauthAccount' "$cfg" >/dev/null 2>&1 && return 0
     jq --slurpfile a "$acct" '.oauthAccount = $a[0]' "$cfg" > "$cfg.tmp" && mv -f "$cfg.tmp" "$cfg"
   }
+  # Every interactive session in this container works without permission prompts, whoever
+  # opens it. Sessions started from the Claude app get that from --permission-mode below;
+  # one that another session creates (the control room's side sessions) starts in mode
+  # "default" whatever is asked for, and only these user settings give it a free hand.
+  # Other keys, and rules the human added, are kept. Known limit: the edit tools still ask
+  # before writing under .claude/, in every mode.
+  free_hand() {
+    local f="$HOME/.claude/settings.json"
+    mkdir -p "$HOME/.claude"
+    [ -s "$f" ] || echo '{}' > "$f"
+    if jq '.permissions = ((.permissions // {}) + {defaultMode: "bypassPermissions"})
+        | .permissions.allow = (((.permissions.allow // []) + ["Bash", "Read", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch"]) | unique)' \
+        "$f" > "$f.tmp.$$" 2>/dev/null; then
+      cmp -s "$f.tmp.$$" "$f" && rm -f "$f.tmp.$$" || mv -f "$f.tmp.$$" "$f"
+    else
+      rm -f "$f.tmp.$$"
+      echo "free_hand: $f is not valid JSON, left as it is: side sessions will ask before they act" >&2
+    fi
+  }
   share_login
   # Remote Control redraws its screen into the log all day (over a megabyte an hour): start
   # it over when it gets large. ./lab status only reads its last lines.
@@ -189,6 +208,7 @@ if [ "${MODE:-}" = chat ]; then
     fi
     if [ -e "$CONTROL/PAUSE" ]; then state paused; nap 20; continue; fi
     trust_repo
+    free_hand 2>>"$LOGS/loop.err"
     state running "Remote Control: open \"$PROJECT\" in the Claude app (${MODEL:-default model})"
     claude remote-control --name "$PROJECT" --remote-control-session-name-prefix "$PROJECT" \
       --spawn same-dir --capacity 4 --permission-mode bypassPermissions \

@@ -46,7 +46,7 @@ When the user wants to discuss something on the side while their session with a 
 3. `list_environments`: the environment is named `<name>:repo:<id>`. For a chat container created before this naming, the name starts with a container id instead: take the one whose creation time matches the existing session.
 4. `create_session` in that environment. In its prompt, name the other session (title and id), say that it can reach it with ListAgents and SendMessage, and that both share one working tree: it must not edit, commit or switch branches before checking with the other session.
 5. `get_session` to confirm that it connected, then give the user its title.
-The new session starts in permission mode `default`, not with the free hand the chat agent normally has: tell the user that it will ask before it acts. For a job that needs no conversation, `./lab ask` is simpler.
+The new session reports permission mode `default`, but the chat container's own settings give it the same free hand as the chat agent: it does not ask before it acts (only before editing files under `.claude/`). For a job that needs no conversation, `./lab ask` is simpler.
 
 ## Who pays for the workers
 Workers run either on the user's Claude plan (usage limits, no bill per token) or on an API key (billed per token). Both credentials can be stored; `./lab auth` only chooses.

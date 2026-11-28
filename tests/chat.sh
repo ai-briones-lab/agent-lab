@@ -89,6 +89,30 @@ H2="$T/home2"; HOME="$H2" share_login
 [ "$(cat "$H2/.claude/.credentials.json")" = second ] || fail "a fresh home does not see the shared login"
 ok "the worker links each home to the shared login, newest sign-in wins"
 
+# The settings that keep permission prompts away, written by worker/loop.sh at each start.
+hand="$(sed -n '/^  free_hand() {$/,/^  }$/p' "$SRC/worker/loop.sh")"
+[[ "$hand" == *"free_hand()"* ]] || fail "free_hand not found in worker/loop.sh"
+eval "$hand"
+grep -q '^    free_hand' "$SRC/worker/loop.sh" || fail "the chat loop never calls free_hand"
+H4="$T/home4"; S="$H4/.claude/settings.json"
+HOME="$H4" free_hand
+[ "$(jq -r .permissions.defaultMode "$S")" = bypassPermissions ] || fail "a fresh chat home does not get the no-prompt mode"
+for tool in Bash Read Edit Write NotebookEdit WebFetch WebSearch; do
+  jq -e --arg t "$tool" '.permissions.allow | index($t)' "$S" >/dev/null || fail "$tool is not allowed in a fresh chat home"
+done
+echo '{"model":"opus","permissions":{"defaultMode":"default","allow":["Bash","mcp__x"],"deny":["Read(./secret)"]}}' > "$S"
+HOME="$H4" free_hand
+[ "$(jq -c '[.model, .permissions.defaultMode, .permissions.deny]' "$S")" = '["opus","bypassPermissions",["Read(./secret)"]]' ] \
+  || fail "existing settings were not kept next to the no-prompt mode: $(cat "$S")"
+[ "$(jq -c '[.permissions.allow | (index("mcp__x") != null), (map(select(. == "Bash")) | length), length]' "$S")" = '[true,1,8]' ] \
+  || fail "the allow list was not merged: $(cat "$S")"
+before="$(stat -c %Y%i "$S")"; HOME="$H4" free_hand
+[ "$(stat -c %Y%i "$S")" = "$before" ] || fail "an up-to-date settings file was rewritten"
+echo 'not json' > "$S"
+err="$(HOME="$H4" free_hand 2>&1)"
+[ "$(cat "$S")" = 'not json' ] && [[ "$err" == *"not valid JSON"* ]] || fail "a broken settings file was overwritten or passed silently"
+ok "every session in a chat container gets a free hand from the user settings, other settings kept"
+
 rm -f "$CALLS" "$CALLS.created"; touch "$CALLS.created"
 
 : > "$CALLS"
@@ -101,4 +125,4 @@ lab chat demo --model opus >/dev/null 2>&1 || fail "--model refused"
 grep -q '^CHAT_MODEL=opus' "$P/project.env" || fail "--model not recorded"
 ok "validates and records --model"
 
-echo "PASS $passed/8"
+echo "PASS $passed/9"
