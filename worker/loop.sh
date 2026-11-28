@@ -6,6 +6,7 @@
 #   /upstream  shared bare git repo (only objects/ and refs/ are writable)
 #   /logs      this agent's log folder on the host (read-write)
 #   /control   project control folder on the host (read-only; PAUSE file lives here)
+#   /files     documents the human gave the project outside git (read-only)
 set -uo pipefail
 
 AGENT_ID="${AGENT_ID:?AGENT_ID is required}"
@@ -48,6 +49,13 @@ state() { # state <state> [detail]  -> /logs/state.json, read by the dashboard
     && mv -f "$LOGS/state.json.tmp" "$LOGS/state.json"
 }
 
+# One line for the session header when the human gave the project documents outside git.
+files_line() {
+  local n; n="$(find "${FILES:-/files}" -type f 2>/dev/null | wc -l)"
+  [ "$n" -gt 0 ] || return 0
+  echo "- The human gave this project $n document(s) that are not in git: ${FILES:-/files} (read-only). Look there when a task refers to a document or needs reference material; don't copy large files into the repo."
+}
+
 header() {
   cat <<EOF
 # Session context (written by the lab loop)
@@ -55,6 +63,7 @@ header() {
 - Session started $(date -u '+%Y-%m-%d %H:%M UTC'). Hard time limit: $SESSION_TIMEOUT, then you are stopped mid-work. Commit and push early and often.
 - No human is watching this session and nobody will answer questions. Make reasonable decisions and record them in the project's notes.
 - The environment variable AGENT_ID=$AGENT_ID is set; use it to seed anything random (like test sampling).
+$(files_line)
 
 ---
 
@@ -193,6 +202,15 @@ if [ "${MODE:-}" = chat ]; then
       echo "free_hand: $f is not valid JSON, left as it is: side sessions will ask before they act" >&2
     fi
   }
+  # A chat agent has no session header: its own memory file tells it about the documents.
+  files_note() {
+    local f="$HOME/.claude/CLAUDE.md"
+    [ -d "${FILES:-/files}" ] || return 0
+    grep -qs -- "${FILES:-/files}" "$f" && return 0
+    mkdir -p "$HOME/.claude"
+    printf '%s\n' "Documents the human gives this project without putting them in git are in ${FILES:-/files} (read-only, filled with \"lab files\" on the server). Look there when they mention a document." >> "$f"
+  }
+  files_note 2>>"$LOGS/loop.err"
   share_login
   # Remote Control redraws its screen into the log all day (over a megabyte an hour): start
   # it over when it gets large. ./lab status only reads its last lines.

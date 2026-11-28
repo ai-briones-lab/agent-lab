@@ -58,6 +58,8 @@ Projects
   lab scale <name> <N>              change the number of agents
   lab pause <name> | resume <name>  agents finish their current session, then wait
   lab stop <name>                   stop and remove the agent containers, clear task locks
+  lab files <name>                  where to put documents for the agents that are not in git, and
+                                    which ones are there (the agents read them in /files)
   lab publish <name> [--public]     push the project to GitHub (private unless --public), see lab.conf
   lab rm <name> --yes               delete a project and all its history
   lab list
@@ -118,6 +120,9 @@ upstream_mounts() { # upstream_mounts <project dir>: fills the array UPSTREAM_MO
   local u="$1/upstream.git"
   park_upstream_head "$1"
   UPSTREAM_MOUNTS=(-v "$u:/upstream:ro" -v "$u/objects:/upstream/objects" -v "$u/refs:/upstream/refs")
+  # Documents the human gives the project without putting them in git (see "lab files").
+  mkdir -p "$1/files"
+  UPSTREAM_MOUNTS+=(-v "$1/files:/files:ro")
 }
 # A push to the branch HEAD points at also locks HEAD, which agents can't write. So the
 # shared repo's HEAD names a branch nobody uses and every clone asks for main. Written as
@@ -619,6 +624,32 @@ cmd_chat() {
   fi
 }
 
+# files <name>: where the human puts documents for the project's agents that do not belong
+# in git (reference papers, exports, data). Every container of the project sees the folder
+# read-only at /files. Nothing here is ever run or parsed by the lab, only listed.
+cmd_files() {
+  local name="${1:-}"; [ -n "$name" ] && [ $# -eq 1 ] || die "usage: lab files <name>"
+  need_project "$name"
+  local d n id old=0; d="$(pdir "$name")/files"
+  mkdir -p "$d"
+  n="$(find "$d" -type f | wc -l)"
+  say "documents of $name: put them in $d"
+  say "its agents read them in /files (read-only); they are not in git and not published"
+  if [ "$n" -gt 0 ]; then
+    (cd "$d" && find . -type f -printf '%s\t%P\n' | sort -t "$(printf '\t')" -k2 | head -n 50 \
+      | while IFS="$(printf '\t')" read -r size path; do printf '  %6s  %s\n' "$(numfmt --to=iec "$size" 2>/dev/null || echo "$size")" "$path"; done)
+    [ "$n" -le 50 ] || echo "  ... and $((n - 50)) more"
+  else
+    echo "  (no documents yet)"
+  fi
+  for id in $(agent_containers "$name"); do
+    "$DOCKER" inspect -f '{{range .Mounts}}{{println .Destination}}{{end}}' "$id" 2>/dev/null | grep -x /files >/dev/null || old=$((old + 1))
+  done
+  if [ "$old" -gt 0 ]; then
+    say "$old container(s) of $name were created before it had this folder and don't see it: ./lab stop $name && ./lab start $name (chat agent: ./lab chat-stop $name, then ./lab chat $name)"
+  fi
+}
+
 # chat-stop <name>: end the chat agent and every session open with it. The container is
 # removed, so that the next "lab chat" creates it from the current worker image; what the
 # agent keeps (its clone is rebuilt from the shared repository, its home holds login,
@@ -1025,6 +1056,7 @@ case "$cmd" in
   ask) cmd_ask "$@" ;;
   auth) cmd_auth "$@" ;;
   chat) cmd_chat "$@" ;;
+  files) cmd_files "$@" ;;
   chat-stop) cmd_chat_stop "$@" ;;
   chat-login) cmd_chat_login "$@" ;;
   rm) cmd_rm "$@" ;;

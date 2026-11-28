@@ -114,6 +114,7 @@ agent-lab/
   secrets/chat-login/           claude.ai login shared by all chat agents (./lab chat-login, once)
   projects/<name>/
     upstream.git                the shared repo: the real project
+    files/                      documents you give the agents outside git (./lab files), read-only in /files
     view/                       a clone for you to read; ./lab steer pushes from here
     logs/agent-N/               session logs (stream-json), sessions.tsv, state.json
     logs/chat/                  the chat agent's state and log; asks/ holds ./lab ask messages and answers
@@ -138,6 +139,10 @@ Store or replace a credential with `./lab auth set plan` or `./lab auth set api`
 `./lab chat <name>` starts one agent in the project that you talk to from the Claude app (Code tab), on the claude.ai login you give it once with `./lab chat-login`. `./lab status` shows such a project as `chat` with the number of sessions you have open. `./lab chat-stop <name>` ends the agent and the sessions open with it: its container is removed, with whatever it did not push, while its login, settings and memory stay in the project. `./lab chat <name>` brings it back on the current worker image. Every session in a chat container works without permission prompts, whoever opened it (only edits under `.claude/` still ask).
 
 `./lab ask <name> "message"` lets the control room hand that agent a message without you relaying it. The message starts a separate headless session in the chat agent's container: same clone, same login (plan usage, never the workers' API key), same project instructions and memory, beside whatever session you have open. It does the work and its answer is printed. If it takes longer than `--wait` seconds (100 by default), the command returns a request id and `./lab ask <name> --result [id]` prints the answer later; `LAB_ASK_TIMEOUT` (30 minutes) bounds one request. Two things to know: the session you have open does not see the message or the answer, and both sessions work in the same files, so don't have them edit the same thing at once.
+
+### Documents that are not in git
+
+`./lab files <name>` prints the folder of a project where you put documents for its agents that do not belong in the repository (papers, exports, data), and lists what is there. Copy files into it on the server. Every container of the project sees the folder read-only at `/files`: worker sessions are told when it holds something, a chat agent has a note in its memory. The documents are never committed, published or run by the lab. Containers created before a project had the folder don't see it until they are recreated; the command says so.
 
 ### Publishing a project to GitHub
 
