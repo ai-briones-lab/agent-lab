@@ -125,4 +125,18 @@ lab chat demo --model opus >/dev/null 2>&1 || fail "--model refused"
 grep -q '^CHAT_MODEL=opus' "$P/project.env" || fail "--model not recorded"
 ok "validates and records --model"
 
-echo "PASS $passed/9"
+# chat-stop: the container goes away, the project and the agent's home stay.
+: > "$CALLS"
+out="$(lab chat-stop demo 2>&1)" || fail "lab chat-stop failed: $out"
+grep -q '^stop .*lab-demo-chat' "$CALLS" && grep -q '^rm .*lab-demo-chat' "$CALLS" || fail "the chat container was not stopped and removed: $(cat "$CALLS")"
+[[ "$out" == *"sessions are closed"* && "$out" == *"./lab chat demo"* ]] || fail "chat-stop does not say what happened and how to come back: $out"
+[ -d "$P/chat-home" ] && [ -d "$P/upstream.git" ] || fail "chat-stop removed more than the container"
+rm -f "$CALLS.created"; : > "$CALLS"
+out="$(lab chat-stop demo 2>&1)" || fail "chat-stop failed without a container: $out"
+[[ "$out" == *"no chat agent running"* ]] && ! grep -q '^rm ' "$CALLS" || fail "chat-stop without a container: $out"
+if lab chat-stop nosuch >/dev/null 2>&1; then fail "chat-stop accepted an unknown project"; fi
+lab chat demo >/dev/null 2>&1 || fail "lab chat after chat-stop failed"
+grep -q '^run .*--name lab-demo-chat' "$CALLS" || fail "lab chat after chat-stop did not create a new container"
+ok "chat-stop removes the container only, and lab chat creates it again"
+
+echo "PASS $passed/10"

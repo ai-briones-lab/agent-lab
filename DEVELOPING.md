@@ -22,7 +22,7 @@ The lab is developed inside itself: a chat agent works on this repository in the
 `lab` is the CLI (bash). `labstat.py` and `labdash.py` are status and the dashboard (Python standard library only). `worker/` is the agent image and its loop. `templates/` is copied into new worker-team projects. `host/` holds example files for running the lab in a VM.
 
 ## What is planned next
-1. Closing sessions: `./lab chat-stop <name>`, and `./lab control --restart` to drop all control-room sessions.
+1. Closing single sessions. `./lab chat-stop <name>` and `./lab control --restart` close all of an agent's sessions at once; nothing closes one session, or tells which ones are open (see `BACKLOG.md`).
 2. Tools per project, changed on demand: a tool list kept with the project and `./lab tools <name> add|remove|list <package...>`, which builds a small image layer on the worker image and recreates that project's containers. It must survive container recreation and show in `./lab status`. No predefined tool sets.
 3. Project documents: a per-project `files/` directory the human fills, mounted in the project's containers, for documents that are not in git.
 4. Later: waking a waiting agent instead of restarting sessions, board timestamps stamped by the lab, pause noticed by agents idling in the done state.
@@ -36,3 +36,5 @@ These were built with stub `docker` and a fake `claude`, so watch them on the fi
 - The worker changes (one task per session, the wait while every task is claimed, the output caps, the context columns of `sessions.tsv`) have not run in a real worker container. `BASH_MAX_OUTPUT_LENGTH` and `CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS` are settings Claude Code 2.1 knows; that they cut output as intended was not measured.
 - `./lab auth plan|api --restart` against real containers.
 - That the environment of a chat agent is named after the container's hostname comes from the control room's observation; whether `--hostname <project>` gives `<project>:repo:<id>` shows on the first chat container created after the upgrade.
+- `./lab control --restart` was tested with a stub `tmux`. Run from inside the control room, it relies on a detached helper (`setsid`) surviving the end of the tmux session it was started in, and under the systemd unit on the new tmux server staying in the service: watch the first real one.
+- `./lab link` on a real login: whether `~/.local/bin` is on `PATH` depends on the machine's shell profile; the command says so when it is not.

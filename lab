@@ -80,6 +80,8 @@ Chat
                                     an agent you talk to from the Claude app (Remote Control),
                                     in a new or existing project; default model: LAB_CHAT_MODEL.
                                     --from starts a new project as an unchanged copy of a repository
+  lab chat-stop <name>              end the chat agent and the sessions open with it; "lab chat" starts
+                                    it again, on the current worker image
   lab chat-login <name> [--code C]  sign the chat agent in to claude.ai (once)
 
 Billing of the worker agents
@@ -93,7 +95,8 @@ Setup
   lab upgrade --apply <commit>      test that version, install it only if every test passes
   lab upgrade --rollback            go back to the version installed before the last upgrade
   lab link                          make "lab" a command you can type in any directory (~/.local/bin)
-  lab control                       start the Remote Control "control room" in tmux
+  lab control [--restart]           start the Remote Control "control room" in tmux; --restart closes
+                                    every session open with it and starts it afresh
   lab doctor                        check that everything is set up
 
 Roles: builder (default), tester, reviewer, docs.
@@ -616,6 +619,22 @@ cmd_chat() {
   fi
 }
 
+# chat-stop <name>: end the chat agent and every session open with it. The container is
+# removed, so that the next "lab chat" creates it from the current worker image; what the
+# agent keeps (its clone is rebuilt from the shared repository, its home holds login,
+# settings and memory) stays in the project.
+cmd_chat_stop() {
+  local name="${1:-}"; [ -n "$name" ] && [ $# -eq 1 ] || die "usage: lab chat-stop <name>"
+  need_project "$name"
+  local c st; c="$(cname "$name" chat)"
+  st="$("$DOCKER" inspect -f '{{.State.Status}}' "$c" 2>/dev/null || true)"
+  if [ -z "$st" ]; then say "$name has no chat agent running"; return 0; fi
+  "$DOCKER" stop -t 30 "$c" >/dev/null 2>&1 || true
+  "$DOCKER" rm -f "$c" >/dev/null || die "couldn't remove the chat container of $name"
+  say "stopped the chat agent of $name: its sessions are closed. Work that was not pushed is lost with the container; its login and memory are kept."
+  say "start it again (on the current worker image) with: ./lab chat $name"
+}
+
 # chat-login <name> [--code CODE]: run "claude auth login" in the chat container inside tmux,
 # print the sign-in URL, then type the code the browser gives back.
 cmd_chat_login() {
@@ -861,7 +880,7 @@ upgrade_apply() {
   fi
   say "installed $(kit log -1 --format='%h %s' HEAD) (before: $(short refs/lab/previous))"
   restart_dashboard
-  say "agents already running keep the previous worker image until their project is stopped and started again"
+  say "agents already running keep the previous worker image until their project is stopped and started again (a chat agent: ./lab chat-stop <name>, then ./lab chat <name>)"
   upgrade_push || die "the new version is installed, but the push to $LAB_UPGRADE_PUSH failed. Retry with: ./lab upgrade --apply $(short "$CAND")"
 }
 
@@ -941,6 +960,19 @@ cmd_control() {
     done
   fi
   command -v tmux >/dev/null || die "tmux is required for the control room"
+  case "${1:-}" in
+    "") ;;
+    --restart)
+      if tmux has-session -t lab-control 2>/dev/null; then
+        # Detached and delayed: this command may run inside the control room it ends, and
+        # must have answered and outlive it.
+        setsid bash -c 'sleep 2; tmux kill-session -t lab-control; sleep 2; exec tmux new-session -d -s lab-control "$1"' \
+          lab-control-restart "$LAB_ROOT/lab control --foreground" >/dev/null 2>&1 </dev/null &
+        say "restarting the control room: every session open with it closes in a moment. Open a new one in the Claude app (it picks up the current instructions and permissions)."
+        return 0
+      fi ;;
+    *) die "usage: lab control [--restart]" ;;
+  esac
   if tmux has-session -t lab-control 2>/dev/null; then
     say "control room already running (attach: tmux attach -t lab-control)"; return 0
   fi
@@ -993,6 +1025,7 @@ case "$cmd" in
   ask) cmd_ask "$@" ;;
   auth) cmd_auth "$@" ;;
   chat) cmd_chat "$@" ;;
+  chat-stop) cmd_chat_stop "$@" ;;
   chat-login) cmd_chat_login "$@" ;;
   rm) cmd_rm "$@" ;;
   publish) cmd_publish "$@" ;;
