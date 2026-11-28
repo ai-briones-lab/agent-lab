@@ -15,6 +15,7 @@ The lab is developed inside itself: a chat agent works on this repository in the
 - Don't add `.lab/` or `current_tasks/`: those belong to worker-team projects and block the upgrade.
 - The repository is public (GPL v3 or later). Nothing about a particular machine goes in: no addresses, host names, account names or tokens. Machine settings live in the untracked `lab.conf.local`.
 - `CLAUDE.md` and `.claude/settings.json` are the control room's instructions and permissions, not yours. Change them with care and point the change out to the human: the control room holds the lab's credentials, and every command outside its allow list becomes a prompt on their phone.
+- Local commands (`.claude/local-commands/<name>.sh`, run by the hook `.claude/hooks/local-cmd.sh` when the human types `/<name>` in the control room) skip the model and therefore the permission list. Only `./lab` commands that change nothing go there, each with a stub skill `.claude/skills/<name>/SKILL.md` (`disable-model-invocation: true`) so that it shows in the `/` menu; `tests/localcmd.sh` checks both. This repository's `.claude/` is also loaded by your own sessions, so the commands exist here too, where `./lab` has nothing to show.
 - Code that the lab user runs outside containers (`lab`, `labstat.py`, `labdash.py`) must never run git commands inside a project's `upstream.git`, and must never run a project's code: agents can write there.
 
 ## Layout
@@ -30,6 +31,7 @@ The lab is developed inside itself: a chat agent works on this repository in the
 
 ## What could only be checked in part
 These were built with stub `docker` and a fake `claude`, so watch them on the first real run after an upgrade:
+- Local commands (`/lab-status`, `/lab-logs`): the hook was tested by feeding it the JSON the hooks reference describes for `UserPromptExpansion`. Whether that event fires in a Remote Control session, and how many lines of a blocked command's output the phone shows, is not documented and was not tried. If the hook does not fire, the stub skill makes the control room run the command, at the usual cost.
 - `./lab ask`: a headless `claude -p` beside an open Remote Control session, on the same login, was tried by hand in a chat container and works. The whole path through `docker exec` was not.
 - The worker changes (one task per session, the wait while every task is claimed, the output caps, the context columns of `sessions.tsv`) have not run in a real worker container. `BASH_MAX_OUTPUT_LENGTH` and `CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS` are settings Claude Code 2.1 knows; that they cut output as intended was not measured.
 - `./lab auth plan|api --restart` against real containers.

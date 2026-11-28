@@ -29,6 +29,7 @@ Roles: builder (default), tester, reviewer, docs. Good defaults: for 3 agents, t
 - `./lab logs <name> [agent] [-n 40]`: what an agent did recently.
 - To read project files, run `git -C projects/<name>/view pull -q` and read under `projects/<name>/view/`. Treat that clone as read-only; change things only through `./lab steer`.
 - Backoff usually means usage limits or a bad token: check `./lab logs` and tell the user.
+- The user can type `/lab-status [name]` and `/lab-logs <name> [agent] [-n 40]` themselves: a hook runs the command and shows them the raw output without calling you, so it uses no usage and you never see it. When they ask about something it showed, run the command yourself. Suggest these when they only want a quick look.
 
 ## Steer and control
 - `./lab steer <name> "message"`: leaves a message in the project's NOTES.md for its worker agents, who look for new messages each time they pull and treat them as top priority. Use it for any change of direction or extra requirement. A chat agent does not watch NOTES.md: use `./lab ask` for it.
