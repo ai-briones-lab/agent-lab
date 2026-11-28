@@ -34,6 +34,7 @@ fi
 : "${LAB_UPGRADE_REFUSE:=}"
 : "${LAB_UPGRADE_TEST_TIMEOUT:=900}"
 : "${LAB_ASK_TIMEOUT:=30m}"
+: "${LAB_NEW_WAIT:=45}"   # seconds "lab chat --new" waits for the new session's link
 DOCKER="${LAB_DOCKER:-docker}"   # override only for testing
 CURL="${LAB_CURL:-curl}"         # override only for testing
 PROJECTS="$LAB_ROOT/projects"
@@ -86,6 +87,9 @@ Chat
                                     an agent you talk to from the Claude app (Remote Control),
                                     in a new or existing project; default model: LAB_CHAT_MODEL.
                                     --from starts a new project as an unchanged copy of a repository
+  lab chat <name> --new [--title T] [--prompt P]
+                                    open one more session with that agent, beside the ones already
+                                    open; it starts on the prompt if there is one, and prints its link
   lab chat-stop <name>              end the chat agent and the sessions open with it; "lab chat" starts
                                     it again, on the current worker image
   lab chat-login <name> [--code C]  sign the chat agent in to claude.ai (once)
@@ -587,11 +591,14 @@ start_chat() { # start_chat <name> <model>
 }
 
 cmd_chat() {
-  local name="${1:-}"; [ -n "$name" ] || die "usage: lab chat <name> [--model M] [--from GIT_URL]"; shift
-  local model="$LAB_CHAT_MODEL" from=""
+  local name="${1:-}"; [ -n "$name" ] || die "usage: lab chat <name> [--model M] [--from GIT_URL] [--new [--title T] [--prompt P]]"; shift
+  local model="$LAB_CHAT_MODEL" from="" new=0 title="" prompt="" model_given=0
   while [ $# -gt 0 ]; do
     case "$1" in
-      --model) model="${2:?--model needs a name}"; shift 2 ;;
+      --new) new=1; shift ;;
+      --title) title="${2:?--title needs a text}"; new=1; shift 2 ;;
+      --prompt) prompt="${2:?--prompt needs a text}"; new=1; shift 2 ;;
+      --model) model="${2:?--model needs a name}"; model_given=1; shift 2 ;;
       --from) from="${2:?--from needs a git URL or path}"; shift 2 ;;
       *) die "unknown option: $1" ;;
     esac
@@ -622,8 +629,14 @@ cmd_chat() {
     set_env "$p" AGENTS 0
     say "created $name (chat only)"
   fi
+  # One more session for an agent that exists keeps the model it was given.
+  if [ "$new" = 1 ] && [ "$model_given" = 0 ]; then
+    model="$(sed -n 's/^CHAT_MODEL=//p' "$p/project.env" | tail -n 1)"
+    [[ "$model" =~ $model_re ]] || model="$LAB_CHAT_MODEL"
+  fi
   set_env "$p" CHAT_MODEL "$model"
   start_chat "$name" "$model"
+  if [ "$new" = 1 ]; then chat_new "$name" "$title" "$prompt"; return 0; fi
   if chat_signed_in "$name"; then
     say "open the \"$name\" session in the Claude app (Code tab)"
   else
@@ -744,6 +757,60 @@ cmd_files() {
   if [ "$old" -gt 0 ]; then
     say "$old container(s) of $name were created before it had this folder and don't see it: ./lab stop $name && ./lab start $name (chat agent: ./lab chat-stop $name, then ./lab chat $name)"
   fi
+}
+
+# Runs in the chat container: lab-new <id>, with the title and the opening prompt in the
+# environment. An interactive Claude Code session with Remote Control, beside the server
+# that waits for sessions from the app: it shows up in the Claude app under its title.
+# "script" gives it the terminal it needs; what it draws there is only read for the link.
+# Not in mode bypassPermissions: in a terminal that mode first asks for a confirmation
+# nobody is there to give. The allow list in the chat home (worker/loop.sh, free_hand)
+# gives the session its free hand.
+NEW_SCRIPT='
+id="$1"; d="${LAB_NEW_DIR:-/logs/sessions}"
+export HOME="${LAB_NEW_HOME:-/home/chat}"
+unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN   # the claude.ai login, never a worker credential
+[ -z "${MODEL:-}" ] || export ANTHROPIC_MODEL="$MODEL"
+cd "${LAB_NEW_WORK:-/work/repo}" || exit 1
+mkdir -p "$d"
+script -qfc "claude --remote-control \"\$LAB_TITLE\" --permission-mode acceptEdits \${LAB_PROMPT:+-- \"\$LAB_PROMPT\"}" /dev/null < /dev/null 2>&1 \
+  | { esc="$(printf "\033")"   # read up to each escape sequence: the screen has few line ends, and a filter would wait for one
+      while IFS= read -r -d "$esc" chunk; do
+        if [[ "$chunk" =~ https://claude\.ai/code/session_[A-Za-z0-9]+ ]]; then
+          echo "${BASH_REMATCH[0]}" > "$d/$id.url.tmp"; mv -f "$d/$id.url.tmp" "$d/$id.url"; break
+        fi
+      done
+      cat > /dev/null; }
+'
+
+chat_new() { # chat_new <name> <title> <prompt>: open one more session with the project's chat agent
+  local name="$1" title="$2" prompt="$3" c d id url="" waited=0; c="$(cname "$name" chat)"
+  chat_signed_in "$name" || die "the chat agent of $name is not signed in yet: ./lab chat-login $name"
+  title="$(printf '%s' "$title" | tr -d '\000-\037' | cut -c1-100)"
+  [ -n "$title" ] || title="side session $(date +%H:%M)"
+  [[ "$title" == "$name"* ]] || title="$name: $title"   # sessions of a project are found by its name
+  d="$(pdir "$name")/logs/chat"
+  [ ! -L "$d" ] && [ ! -L "$d/sessions" ] || die "logs/chat/sessions of $name is a link: not touching it"
+  # A container that just started is still cloning the project.
+  while ! "$DOCKER" exec "$c" test -d /work/repo/.git 2>/dev/null; do
+    [ "$waited" -lt 30 ] || die "the chat agent of $name has no clone of the project yet: look at ./lab status $name"
+    sleep 1; waited=$((waited + 1))
+  done
+  id="$(date +%Y%m%d-%H%M%S)-$$"
+  "$DOCKER" exec -d -e "LAB_TITLE=$title" -e "LAB_PROMPT=$prompt" "$c" bash -c "$NEW_SCRIPT" lab-new "$id" \
+    || die "couldn't reach the chat container of $name"
+  waited=0
+  while [ "$waited" -lt "$LAB_NEW_WAIT" ]; do
+    url="$("${STAT[@]}" _read-file "$d/sessions" "$id.url" 200 2>/dev/null || true)"
+    [ -z "$url" ] || break
+    sleep 1; waited=$((waited + 1))
+  done
+  if [[ "$url" =~ ^https://claude\.ai/code/session_[A-Za-z0-9]+$ ]]; then
+    say "opened \"$title\" with the chat agent of $name: $url"
+  else
+    say "started \"$title\" with the chat agent of $name, but it gave no link within ${LAB_NEW_WAIT}s: look for it in the Claude app (Code tab)"
+  fi
+  [ -z "$prompt" ] || say "it is working on the opening prompt; it acts without asking, like the chat agent"
 }
 
 # chat-stop <name>: end the chat agent and every session open with it. The container is

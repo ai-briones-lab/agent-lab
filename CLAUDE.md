@@ -44,13 +44,11 @@ Roles: builder (default), tester, reviewer, docs. Good defaults: for 3 agents, t
 - `./lab publish <name>` pushes a project to GitHub as a private repository. Run it only when the user asks. Add `--public` only when the user explicitly asks for a public repository: it makes the code visible to everyone.
 
 ## A second chat session in the same project
-When the user wants to discuss something on the side while their session with a project's chat agent keeps working, open another session in that agent's environment with your session tools. No `./lab` command does this.
-1. `./lab chat <name>` makes sure the chat container runs, and `./lab status <name>` shows how many sessions are open.
-2. `list_sessions`: find the project's existing session (its title starts with the project's name).
-3. `list_environments`: the environment is named `<name>:repo:<id>`. For a chat container created before this naming, the name starts with a container id instead: take the one whose creation time matches the existing session.
-4. `create_session` in that environment. In its prompt, name the other session (title and id), say that it can reach it with ListAgents and SendMessage, and that both share one working tree: it must not edit, commit or switch branches before checking with the other session.
-5. `get_session` to confirm that it connected, then give the user its title.
-The new session reports permission mode `default`, but the chat container's own settings give it the same free hand as the chat agent: it does not ask before it acts (only before editing files under `.claude/`). For a job that needs no conversation, `./lab ask` is simpler.
+When the user wants to discuss something on the side while their session with a project's chat agent keeps working, or wants a new session there for a job they will follow, one command opens it:
+
+`./lab chat <name> --new --title "short title" --prompt "what the session should start on"`
+
+It starts the chat container if needed, opens the session beside the others and prints its title and link: give the user the title. Both options are optional; without a prompt the session waits for the user. The session acts without asking, like the chat agent (only edits under `.claude/` still ask). All sessions of a project share one working tree: when another session is at work there, say so in the prompt, and that it must check with that session (ListAgents, SendMessage) before it edits, commits or switches branches. Don't create such sessions with your session tools: that takes more steps and gains nothing. For a job that needs no conversation, `./lab ask` is simpler.
 
 ## Who pays for the workers
 Workers run either on the user's Claude plan (usage limits, no bill per token) or on an API key (billed per token). Both credentials can be stored; `./lab auth` only chooses.
