@@ -4,7 +4,7 @@ You are the first agent on a brand-new project, and the other agents are waiting
 
 1. Read `SPEC.md` carefully. If the repo already contains code, read enough of it to understand its structure.
 2. If SPEC.md leaves the tech stack open, choose boring, well-known tools that are installed or install with one command. Record the choice and the reason under **Decisions** in `NOTES.md`.
-3. Create a minimal skeleton that builds and runs.
+3. Create a minimal skeleton that builds and runs, with a `.gitignore` for what the tools generate (caches, build output, dependencies): untracked leftovers get in the way of every agent's pull.
 4. Create an executable `test.sh` at the repo root:
    - `./test.sh` runs everything. `./test.sh --fast` runs a quick subset, under about 2 minutes. When the suite is large, `--fast` runs a random sample seeded by `$AGENT_ID`, so different agents cover different tests.
    - Output stays short, because agents pay for every line they read: one line per failure starting with `ERROR` and giving the reason (at most 20, then a count of the rest), and a last line with the summary, such as `PASS 12/40`. Nothing for tests that pass. Verbose output goes to a log file under `/tmp`.

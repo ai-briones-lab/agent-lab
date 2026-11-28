@@ -9,15 +9,13 @@ Collected while the lab was set up and its first projects ran. None of it is sch
 - Everything the lab publishes stays open source (GPL v3 or later). Projects are private by default.
 
 ## Findings from the first projects
-- New worker projects track `__pycache__`: the bootstrap should write a `.gitignore`, otherwise trees are dirty before the first pull.
-- Agents wait by ending and restarting sessions: in a three-agent run, about 6 of 14 sessions only wrote "nothing for me", roughly a third of the cost. Waiting should cost nothing.
+- Agents wait by ending and restarting sessions: in a three-agent run, about 6 of 14 sessions only wrote "nothing for me", roughly a third of the cost. Waiting should cost nothing. Done for the case where every open task is claimed (the loop waits without a session); an agent whose tasks are blocked for another reason still finds out inside a session.
 - Agents invent the timestamps they write on the shared board (out of order, in the future). Times should come from the lab or from git.
-- `NOTES.md` fills up with waiting lines.
+- `NOTES.md` fills up with waiting lines. New projects give each agent its own `notes/agent-N.md`; check on the next run that the shared file stays short.
 - `./lab pause` is not noticed by agents idling in the done state (they sleep 300 s before looking).
 - A tester agent ran no session at all in a small two-agent project: check that roles other than builder get work.
 - Containers of finished or stopped projects stay up and idle (worker containers after `DONE.md`, a chat container after its project is stopped). Decide when they are removed, and show them in `./lab status`.
-- `./lab status` reports a chat-only project as "bootstrapping".
-- The phone app keeps listing sessions that no longer exist and does not say so: the lab should be the place that tells which sessions are really open.
+- The phone app keeps listing sessions that no longer exist and does not say so: the lab should be the place that tells which sessions are really open. `./lab status` now gives the number of open sessions per chat agent, not yet which ones.
 
 ## Control room permissions
 - The allow rule `Bash(git -C projects/*)` is broader than what the control room needs (reading a project's view): it also allows writing, and running git inside `upstream.git`, which the kit itself avoids. Narrow it to what reading needs, or replace it with a `./lab` command that shows project files.

@@ -38,6 +38,7 @@ ok "creates a chat-only project without needing a worker token"
 
 run="$(grep '^run ' "$CALLS")"
 [ "$(printf '%s\n' "$run" | wc -l)" = 1 ] || fail "expected exactly one container, got: $run"
+[[ "$run" == *"--hostname demo "* ]] || fail "the container is not named after the project, so its environment can't be found in the Claude app: $run"
 [[ "$run" == *"--name lab-demo-chat"* && "$run" == *"-e MODE=chat"* && "$run" == *"-e MODEL=claude-fable-5-2"* ]] \
   || fail "chat container not started as expected: $run"
 [[ "$run" == *"$P/chat-home:/home/chat"* ]] || fail "the login directory is not mounted"

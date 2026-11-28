@@ -553,7 +553,9 @@ start_chat() { # start_chat <name> <model>
   if [ -n "$st" ]; then "$DOCKER" start "$c" >/dev/null; say "restarted the chat agent"; return 0; fi
   mkdir -p "$p/logs/chat" "$p/chat-home" "$CHAT_LOGIN"; chmod 700 "$p/chat-home" "$CHAT_LOGIN"
   upstream_mounts "$p"
-  "$DOCKER" run -d -t --init --name "$c" \
+  # The hostname shows up in the name of the agent's environment in the Claude app
+  # ("<hostname>:repo:..."): with the project's name, its sessions can be told apart.
+  "$DOCKER" run -d -t --init --name "$c" --hostname "$name" \
     --restart unless-stopped --stop-timeout 30 \
     --user "$(id -u):$(id -g)" \
     --label "lab.project=$name" --label "lab.agent=chat" \

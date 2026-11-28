@@ -38,6 +38,15 @@ Roles: builder (default), tester, reviewer, docs. Good defaults: for 3 agents, t
 - `./lab rm <name> --yes` deletes a project and its history. Only after the user explicitly confirms.
 - `./lab publish <name>` pushes a project to GitHub as a private repository. Run it only when the user asks. Add `--public` only when the user explicitly asks for a public repository: it makes the code visible to everyone.
 
+## A second chat session in the same project
+When the user wants to discuss something on the side while their session with a project's chat agent keeps working, open another session in that agent's environment with your session tools. No `./lab` command does this.
+1. `./lab chat <name>` makes sure the chat container runs, and `./lab status <name>` shows how many sessions are open.
+2. `list_sessions`: find the project's existing session (its title starts with the project's name).
+3. `list_environments`: the environment is named `<name>:repo:<id>`. For a chat container created before this naming, the name starts with a container id instead: take the one whose creation time matches the existing session.
+4. `create_session` in that environment. In its prompt, name the other session (title and id), say that it can reach it with ListAgents and SendMessage, and that both share one working tree: it must not edit, commit or switch branches before checking with the other session.
+5. `get_session` to confirm that it connected, then give the user its title.
+The new session starts in permission mode `default`, not with the free hand the chat agent normally has: tell the user that it will ask before it acts. For a job that needs no conversation, `./lab ask` is simpler.
+
 ## Who pays for the workers
 Workers run either on the user's Claude plan (usage limits, no bill per token) or on an API key (billed per token). Both credentials can be stored; `./lab auth` only chooses.
 - `./lab auth status` shows the mode in use, which credentials are stored, and which projects still run on the other one. It never shows a credential.
