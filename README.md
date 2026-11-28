@@ -84,6 +84,7 @@ You can edit `.lab/AGENT_PROMPT.md` in a project's repo to change how its agents
 ```
 agent-lab/
   lab, labstat.py, lab.conf     CLI, status, settings
+  lab.conf.local                optional: settings of this machine, not tracked by git
   labdash.py                    the web dashboard (./lab dashboard)
   CLAUDE.md, .claude/           instructions and permissions for the control room
   worker/                       Dockerfile and loop.sh for agent containers
@@ -105,6 +106,18 @@ agent-lab/
 `./lab publish <name>` creates a repository named after the project under `LAB_GITHUB_OWNER` (set it in `lab.conf`) and pushes the project's `main` branch to it. The repository is private unless you add `--public`. Running it again pushes the new commits; it never changes the visibility of a repository that already exists. If the project has no license file, the one named by `LAB_PUBLISH_LICENSE` is added first (by default the lab's own, GPL v3).
 
 It needs a GitHub token in `secrets/github.env`, as a single line `GITHUB_TOKEN=...`, with `chmod 600`. Use a fine-grained token limited to that organization, with Administration and Contents set to read and write: a dedicated organization keeps the token away from your personal repositories. The token is used by `./lab` on the server only. Agent containers never see it.
+
+### Letting the lab upgrade itself
+
+The lab can be developed like any of its projects. `./lab chat agent-lab --from <git URL of this repository>` creates a project that is an unchanged copy of the lab and starts a chat agent in it. That agent works in its container, where nothing asks for permission, and pushes to the project's `main` branch. Nothing it does reaches the running lab by itself.
+
+- `./lab upgrade` shows what the project has that the running lab does not: the commits, the files, and a note when the control room's instructions or permissions change. It runs none of the new code.
+- `./lab upgrade --apply <commit>` takes exactly the commit that was shown, runs every script in its `tests/` on a separate copy, and builds the worker image from it. If anything fails, the running lab is left as it was. Otherwise the lab's files move to that commit, the dashboard service restarts, and the commit is pushed to the remote named by `LAB_UPGRADE_PUSH` if you set one (with the token from `secrets/github.env`).
+- `./lab upgrade --rollback` returns to the version and worker image from before the last upgrade. It does not rewrite what was pushed.
+
+The control room asks you before the last two (`.claude/settings.json`). That approval matters: the tests and the new version run as your lab user, outside any container, so read what `./lab upgrade` shows before you agree. Agents that are already running keep the previous worker image until their project is stopped and started again.
+
+Keep the settings of your machine in `lab.conf.local`, which git ignores: an upgrade refuses to run over tracked files that were edited by hand. The project must contain the installed version (the upgrade only moves forward), so a change made elsewhere has to be pulled into the project first.
 
 ## Costs and safety
 

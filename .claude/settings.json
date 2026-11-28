@@ -12,7 +12,8 @@
     ],
     "ask": [
       "Bash(./lab rm *)",
-      "Bash(./lab publish *--public*)"
+      "Bash(./lab publish *--public*)",
+      "Bash(./lab upgrade --*)"
     ],
     "deny": [
       "Read(./secrets/**)",

@@ -27,6 +27,14 @@ Roles: builder (default), tester, reviewer, docs. Good defaults: for 3 agents, t
 - `./lab rm <name> --yes` deletes a project and its history. Only after the user explicitly confirms.
 - `./lab publish <name>` pushes a project to GitHub as a private repository. Run it only when the user asks. Add `--public` only when the user explicitly asks for a public repository: it makes the code visible to everyone.
 
+## Upgrade the lab itself
+The lab's own code is developed in the project `agent-lab` by its chat agent. Never edit the lab's files here (`lab`, `*.py`, `worker/`, `tests/`, `CLAUDE.md`, `.claude/`): ask that agent to make the change (the user talks to it in the Claude app), then install it.
+1. `./lab upgrade` shows the commits waiting in the project and runs nothing. Summarize them for the user in a few lines, and always mention a NOTE about changed control room instructions or permissions.
+2. When the user agrees, run the `./lab upgrade --apply <commit>` line it printed, alone. The user gets one approval prompt. It tests that commit and installs it only if every test passes; report the last lines either way.
+3. If it says BLOCKED or a test fails, nothing was changed: pass the reason on to the project's agent or the user. Don't work around it.
+4. `./lab upgrade --rollback` goes back to the version before the last upgrade. Only when the user asks.
+New instructions and permissions apply to control-room sessions started after the upgrade.
+
 ## Watch and notify
 When the user asks to be told when something happens ("ping me when it's done", "tell me if it gets stuck"), run `./lab wait <name>` in the background. Its first line says what happened (DONE, STUCK, STALLED, STOPPED, PAUSED, or STILL RUNNING after 110 minutes). When it returns, send the user a push notification with that line and a one-line status. On STILL RUNNING with a healthy project, start it again without notifying.
 

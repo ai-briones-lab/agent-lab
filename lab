@@ -9,6 +9,11 @@ if [ -f "$LAB_ROOT/lab.conf" ]; then
   # shellcheck source=/dev/null
   . "$LAB_ROOT/lab.conf"
 fi
+# Settings of this machine, untracked, so that "lab upgrade" never meets a changed lab.conf.
+if [ -f "$LAB_ROOT/lab.conf.local" ]; then
+  # shellcheck source=/dev/null
+  . "$LAB_ROOT/lab.conf.local"
+fi
 : "${LAB_IMAGE:=lab-worker:latest}"
 : "${LAB_CPUS:=2}"
 : "${LAB_MEMORY:=4g}"
@@ -24,6 +29,10 @@ fi
 : "${LAB_PUBLISH_LICENSE:=}"
 : "${LAB_GITHUB_API:=https://api.github.com}"
 : "${LAB_GITHUB_URL:=https://github.com}"
+: "${LAB_UPGRADE_PROJECT:=agent-lab}"
+: "${LAB_UPGRADE_PUSH:=}"
+: "${LAB_UPGRADE_REFUSE:=}"
+: "${LAB_UPGRADE_TEST_TIMEOUT:=900}"
 DOCKER="${LAB_DOCKER:-docker}"   # override only for testing
 CURL="${LAB_CURL:-curl}"         # override only for testing
 PROJECTS="$LAB_ROOT/projects"
@@ -60,12 +69,17 @@ Steering
   lab steer <name> "message"        leave a top-priority message for the agents in NOTES.md
 
 Chat
-  lab chat <name> [--model M]       an agent you talk to from the Claude app (Remote Control),
-                                    in a new or existing project; default model: LAB_CHAT_MODEL
+  lab chat <name> [--model M] [--from GIT_URL]
+                                    an agent you talk to from the Claude app (Remote Control),
+                                    in a new or existing project; default model: LAB_CHAT_MODEL.
+                                    --from starts a new project as an unchanged copy of a repository
   lab chat-login <name> [--code C]  sign the chat agent in to claude.ai (once)
 
 Setup
   lab build                         build the worker image
+  lab upgrade                       show the new version of the lab waiting in its own project
+  lab upgrade --apply <commit>      test that version, install it only if every test passes
+  lab upgrade --rollback            go back to the version installed before the last upgrade
   lab control                       start the Remote Control "control room" in tmux
   lab doctor                        check that everything is set up
 
@@ -134,6 +148,15 @@ agent_containers() { "$DOCKER" ps -aq --filter "label=lab.project=$1"; }
 
 # ---------------------------------------------------------------- commands
 
+init_upstream() { # init_upstream <project dir>: the empty shared repo and its folders
+  mkdir -p "$1/logs" "$1/control"
+  git init -q --bare "$1/upstream.git"
+  park_upstream_head "$1"
+  git --git-dir "$1/upstream.git" config receive.denyNonFastForwards true   # no force-pushes
+  git --git-dir "$1/upstream.git" config receive.denyDeletes true
+  git --git-dir "$1/upstream.git" config receive.autoGc false   # agents can't write packed-refs or gc.pid
+}
+
 cmd_new() {
   [ $# -ge 1 ] || die "usage: lab new <name> --spec FILE [--agents N] [--roles r1,r2] [--model M] [--from GIT_URL] [--no-start]"
   local name="$1"; shift
@@ -158,12 +181,7 @@ cmd_new() {
   local p; p="$(pdir "$name")"
   [ -e "$p" ] && die "project already exists: $name"
 
-  mkdir -p "$p/logs" "$p/control"
-  git init -q --bare "$p/upstream.git"
-  park_upstream_head "$p"
-  git --git-dir "$p/upstream.git" config receive.denyNonFastForwards true   # no force-pushes
-  git --git-dir "$p/upstream.git" config receive.denyDeletes true
-  git --git-dir "$p/upstream.git" config receive.autoGc false   # agents can't write packed-refs or gc.pid
+  init_upstream "$p"
 
   local seed r; seed="$(mktemp -d)"; r="$seed/repo"
   if [ -n "$from" ]; then
@@ -395,11 +413,12 @@ start_chat() { # start_chat <name> <model>
 }
 
 cmd_chat() {
-  local name="${1:-}"; [ -n "$name" ] || die "usage: lab chat <name> [--model M]"; shift
-  local model="$LAB_CHAT_MODEL"
+  local name="${1:-}"; [ -n "$name" ] || die "usage: lab chat <name> [--model M] [--from GIT_URL]"; shift
+  local model="$LAB_CHAT_MODEL" from=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --model) model="${2:?--model needs a name}"; shift 2 ;;
+      --from) from="${2:?--from needs a git URL or path}"; shift 2 ;;
       *) die "unknown option: $1" ;;
     esac
   done
@@ -408,7 +427,20 @@ cmd_chat() {
   [[ "$model" =~ $model_re ]] || die "bad model name: $model"
   "$DOCKER" image inspect "$LAB_IMAGE" >/dev/null 2>&1 || die "worker image not built yet: run ./lab build"
   local p; p="$(pdir "$name")"
-  if [ ! -d "$p/upstream.git" ]; then
+  if [ -n "$from" ]; then
+    # An unchanged copy, without the files a worker team needs: its main branch can go
+    # back to where it came from as it is (this is how the lab itself gets developed).
+    [ ! -e "$p" ] || die "project already exists: $name (--from only applies to a new one)"
+    [[ "$from" != -* ]] || die "--from must be a git URL or path"
+    local seed; seed="$(mktemp -d)"
+    git clone -q -- "$from" "$seed/repo" || { rm -rf "$seed"; die "couldn't clone $from"; }
+    init_upstream "$p"
+    git -C "$seed/repo" push -q "$p/upstream.git" HEAD:refs/heads/main
+    rm -rf "$seed"
+    git clone -q -b main -c core.symlinks=false "$p/upstream.git" "$p/view"
+    { echo "AGENTS=0"; echo "ROLES="; echo "MODEL="; echo "CREATED=$(date +%s)"; } > "$p/project.env"
+    say "created $name (chat only) from $from"
+  elif [ ! -d "$p/upstream.git" ]; then
     local spec; spec="$(mktemp)"
     printf '# %s\n\nA chat workspace: the human gives instructions directly in the chat.\n' "$name" > "$spec"
     cmd_new "$name" --spec "$spec" --agents 1 --no-start >/dev/null
@@ -448,6 +480,163 @@ cmd_chat_login() {
     tmux kill-session -t "$s" 2>/dev/null || true
     say "signed in. Remote Control starts within 20s: open the \"$name\" session in the Claude app"
   fi
+}
+
+# ---- upgrading the lab itself
+#
+# The kit is developed like any other project: a chat agent works on it in the project
+# named by LAB_UPGRADE_PROJECT, inside its container. "lab upgrade" shows what that
+# project's main branch would change here; "lab upgrade --apply <commit>" tests exactly
+# that commit on a separate copy and installs it only if every test passes.
+
+SYSTEMCTL="${LAB_SYSTEMCTL:-systemctl}"   # override only for testing
+kit() { git -C "$LAB_ROOT" "$@"; }
+short() { kit rev-parse --short=12 "$1"; }
+previous_image() { echo "${LAB_IMAGE%:*}:previous"; }
+
+upgrade_candidate() { # sets CAND to the project's main, fetched into the kit's repository
+  [ "$(kit rev-parse --show-toplevel 2>/dev/null)" = "$LAB_ROOT" ] || die "this lab is not a git checkout: upgrade needs one"
+  [ "$(kit symbolic-ref -q --short HEAD)" = main ] || die "the lab's checkout is not on the main branch"
+  [ -d "$(pdir "$LAB_UPGRADE_PROJECT")/upstream.git" ] \
+    || die "no project '$LAB_UPGRADE_PROJECT' to upgrade from. Create it with: ./lab chat $LAB_UPGRADE_PROJECT --from <the lab's git URL>"
+  view_sync "$LAB_UPGRADE_PROJECT"
+  # Fetched from the view, whose config and hooks belong to the lab user, not to agents.
+  kit fetch -q --no-tags "$(pdir "$LAB_UPGRADE_PROJECT")/view" refs/remotes/origin/main \
+    || die "couldn't read the main branch of $LAB_UPGRADE_PROJECT"
+  CAND="$(kit rev-parse FETCH_HEAD)"
+}
+
+upgrade_blockers() { # prints every reason why CAND can't be installed; fails if there is one
+  local blocked=0 out
+  if ! kit merge-base --is-ancestor HEAD "$CAND"; then
+    echo "  BLOCKED  $LAB_UPGRADE_PROJECT does not contain the installed version ($(short HEAD)): pull it into the project first"
+    blocked=1
+  fi
+  if [ -n "$(kit ls-tree -d --name-only "$CAND" .lab current_tasks)" ]; then
+    echo "  BLOCKED  $LAB_UPGRADE_PROJECT carries a worker team's files (.lab/, current_tasks/). Create it with ./lab chat $LAB_UPGRADE_PROJECT --from <git URL>, which copies the repository unchanged"
+    blocked=1
+  fi
+  if [ -n "$LAB_UPGRADE_REFUSE" ]; then
+    out="$(kit log -i -E --grep="$LAB_UPGRADE_REFUSE" --format='%h %s' "HEAD..$CAND" | head -n 5)"
+    if [ -n "$out" ]; then
+      echo "  BLOCKED  commit messages match LAB_UPGRADE_REFUSE ($LAB_UPGRADE_REFUSE):"
+      echo "$out" | sed 's/^/             /'
+      blocked=1
+    fi
+  fi
+  out="$(kit status --porcelain --untracked-files=no | head -n 5)"
+  if [ -n "$out" ]; then
+    echo "  BLOCKED  files of the lab were changed by hand (settings of this machine go in lab.conf.local):"
+    echo "$out" | sed 's/^/             /'
+    blocked=1
+  fi
+  [ "$blocked" = 0 ]
+}
+
+upgrade_preview() {
+  upgrade_candidate
+  say "installed: $(kit log -1 --format='%h %s' HEAD)"
+  if [ "$CAND" = "$(kit rev-parse HEAD)" ]; then say "$LAB_UPGRADE_PROJECT has nothing newer"; return 0; fi
+  say "$LAB_UPGRADE_PROJECT has: $(kit log -1 --format='%h %s' "$CAND")"
+  if kit merge-base --is-ancestor HEAD "$CAND"; then
+    kit log --format='  %h %an: %s' "HEAD..$CAND" | head -n 30
+    kit diff --stat "HEAD..$CAND" | tail -n 25
+    if [ -n "$(kit diff --name-only "HEAD..$CAND" -- .claude CLAUDE.md)" ]; then
+      echo "  NOTE  this version changes what the control room is told or allowed to do:"
+      kit diff --name-only "HEAD..$CAND" -- .claude CLAUDE.md | sed 's/^/          /'
+    fi
+  fi
+  upgrade_blockers || die "this version can't be installed as it is"
+  say "to test and install it: ./lab upgrade --apply $(short "$CAND")"
+}
+
+restart_dashboard() {
+  export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  "$SYSTEMCTL" --user is-active -q agent-lab-dashboard.service 2>/dev/null || return 0
+  if "$SYSTEMCTL" --user restart agent-lab-dashboard.service; then say "dashboard restarted"; else say "couldn't restart the dashboard service"; fi
+}
+
+upgrade_push() { # fails if a push was asked for and didn't work
+  [ -n "$LAB_UPGRADE_PUSH" ] || return 0
+  local GITHUB_TOKEN=""
+  if [ -f "$GH_SECRETS" ]; then GITHUB_TOKEN="$(sed -n 's/^GITHUB_TOKEN=//p' "$GH_SECRETS" | head -n 1)"; fi
+  GITHUB_TOKEN="$GITHUB_TOKEN" kit -c core.hooksPath=/dev/null -c credential.helper= \
+    -c credential.helper='!f() { echo username=x-access-token; echo "password=$GITHUB_TOKEN"; }; f' \
+    push -q "$LAB_UPGRADE_PUSH" HEAD:refs/heads/main || return 1
+  say "pushed to $LAB_UPGRADE_PUSH"
+}
+
+upgrade_apply() {
+  local want="$1" t log n=0
+  [[ "$want" =~ ^[0-9a-f]{7,40}$ ]] || die "usage: lab upgrade --apply <commit shown by ./lab upgrade>"
+  upgrade_candidate
+  [[ "$CAND" == "$want"* ]] || die "$LAB_UPGRADE_PROJECT is now at $(short "$CAND"), not $want: look at ./lab upgrade again"
+  if [ "$CAND" = "$(kit rev-parse HEAD)" ]; then
+    say "$(short "$CAND") is already installed"
+    upgrade_push || die "the push to $LAB_UPGRADE_PUSH failed"
+    return 0
+  fi
+  upgrade_blockers || die "nothing was changed"
+
+  UPGRADE_TMP="$(mktemp -d)"
+  trap 'rm -rf "$UPGRADE_TMP"' EXIT
+  mkdir "$UPGRADE_TMP/kit"
+  kit archive "$CAND" | tar -x -C "$UPGRADE_TMP/kit"
+  log="$UPGRADE_TMP/test.log"
+  for t in "$UPGRADE_TMP"/kit/tests/*.sh; do
+    [ -e "$t" ] || continue
+    n=$((n + 1))
+    # The tests must not see this lab: they build their own.
+    if (cd "$UPGRADE_TMP/kit" && env -u LAB_ROOT -u LAB_DOCKER -u LAB_CURL -u LAB_SYSTEMCTL \
+          timeout "$LAB_UPGRADE_TEST_TIMEOUT" bash "$t") > "$log" 2>&1; then
+      say "tests/$(basename "$t"): $(tail -n 1 "$log")"
+    else
+      tail -n 20 "$log" >&2
+      die "tests/$(basename "$t") failed: nothing was changed"
+    fi
+  done
+  [ "$n" -gt 0 ] || die "$(short "$CAND") has no tests: nothing was changed"
+
+  "$DOCKER" tag "$LAB_IMAGE" "$(previous_image)" >/dev/null 2>&1 || true
+  say "building the worker image..."
+  "$DOCKER" build -q -t "$LAB_IMAGE" "$UPGRADE_TMP/kit/worker" >/dev/null \
+    || die "the worker image did not build: nothing was changed"
+  kit update-ref refs/lab/previous HEAD
+  if ! kit merge -q --ff-only "$CAND"; then
+    "$DOCKER" tag "$(previous_image)" "$LAB_IMAGE" >/dev/null 2>&1 || true
+    die "couldn't update the lab's files (see above): nothing was changed"
+  fi
+  say "installed $(kit log -1 --format='%h %s' HEAD) (before: $(short refs/lab/previous))"
+  restart_dashboard
+  say "agents already running keep the previous worker image until their project is stopped and started again"
+  upgrade_push || die "the new version is installed, but the push to $LAB_UPGRADE_PUSH failed. Retry with: ./lab upgrade --apply $(short "$CAND")"
+}
+
+upgrade_rollback() {
+  local prev out
+  prev="$(kit rev-parse -q --verify refs/lab/previous)" || die "no earlier version recorded: nothing to roll back to"
+  out="$(kit status --porcelain --untracked-files=no | head -n 5)"
+  [ -z "$out" ] || die "files of the lab were changed by hand, not rolling back over them: $out"
+  local cur; cur="$(short HEAD)"
+  kit reset -q --hard "$prev"
+  kit update-ref -d refs/lab/previous
+  if "$DOCKER" tag "$(previous_image)" "$LAB_IMAGE" >/dev/null 2>&1; then
+    say "worker image put back"
+  else
+    say "no earlier worker image kept: building it again..."
+    "$DOCKER" build -q -t "$LAB_IMAGE" "$LAB_ROOT/worker" >/dev/null || say "the worker image did not build: run ./lab build"
+  fi
+  restart_dashboard
+  say "back to $(kit log -1 --format='%h %s' HEAD). $cur stays in $LAB_UPGRADE_PROJECT (and wherever it was pushed): fix it there, then upgrade again"
+}
+
+cmd_upgrade() {
+  case "${1:-}" in
+    "") upgrade_preview ;;
+    --apply) [ $# -eq 2 ] || die "usage: lab upgrade --apply <commit shown by ./lab upgrade>"; upgrade_apply "$2" ;;
+    --rollback) [ $# -eq 1 ] || die "usage: lab upgrade --rollback"; upgrade_rollback ;;
+    *) die "usage: lab upgrade | lab upgrade --apply <commit> | lab upgrade --rollback" ;;
+  esac
 }
 
 cmd_list() {
@@ -533,6 +722,7 @@ case "$cmd" in
   wait) exec "${STAT[@]}" wait "$@" ;;
   dashboard) exec "${STAT[@]}" serve --bind "$LAB_DASHBOARD_BIND" --port "$LAB_DASHBOARD_PORT" "$@" ;;
   build) cmd_build ;;
+  upgrade) cmd_upgrade "$@" ;;
   control) cmd_control "$@" ;;
   doctor) cmd_doctor ;;
   help | -h | --help) usage ;;
