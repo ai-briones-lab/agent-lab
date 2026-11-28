@@ -307,6 +307,18 @@ def agent_info(pdir, n, roles, dock, now):
     return info
 
 
+def project_tools(pdir):
+    """The packages the project's containers get on top of the worker image (./lab tools)."""
+    try:
+        f = pdir / "tools"
+        if f.is_symlink():
+            return []
+        lines = f.read_text(errors="replace").splitlines()
+    except OSError:
+        return []
+    return sorted({l for l in lines if re.fullmatch(r"[a-z0-9][a-z0-9+.-]{0,63}", l)})
+
+
 def chat_info(pdir, env, dock, now):
     """The project's chat agent (./lab chat), or None when it has none."""
     d = (dock or {}).get("chat")
@@ -558,6 +570,7 @@ def project_info(pdir, now=None, rich=False):
         "agents": agents,
         "workers": n_agents,
         "chat": chat,
+        "tools": project_tools(pdir),
         "docker_ok": dock is not None,
         # Claude Code's estimates at API prices. The plan part is usage of the subscription, not a bill.
         "cost": sum(a["cost"] for a in agents),
@@ -672,6 +685,8 @@ def render_text(projects, now):
                 out.append(f"      now: {a['last_actions'][-1][1]}")
         if p["chat"]:
             out.append(f"  chat agent {chat_text(p['chat'], now)}")
+        if p["tools"]:
+            out.append("  tools: " + ", ".join(p["tools"]))
         if p["locks"]:
             out.append("  working on: " + ", ".join(l["task"] for l in p["locks"]))
         for c in p["commits"][:3]:

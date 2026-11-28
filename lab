@@ -58,6 +58,9 @@ Projects
   lab scale <name> <N>              change the number of agents
   lab pause <name> | resume <name>  agents finish their current session, then wait
   lab stop <name>                   stop and remove the agent containers, clear task locks
+  lab tools <name> [list | add <package...> | remove <package...>]
+                                    Debian packages this project's agents get on top of the worker
+                                    image; a change recreates its worker containers
   lab files <name>                  where to put documents for the agents that are not in git, and
                                     which ones are there (the agents read them in /files)
   lab publish <name> [--public]     push the project to GitHub (private unless --public), see lab.conf
@@ -285,6 +288,7 @@ cmd_start() {
     fi
     mkdir -p "$p/logs/agent-$i"
     upstream_mounts "$p"
+    project_image "$name"
     "$DOCKER" run -d --init --name "$c" \
       --restart unless-stopped --stop-timeout 60 \
       --user "$(id -u):$(id -g)" \
@@ -297,7 +301,7 @@ cmd_start() {
       "${UPSTREAM_MOUNTS[@]}" \
       -v "$p/logs/agent-$i:/logs" \
       -v "$p/control:/control:ro" \
-      "$LAB_IMAGE" >/dev/null
+      "$IMAGE" >/dev/null
     say "started agent $i ($role, on the $(auth_name "$mode"))"
   done
   if [ -n "${CHAT_MODEL:-}" ]; then start_chat "$name" "$CHAT_MODEL"; fi
@@ -468,6 +472,7 @@ cmd_rm() {
   local ids=()
   mapfile -t ids < <(agent_containers "$name")
   if [ "${#ids[@]}" -gt 0 ]; then "$DOCKER" rm -f "${ids[@]}" >/dev/null || true; fi
+  "$DOCKER" rmi "$(tools_image "$name")" >/dev/null 2>&1 || true
   rm -rf "$(pdir "$name")"
   say "deleted $name"
 }
@@ -562,6 +567,7 @@ start_chat() { # start_chat <name> <model>
   if [ -n "$st" ]; then "$DOCKER" start "$c" >/dev/null; say "restarted the chat agent"; return 0; fi
   mkdir -p "$p/logs/chat" "$p/chat-home" "$CHAT_LOGIN"; chmod 700 "$p/chat-home" "$CHAT_LOGIN"
   upstream_mounts "$p"
+  project_image "$name"
   # The hostname shows up in the name of the agent's environment in the Claude app
   # ("<hostname>:repo:..."): with the project's name, its sessions can be told apart.
   "$DOCKER" run -d -t --init --name "$c" --hostname "$name" \
@@ -575,7 +581,7 @@ start_chat() { # start_chat <name> <model>
     -v "$p/control:/control:ro" \
     -v "$p/chat-home:/home/chat" \
     -v "$CHAT_LOGIN:/login" \
-    "$LAB_IMAGE" >/dev/null
+    "$IMAGE" >/dev/null
   say "started the chat agent ($model)"
 }
 
@@ -622,6 +628,86 @@ cmd_chat() {
   else
     say "first time: sign it in with ./lab chat-login $name"
   fi
+}
+
+# ---- tools per project
+#
+# A project that needs more than the worker image holds (ffmpeg, a compiler, ...) keeps a
+# list of Debian packages in projects/<name>/tools. Its containers then run a small image
+# built on the worker image with those packages. The image is built again whenever a
+# container is created: docker's cache makes that instant when neither the list nor the
+# worker image changed, and after "lab upgrade" or "lab build" it follows the new one.
+TOOL_RE='^[a-z0-9][a-z0-9+.-]{0,63}$'
+tools_list() { # tools_list <name>: the project's packages, one per line; anything else in the file is ignored
+  local f; f="$(pdir "$1")/tools"
+  [ -f "$f" ] || return 0
+  grep -E "$TOOL_RE" "$f" | sort -u || true
+}
+tools_image() { echo "lab-tools-$1:latest"; }
+tools_build() { # tools_build <name>: fails, with the end of the build's output, if a package can't be installed
+  local name="$1" pkgs log; log="$(pdir "$name")/logs/tools-build.log"
+  pkgs="$(tools_list "$name" | tr '\n' ' ')"
+  mkdir -p "$(pdir "$name")/logs"
+  # The Dockerfile comes on standard input: the build sees no file of this machine.
+  if ! printf 'FROM %s\nUSER root\nRUN apt-get update && apt-get install -y --no-install-recommends %s&& rm -rf /var/lib/apt/lists/*\n' "$LAB_IMAGE" "$pkgs" \
+      | "$DOCKER" build -t "$(tools_image "$name")" - > "$log" 2>&1; then
+    tail -n 15 "$log" >&2
+    return 1
+  fi
+}
+project_image() { # project_image <name>: sets IMAGE to what the project's new containers run
+  IMAGE="$LAB_IMAGE"
+  [ -n "$(tools_list "$1")" ] || return 0
+  tools_build "$1" || die "the tools of $1 could not be installed on the worker image (./lab tools $1 list): nothing was started"
+  IMAGE="$(tools_image "$1")"
+}
+
+cmd_tools() {
+  local name="${1:-}" action="${2:-list}"
+  [ -n "$name" ] || die "usage: lab tools <name> [list | add <package...> | remove <package...>]"
+  shift; [ $# -eq 0 ] || shift
+  need_project "$name"
+  local f t before after; f="$(pdir "$name")/tools"
+  before="$(tools_list "$name")"
+  case "$action" in
+    list)
+      [ $# -eq 0 ] || die "usage: lab tools $name list"
+      if [ -n "$before" ]; then say "tools of $name, added to the worker image: $(echo $before)"; else say "$name has no tools of its own: its agents have what the worker image holds"; fi
+      return 0 ;;
+    add | remove) [ $# -gt 0 ] || die "usage: lab tools $name $action <package...>" ;;
+    *) die "usage: lab tools <name> [list | add <package...> | remove <package...>]" ;;
+  esac
+  for t in "$@"; do
+    [[ "$t" =~ $TOOL_RE ]] || die "not a Debian package name: '$t' (lowercase letters, digits, + . -). Nothing was changed"
+  done
+  if [ "$action" = add ]; then
+    after="$( { [ -z "$before" ] || echo "$before"; printf '%s\n' "$@"; } | sort -u)"
+  else
+    after="$(echo "$before" | grep -vxF -f <(printf '%s\n' "$@") || true)"
+  fi
+  if [ "$after" = "$before" ]; then say "nothing to change: $name has $( [ -n "$before" ] && echo $before || echo "no tools of its own")"; return 0; fi
+  if [ -n "$after" ]; then echo "$after" > "$f"; else rm -f "$f"; fi
+  if [ -n "$after" ]; then
+    say "building the image of $name with: $(echo $after) ..."
+    if ! tools_build "$name"; then
+      if [ -n "$before" ]; then echo "$before" > "$f"; else rm -f "$f"; fi
+      die "the image did not build (output above, all of it in $(pdir "$name")/logs/tools-build.log): nothing was changed"
+    fi
+  fi
+  say "tools of $name: $( [ -n "$after" ] && echo $after || echo "none, back to the plain worker image")"
+  local n workers=0
+  for n in $("$DOCKER" ps -a --filter "label=lab.project=$name" --format '{{.Label "lab.agent"}}'); do
+    if [[ "$n" =~ ^[0-9]+$ ]]; then workers=$((workers + 1)); fi
+  done
+  if [ "$workers" -gt 0 ]; then
+    say "recreating the $workers worker container(s) of $name; each gets up to 60s to wrap up..."
+    restart_workers "$name"
+  fi
+  # A chat agent's container holds its clone and its open sessions: the human decides when.
+  if [ -n "$("$DOCKER" inspect -f '{{.State.Status}}' "$(cname "$name" chat)" 2>/dev/null || true)" ]; then
+    say "the chat agent of $name keeps its current tools until it is recreated: ./lab chat-stop $name, then ./lab chat $name (push its work first)"
+  fi
+  [ -n "$after" ] || "$DOCKER" rmi "$(tools_image "$name")" >/dev/null 2>&1 || true
 }
 
 # files <name>: where the human puts documents for the project's agents that do not belong
@@ -1057,6 +1143,7 @@ case "$cmd" in
   auth) cmd_auth "$@" ;;
   chat) cmd_chat "$@" ;;
   files) cmd_files "$@" ;;
+  tools) cmd_tools "$@" ;;
   chat-stop) cmd_chat_stop "$@" ;;
   chat-login) cmd_chat_login "$@" ;;
   rm) cmd_rm "$@" ;;

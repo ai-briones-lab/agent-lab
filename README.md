@@ -114,6 +114,7 @@ agent-lab/
   secrets/chat-login/           claude.ai login shared by all chat agents (./lab chat-login, once)
   projects/<name>/
     upstream.git                the shared repo: the real project
+    tools                       Debian packages its agents get on top of the worker image (./lab tools)
     files/                      documents you give the agents outside git (./lab files), read-only in /files
     view/                       a clone for you to read; ./lab steer pushes from here
     logs/agent-N/               session logs (stream-json), sessions.tsv, state.json
@@ -177,7 +178,7 @@ Keep the settings of your machine in `lab.conf.local`, which git ignores: an upg
 - **Agents wait with "every open task is claimed by another agent":** normal near the end of a project, when fewer tasks are left than there are agents. `./lab scale <name> <N>` saves the idle containers.
 - **No output for a long time:** usually a hung command. `docker restart lab-<name>-<N>` restarts that agent.
 - **A task stays locked after a crash:** agents clear locks older than 6 hours. `./lab stop` clears all of them.
-- **Projects need other tools** (Rust, Go, Playwright...): add them to `worker/Dockerfile`, run `./lab build`, then restart agents with `./lab stop <name> && ./lab start <name>`.
+- **A project needs other tools:** `./lab tools <name> add ffmpeg graphviz` gives that project's agents Debian packages on top of the worker image and recreates its worker containers; `./lab tools <name>` lists them, `remove` takes them away. For what no package provides, or for every project at once (Rust, Go, Playwright...), add it to `worker/Dockerfile` in the lab's own project and upgrade.
 
 ## License
 

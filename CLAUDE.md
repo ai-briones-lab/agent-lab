@@ -39,6 +39,7 @@ Roles: builder (default), tester, reviewer, docs. Good defaults: for 3 agents, t
 - `./lab scale <name> N`, `./lab stop <name>` (stops containers and clears task locks), `./lab start <name>`.
 - `./lab chat-stop <name>` ends a project's chat agent and closes every session open with it; `./lab chat <name>` starts it again, on the current worker image (after an upgrade, this is how a chat agent gets the new one). Anything that agent did not push is lost. Only when the user asks, and never while a `./lab ask` to it is still working.
 - `./lab control --restart` closes every control-room session, this one included, and starts the control room afresh. Only when the user asks. Say first that this conversation ends and that they open a new one in the app; run it as the last thing you do.
+- `./lab tools <name> add|remove <package...>` changes the Debian packages a project's agents have on top of the worker image (`./lab tools <name>` lists them, and `./lab status` shows them). A change builds an image, which can take minutes, and recreates the project's worker containers, cutting their sessions short: ask first, unless the user asked for the tool. A chat agent keeps its container: the command says how to recreate it.
 - `./lab rm <name> --yes` deletes a project and its history. Only after the user explicitly confirms.
 - `./lab publish <name>` pushes a project to GitHub as a private repository. Run it only when the user asks. Add `--public` only when the user explicitly asks for a public repository: it makes the code visible to everyone.
 
