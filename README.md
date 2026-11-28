@@ -54,7 +54,7 @@ It copies the setup Anthropic described in [Building a C compiler with a team of
    ./lab dashboard            # listens on 127.0.0.1:8787
    tailscale serve --bg 8787  # private HTTPS URL, only reachable from your tailnet
    ```
-   Put the URL in `LAB_DASHBOARD_URL` in `lab.conf` so the control room can hand it to you. The dashboard is read-only and refreshes on its own.
+   Put the URL in `LAB_DASHBOARD_URL` in `lab.conf` so the control room can hand it to you. The dashboard is read-only and updates live: what needs your attention, progress and pace per project, each agent's last day of sessions and commits, the task list, and a log that follows along. To try it without agents: `python3 tests/fixtures.py /tmp/fakelab && LAB_ROOT=/tmp/fakelab LAB_DOCKER=/tmp/fakelab/docker python3 labstat.py serve`.
 
 7. **Optional: start at boot.** `./setup.sh --systemd` installs user services for the control room and the dashboard. Then run `sudo loginctl enable-linger $USER` so they keep running when you're logged out. Agent containers restart by themselves (`--restart unless-stopped`).
 
@@ -83,7 +83,8 @@ You can edit `.lab/AGENT_PROMPT.md` in a project's repo to change how its agents
 
 ```
 agent-lab/
-  lab, labstat.py, lab.conf     CLI, status/dashboard, settings
+  lab, labstat.py, lab.conf     CLI, status, settings
+  labdash.py                    the web dashboard (./lab dashboard)
   CLAUDE.md, .claude/           instructions and permissions for the control room
   worker/                       Dockerfile and loop.sh for agent containers
   templates/                    prompts, NOTES.md and SPEC template copied into new projects

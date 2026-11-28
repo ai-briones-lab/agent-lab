@@ -18,7 +18,7 @@ if ! command -v claude >/dev/null 2>&1 && [ ! -x "$HOME/.local/bin/claude" ]; th
   exit 1
 fi
 
-chmod +x lab labstat.py worker/loop.sh
+chmod +x lab labstat.py labdash.py worker/loop.sh
 mkdir -p projects drafts secrets
 chmod 700 secrets
 if [ ! -f secrets/worker.env ]; then

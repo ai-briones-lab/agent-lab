@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""labstat: read-only status, logs and web dashboard for Agent Lab.
+"""labstat: read-only status and logs for Agent Lab. The web dashboard's pages are in labdash.py.
 
 Standard library only. Called by ./lab (status, logs, wait, dashboard), or directly:
   python3 labstat.py status [project] [--json]
@@ -8,21 +8,19 @@ Standard library only. Called by ./lab (status, logs, wait, dashboard), or direc
   python3 labstat.py serve [--bind 127.0.0.1] [--port 8787]
 """
 import argparse
-import html
 import json
 import os
 import re
 import subprocess
 import sys
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
 
 LAB_ROOT = Path(os.environ.get("LAB_ROOT") or Path(__file__).resolve().parent)
 PROJECTS = LAB_ROOT / "projects"
 DOCKER = os.environ.get("LAB_DOCKER", "docker")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+REF = "refs/heads/main"  # the shared repo's HEAD is parked on an unused branch (see ./lab)
 STALE_SECONDS = 20 * 60  # running, but no log output for this long
 
 
@@ -36,7 +34,6 @@ def run(cmd, timeout=10):
         return 1, ""
 
 
-# Reads go through "main" by name: the shared repo's HEAD is parked on an unused branch.
 def git(pdir, *args):
     rc, out = run(["git", "--git-dir", str(pdir / "upstream.git"), *args])
     return out if rc == 0 else ""
@@ -184,7 +181,8 @@ def docker_agents(name):
 
 
 def session_stats(adir, now):
-    stats = {"sessions": 0, "errors": 0, "cost": 0.0, "cost_24h": 0.0, "last_end": 0, "recent_fail": 0}
+    stats = {"sessions": 0, "errors": 0, "cost": 0.0, "cost_24h": 0.0, "last_end": 0, "recent_fail": 0,
+             "recent_sessions": []}
     try:
         if (adir / "sessions.tsv").is_symlink():
             return stats
@@ -197,7 +195,7 @@ def session_stats(adir, now):
         if len(p) < 8:
             continue
         try:
-            end, rc, cost = int(p[1]), int(p[2]), float(p[3] or 0)
+            start, end, rc, cost = int(p[0]), int(p[1]), int(p[2]), float(p[3] or 0)
         except ValueError:
             continue
         failed = rc not in (0, 124) or p[5] == "true"  # 124 = hit the time limit
@@ -206,12 +204,15 @@ def session_stats(adir, now):
         stats["cost"] += cost
         if now - end < 86400:
             stats["cost_24h"] += cost
+            stats["recent_sessions"].append({"start": start, "end": end, "failed": failed, "cost": cost,
+                                             "turns": p[4], "kind": p[6], "timeout": rc == 124})
         stats["last_end"] = max(stats["last_end"], end)
         results.append(failed)
     for failed in reversed(results):  # consecutive failures at the end
         if not failed:
             break
         stats["recent_fail"] += 1
+    stats["recent_sessions"] = stats["recent_sessions"][-200:]
     return stats
 
 
@@ -259,43 +260,112 @@ def pending_messages(notes):
     return max(0, len(re.findall(r"^### ", body, re.M)) - handled)
 
 
-def project_info(pdir, now=None):
+def human_messages(notes):
+    """The human's messages in NOTES.md, oldest first: [{"when", "text", "handled"}]."""
+    m = re.search(r"^## Messages from the human\s*$(.*?)(?=^## |\Z)", notes, re.M | re.S)
+    out = []
+    for block in re.split(r"^### ", m.group(1) if m else "", flags=re.M)[1:]:
+        head, _, text = block.partition("\n")
+        out.append({"when": short(head.split("·")[0], 40), "text": short(text, 600),
+                    "handled": bool(re.search(r"handled by agent\s*\d+", block, re.I))})
+    return out[-20:]
+
+
+DONE_WORDS = ("done", "passing", "passes")
+
+
+def task_items(raw):
+    """The task dicts in a tasks.json text. Raises ValueError when it isn't JSON."""
+    data = json.loads(raw)
+    if isinstance(data, dict):
+        data = data.get("tasks", [])
+    return [t for t in data if isinstance(t, dict)] if isinstance(data, list) else []
+
+
+def is_done(task):
+    return str(task.get("status", "")).lower() in DONE_WORDS
+
+
+_HISTORY = {}  # (project dir, commit sha) -> (done, total): a commit never changes
+
+
+def task_history(pdir, limit=120):
+    """Tasks done and total after each commit that touched tasks.json, oldest first."""
+    out = []
+    for line in git(pdir, "log", "-n", str(limit), "--format=%H%x09%ct", REF, "--", "tasks.json").splitlines():
+        sha, _, ct = line.partition("\t")
+        if not ct.isdigit():
+            continue
+        key = (str(pdir), sha)
+        if key not in _HISTORY:
+            try:
+                items = task_items(git(pdir, "show", f"{sha}:tasks.json") or "null")
+                _HISTORY[key] = (sum(map(is_done, items)), len(items))
+            except ValueError:
+                _HISTORY[key] = None
+        if _HISTORY[key]:
+            out.append({"time": int(ct), "done": _HISTORY[key][0], "total": _HISTORY[key][1]})
+    out.sort(key=lambda h: h["time"])
+    return out
+
+
+def pace(history, now, window=6 * 3600):
+    """Tasks finished per hour over the last few hours, and seconds left at that pace (or None)."""
+    if len(history) < 2:
+        return None, None
+    last = history[-1]
+    base = next((h for h in history if h["time"] >= now - window), None)
+    if base is None or base is last:
+        base = history[-2]
+    hours = (now - base["time"]) / 3600
+    gained = last["done"] - base["done"]
+    if hours <= 0 or gained <= 0:
+        return None, None
+    rate = gained / hours
+    return rate, int((last["total"] - last["done"]) / rate * 3600)
+
+
+def project_info(pdir, now=None, rich=False):
+    """Everything known about one project. rich=True adds what only the dashboard draws
+    (task history and the last day's commits), which costs extra git calls."""
     now = now or time.time()
     name = pdir.name
     env = read_kv(pdir / "project.env")
     roles = [r.strip() for r in env.get("ROLES", "").split(",")]
 
     commits = []
-    for line in git(pdir, "log", "main", "-n", "10", "--format=%h%x09%ct%x09%an%x09%s").splitlines():
+    for line in git(pdir, "log", "-n", "10", "--format=%h%x09%ct%x09%an%x09%s", REF).splitlines():
         p = line.split("\t", 3)
         if len(p) == 4 and p[1].isdigit():
             commits.append({"sha": p[0], "time": int(p[1]), "author": p[2], "subject": p[3]})
-    count = git(pdir, "rev-list", "--count", "main").strip()
+    count = git(pdir, "rev-list", "--count", REF).strip()
 
     def exists(path):
-        return bool(git(pdir, "ls-tree", "--name-only", "main", path).strip())
+        return bool(git(pdir, "ls-tree", "--name-only", REF, path).strip())
 
     locks = []
-    for path in git(pdir, "ls-tree", "--name-only", "main", "current_tasks/").splitlines():
+    for path in git(pdir, "ls-tree", "--name-only", REF, "current_tasks/").splitlines():
         if path.endswith(".gitkeep"):
             continue
-        first = git(pdir, "show", f"main:{path}").strip().splitlines()
+        first = git(pdir, "show", f"{REF}:{path}").strip().splitlines()
         locks.append({"task": Path(path).stem, "info": short(first[0] if first else "", 100)})
 
     tasks = None
-    raw = git(pdir, "show", "main:tasks.json")
+    raw = git(pdir, "show", f"{REF}:tasks.json")
     if raw:
         try:
-            data = json.loads(raw)
-            if isinstance(data, dict):
-                data = data.get("tasks", [])
-            items = [t for t in data if isinstance(t, dict)] if isinstance(data, list) else []
-            done = sum(1 for t in items if str(t.get("status", "")).lower() in ("done", "passing", "passes"))
-            tasks = {"done": done, "total": len(items)}
+            items = task_items(raw)
+            held = {l["task"]: l["info"] for l in locks}
+            tasks = {"done": sum(map(is_done, items)), "total": len(items), "items": [
+                {"id": short(t.get("id", "?"), 60), "title": short(t.get("title", ""), 160),
+                 "priority": t.get("priority") if isinstance(t.get("priority"), int) else None,
+                 "status": "done" if is_done(t) else "doing" if str(t.get("id")) in held else "todo",
+                 "lock": held.get(str(t.get("id")), ""), "notes": short(t.get("notes", ""), 300)}
+                for t in items[:500]]}
         except ValueError:
             tasks = {"error": "tasks.json is not valid JSON"}
 
-    notes = git(pdir, "show", "main:NOTES.md")
+    notes = git(pdir, "show", f"{REF}:NOTES.md")
     dock = docker_agents(name)
     try:
         n_agents = int(env.get("AGENTS", "0") or 0)
@@ -304,10 +374,22 @@ def project_info(pdir, now=None):
     ids = set(range(1, n_agents + 1)) | set(dock or {})
     agents = [agent_info(pdir, n, roles, dock, now) for n in sorted(ids)]
 
-    is_done = exists("DONE.md")
+    extra = {}
+    if rich:
+        history = task_history(pdir)
+        rate, eta = pace(history, now) if tasks and tasks.get("total") else (None, None)
+        activity = []
+        for line in git(pdir, "log", "-n", "2000", f"--since={int(now - 86400)}", "--format=%ct%x09%an", REF).splitlines():
+            ct, _, author = line.partition("\t")
+            if ct.isdigit():
+                activity.append({"time": int(ct), "author": author})
+        extra = {"history": history, "tasks_per_hour": rate, "eta_seconds": eta, "activity": activity,
+                 "messages": human_messages(notes)}
+
+    finished = exists("DONE.md")
     paused = (pdir / "control" / "PAUSE").exists()
     running = [a for a in agents if a["state"] not in ("stopped", "missing")]
-    if is_done:
+    if finished:
         state = "done"
     elif paused:
         state = "paused"
@@ -322,7 +404,7 @@ def project_info(pdir, now=None):
     return {
         "name": name,
         "state": state,
-        "done": is_done,
+        "done": finished,
         "paused": paused,
         "bootstrapped": exists(".lab/bootstrapped"),
         "tasks": tasks,
@@ -337,6 +419,7 @@ def project_info(pdir, now=None):
         "cost_24h": sum(a["cost_24h"] for a in agents),
         "model": env.get("MODEL", ""),
         "created": int(env["CREATED"]) if env.get("CREATED", "").isdigit() else None,
+        **extra,
     }
 
 
@@ -391,151 +474,6 @@ def render_text(projects, now):
             out.append(f"  {c['sha']} {ago(c['time'], now):>6} {c['author']}: {short(c['subject'], 70)}")
         out.append("")
     return "\n".join(out).rstrip()
-
-
-# ---------------------------------------------------------------- HTML dashboard
-
-CSS = """
-:root{--bg:#f6f6f4;--card:#fff;--ink:#1d1d1b;--mute:#6b6b66;--line:#e4e4df;--accent:#2f6f4f;
---ok:#2f7d4f;--warn:#b7791f;--bad:#c0392b;--idle:#8a8a84;--info:#2b6cb0}
-@media (prefers-color-scheme:dark){:root{--bg:#141413;--card:#1e1e1c;--ink:#ecece8;--mute:#9a9a94;
---line:#2e2e2b;--accent:#6fbf8f}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);
-font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
-main{max-width:860px;margin:0 auto;padding:16px}
-header{display:flex;justify-content:space-between;align-items:baseline;margin:4px 0 14px}
-h1{font-size:20px;margin:0}h2{font-size:17px;margin:0}a{color:var(--accent);text-decoration:none}
-.mute{color:var(--mute);font-size:13px}.card{background:var(--card);border:1px solid var(--line);
-border-radius:12px;padding:14px;margin-bottom:14px}
-.row{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
-.pill{font-size:12px;font-weight:600;padding:2px 9px;border-radius:99px;color:#fff;background:var(--idle);
-white-space:nowrap}.s-running{background:var(--ok)}.s-backoff,.s-waiting,.s-stuck,.s-stopping{background:var(--warn)}
-.s-error,.s-missing{background:var(--bad)}.s-done{background:var(--info)}
-.bar{height:6px;background:var(--line);border-radius:99px;margin:10px 0 6px;overflow:hidden}
-.bar>div{height:100%;background:var(--accent)}
-.agent{border-top:1px solid var(--line);padding:8px 0;display:grid;grid-template-columns:auto 1fr auto;gap:2px 10px;align-items:center}
-.agent .now{grid-column:1/4;font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--mute);
-overflow-wrap:anywhere}
-ul{margin:6px 0 0;padding-left:18px}li{margin:2px 0}code,pre{font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg);padding:10px;border-radius:8px;margin:8px 0 0}
-.k-tool{color:var(--info)}.k-error,.k-retry{color:var(--bad)}.k-end{color:var(--ok)}.k-file{color:var(--mute)}
-.warn{color:var(--warn);font-size:13px;margin-top:6px}
-"""
-
-
-def e(x):
-    return html.escape(str(x), quote=True)
-
-
-def page(title, body, refresh):
-    return (f"<!doctype html><html lang=en><head><meta charset=utf-8>"
-            f"<meta name=viewport content='width=device-width,initial-scale=1'>"
-            f"<meta http-equiv=refresh content={int(refresh)}><title>{e(title)}</title>"
-            f"<style>{CSS}</style></head><body><main>{body}</main></body></html>")
-
-
-def project_card(p, now, detailed=False):
-    t = p["tasks"]
-    pct = int(100 * t["done"] / t["total"]) if t and t.get("total") else 0
-    last = f"last commit {ago(p['commits'][0]['time'], now)} ago" if p["commits"] else "no commits yet"
-    h = [f"<section class=card><div class=row><h2><a href='/p/{e(p['name'])}'>{e(p['name'])}</a></h2>"
-         f"<span class='pill s-{e(p['state'])}'>{e(p['state'])}</span></div>",
-         f"<div class=bar><div style='width:{pct}%'></div></div>",
-         f"<div class=mute>{e(progress_text(p))} · {p['commit_count']} commits · {e(last)} · "
-         f"est. ${p['cost']:.2f} (24h ${p['cost_24h']:.2f})</div>"]
-    if not p["docker_ok"]:
-        h.append("<div class=warn>Docker isn't reachable from the dashboard, so agent states may be stale.</div>")
-    if p["pending_messages"]:
-        h.append(f"<div class=warn>{plural(p['pending_messages'], 'message')} from you not handled yet</div>")
-    for a in p["agents"]:
-        st = a["state"]
-        extra = f", {a['errors']} failed" if a["errors"] else ""
-        stale = f" · <span class=warn>no output for {e(ago(a['last_activity'], now))}</span>" if a["stale"] else ""
-        badge = st + (f" {ago(a['since'], now)}" if st == "running" and a["since"] else "")
-        h.append(f"<div class=agent><b>#{a['id']}</b><span>{e(a['role'])} · "
-                 f"<span class=mute>{plural(a['sessions'], 'session')}{extra}</span>{stale}</span>"
-                 f"<span class='pill s-{e(st)}'>{e(badge)}</span>")
-        lines = [] if st == "running" or not a["detail"] else [a["detail"]]
-        lines += [x[1] for x in a["last_actions"][-(3 if detailed else 1):]]
-        if lines:
-            h.append("<div class=now>" + "<br>".join(e(x) for x in lines) +
-                     f" · <a href='/log/{e(p['name'])}/{a['id']}'>log</a></div>")
-        h.append("</div>")
-    if p["locks"]:
-        h.append("<div class=mute style='margin-top:8px'>Working on: " +
-                 ", ".join(f"<code>{e(l['task'])}</code>" for l in p["locks"]) + "</div>")
-    n = 10 if detailed else 3
-    if p["commits"]:
-        h.append("<ul>" + "".join(
-            f"<li><code>{e(c['sha'])}</code> <span class=mute>{e(ago(c['time'], now))} · {e(c['author'])}</span> "
-            f"{e(short(c['subject'], 90))}</li>" for c in p["commits"][:n]) + "</ul>")
-    if detailed and p["notes_tail"]:
-        h.append(f"<h2 style='margin-top:14px'>NOTES.md (end)</h2><pre>{e(p['notes_tail'])}</pre>")
-    h.append("</section>")
-    return "".join(h)
-
-
-def html_overview(now):
-    projects = [project_info(d, now) for d in project_dirs()]
-    body = [f"<header><h1>Agent Lab</h1><span class=mute>updated {time.strftime('%H:%M:%S')}</span></header>"]
-    if not projects:
-        body.append("<section class=card>No projects yet. Ask the control room to start one.</section>")
-    body.extend(project_card(p, now) for p in projects)
-    return page("Agent Lab", "".join(body), 20)
-
-
-def html_project(pdir, now):
-    p = project_info(pdir, now)
-    body = (f"<header><h1><a href='/'>Agent Lab</a> / {e(p['name'])}</h1>"
-            f"<span class=mute>updated {time.strftime('%H:%M:%S')}</span></header>" + project_card(p, now, True))
-    return page(f"{p['name']} · Agent Lab", body, 20)
-
-
-def html_log(pdir, agent):
-    adir = pdir / "logs" / f"agent-{agent}"
-    lines = log_lines(adir, 200)
-    rows = "\n".join(f"<span class=k-{e(k)}>[{e(k)}]</span> {e(t)}" for k, t in lines) or "No sessions yet."
-    body = (f"<header><h1><a href='/'>Agent Lab</a> / <a href='/p/{e(pdir.name)}'>{e(pdir.name)}</a> / agent {agent}</h1>"
-            f"<span class=mute>last two sessions</span></header><section class=card><pre>{rows}</pre></section>")
-    return page(f"agent {agent} · {pdir.name}", body, 10)
-
-
-class Handler(BaseHTTPRequestHandler):
-    server_version = "agent-lab"
-
-    def send(self, code, body, ctype="text/html; charset=utf-8"):
-        data = body.encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
-        self.end_headers()
-        self.wfile.write(data)
-
-    def do_GET(self):
-        path = urlparse(self.path).path.rstrip("/") or "/"
-        now = time.time()
-        try:
-            if path == "/":
-                return self.send(200, html_overview(now))
-            if path == "/api/status":
-                data = [project_info(d, now) for d in project_dirs()]
-                return self.send(200, json.dumps(data, indent=1), "application/json")
-            m = re.fullmatch(r"/p/([a-z0-9-]+)", path)
-            if m and project_dir(m.group(1)):
-                return self.send(200, html_project(project_dir(m.group(1)), now))
-            m = re.fullmatch(r"/log/([a-z0-9-]+)/(\d{1,3})", path)
-            if m and project_dir(m.group(1)):
-                return self.send(200, html_log(project_dir(m.group(1)), int(m.group(2))))
-            return self.send(404, page("Not found", "<p>Not found. <a href='/'>Back</a></p>", 600))
-        except Exception as exc:  # keep serving; show the error rather than a blank page
-            return self.send(500, page("Error", f"<pre>{e(exc)}</pre>", 30))
-
-    def log_message(self, *args):
-        pass
 
 
 # ---------------------------------------------------------------- commands
@@ -605,15 +543,8 @@ def cmd_wait(args):
 
 
 def cmd_serve(args):
-    if args.bind not in ("127.0.0.1", "localhost", "::1"):
-        print(f"warning: dashboard listening on {args.bind}; make sure only your own devices can reach it "
-              f"(Tailscale or your LAN), never the open internet.", file=sys.stderr)
-    srv = ThreadingHTTPServer((args.bind, args.port), Handler)
-    print(f"Agent Lab dashboard on http://{args.bind}:{args.port}/", file=sys.stderr)
-    try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        pass
+    import labdash  # the web pages live next to this file
+    labdash.serve(args.bind, args.port)
 
 
 def cmd_insert_message(args):

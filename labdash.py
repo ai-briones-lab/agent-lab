@@ -1,0 +1,711 @@
+#!/usr/bin/env python3
+"""labdash: the read-only web dashboard for Agent Lab, started by "./lab dashboard".
+
+Standard library only. The pages are plain server-rendered HTML that work without
+JavaScript (they reload themselves). With JavaScript, /app.js swaps in fresh content
+every few seconds and adds tooltips. Nothing here changes a project, and every string
+that comes from an agent (commits, tasks, notes, logs, state) is escaped.
+"""
+import html
+import json
+import re
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import quote, urlparse
+
+import labstat
+from labstat import ago, plural, progress_text, short
+
+DAY = 86400
+STALL_SECONDS = 3 * 3600   # agents running, but no commit for this long
+
+# state -> (colour class, glyph). The glyph and the word carry the meaning; colour only helps.
+STATES = {
+    "running": ("live", "●"), "done": ("done", "✓"),
+    "backoff": ("warn", "▲"), "stuck": ("warn", "▲"), "needs-login": ("warn", "▲"),
+    "error": ("bad", "✕"), "missing": ("bad", "✕"),
+    "waiting": ("idle", "◌"), "starting": ("idle", "◌"), "stopping": ("idle", "◌"),
+    "paused": ("idle", "❙❙"), "stopped": ("idle", "■"),
+}
+
+CSS = """
+:root{color-scheme:light;--bg:#f6f6f4;--card:#fff;--ink:#191919;--mute:#666;--line:#e7e7e7;--axis:#c2c2c2;
+--series:#257de0;--good:#0aac23;--warn:#fbb315;--bad:#dc3c3d;--idle:#8a8a84;
+--good-ink:#006c10;--warn-ink:#8f5f00;--bad-ink:#b3262a;--shadow:0 1px 2px rgba(0,0,0,.04),0 4px 16px rgba(0,0,0,.04)}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#0b0b0b;--card:#191919;--ink:#efefef;--mute:#9c9c9c;
+--line:#303030;--axis:#474747;--series:#338ced;--idle:#777;--good-ink:#53c556;--warn-ink:#fbb315;--bad-ink:#f0787a;
+--shadow:none}}
+*{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+a{color:inherit;text-decoration:none}a:hover{text-decoration:underline}
+.wrap{max-width:1180px;margin:0 auto;padding:0 16px}
+.top{position:sticky;top:0;z-index:5;background:color-mix(in srgb,var(--bg) 86%,transparent);
+backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+.top .wrap{display:flex;justify-content:space-between;align-items:center;gap:10px;height:48px}
+.crumbs{font-weight:650;font-size:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.crumbs a{color:var(--mute);font-weight:500}.crumbs .sep{color:var(--axis);margin:0 6px;font-weight:400}
+.logo{display:inline-block;width:10px;height:10px;border-radius:3px;background:var(--series);margin-right:8px}
+#live{font-size:12px;color:var(--mute);white-space:nowrap;font-variant-numeric:tabular-nums}
+#live.on:before,#live.off:before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;
+background:var(--good);margin-right:6px;animation:pulse 2s infinite}
+#live.off:before{background:var(--bad);animation:none}
+main{padding:16px 0 40px}
+h2{font-size:17px;margin:0;font-weight:650}
+h3{font-size:12px;margin:0 0 10px;font-weight:650;color:var(--mute);text-transform:uppercase;letter-spacing:.05em}
+.mute{color:var(--mute)}.small{font-size:13px}.num{font-variant-numeric:tabular-nums}
+code,.mono{font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;box-shadow:var(--shadow);min-width:0}
+.grid{display:grid;gap:14px}.stack{display:grid;gap:14px;align-content:start;min-width:0}
+.tiles{grid-template-columns:repeat(4,1fr);margin-bottom:14px}
+.projects{grid-template-columns:repeat(auto-fill,minmax(min(100%,440px),1fr))}
+@media (max-width:760px){.tiles{grid-template-columns:repeat(2,1fr)}}
+@media (min-width:980px){.cols{grid-template-columns:minmax(0,3fr) minmax(0,2fr)}}
+.tile{padding:12px 14px}.tile .k{font-size:12px;color:var(--mute)}
+.tile .v{font-size:26px;font-weight:650;line-height:1.2;letter-spacing:-.01em}
+.tile .v small{font-size:14px;font-weight:500;color:var(--mute);letter-spacing:0}
+.tile .s{font-size:12px;color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:2px 10px 2px 8px;border-radius:99px;font-size:12px;
+font-weight:600;white-space:nowrap;--c:var(--idle);--ci:var(--mute);background:color-mix(in srgb,var(--c) 16%,transparent)}
+.pill i{font-style:normal;font-size:9px;color:var(--ci)}
+.p-live{--c:var(--good);--ci:var(--good-ink)}.p-live i{animation:pulse 2s infinite}
+.p-done{--c:var(--series);--ci:var(--series)}.p-warn{--c:var(--warn);--ci:var(--warn-ink)}
+.p-bad{--c:var(--bad);--ci:var(--bad-ink)}
+@keyframes pulse{50%{opacity:.35}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important}}
+.bar{display:flex;gap:2px;height:8px;margin:12px 0 8px}.bar span{border-radius:4px;min-width:3px}
+.b-done{background:var(--series)}.b-doing{background:color-mix(in srgb,var(--series) 45%,var(--card))}
+.b-todo{background:var(--line)}
+.headline{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;margin-top:10px}
+.pct{font-size:30px;font-weight:650;line-height:1;letter-spacing:-.02em}.pct small{display:block;font-size:14px;font-weight:500;color:var(--mute);margin-top:6px;letter-spacing:0;line-height:1.3}
+.spark{width:120px;height:34px;flex:none;overflow:visible}
+.spark path,.plot path{vector-effect:non-scaling-stroke;fill:none;stroke-width:2;stroke:var(--series);stroke-linejoin:round}
+.spark .area,.plot .area{stroke:none;fill:var(--series);opacity:.12}
+.agents{margin-top:10px;border-top:1px solid var(--line)}
+.agent{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:0 10px;align-items:center;padding:7px 0;
+border-bottom:1px solid var(--line);font-size:13px}
+.agent .who{font-weight:650;white-space:nowrap}.agent .who span{font-weight:400;color:var(--mute)}
+.agent .now{color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.foot{margin-top:10px;font-size:12px;color:var(--mute);display:flex;flex-wrap:wrap;gap:2px 14px}
+.alerts{margin-bottom:14px;padding:6px 16px}
+.alert{display:grid;grid-template-columns:18px minmax(0,1fr);gap:8px;padding:8px 0;font-size:14px;border-bottom:1px solid var(--line)}
+.alert:last-child{border:0}.alert i{font-style:normal;font-size:11px;line-height:21px;text-align:center}
+.a-bad i{color:var(--bad-ink)}.a-warn i{color:var(--warn-ink)}.alert b{font-weight:650}
+.ok{color:var(--good-ink)}
+.hero{display:grid;grid-template-columns:auto minmax(0,1fr);gap:18px;align-items:center}
+.ring{position:relative;width:96px;height:96px}.ring svg{width:96px;height:96px;transform:rotate(-90deg)}
+.ring circle{fill:none;stroke-width:9;stroke:var(--line)}.ring .fg{stroke:var(--series);stroke-linecap:round}
+.ring div{position:absolute;inset:0;display:grid;place-content:center;text-align:center;font-size:22px;font-weight:650;line-height:1.1}
+.ring div small{display:block;font-size:11px;font-weight:500;color:var(--mute)}
+.facts{display:grid;grid-template-columns:repeat(auto-fill,minmax(104px,1fr));gap:10px 14px}
+.facts div{min-width:0}.facts .k{font-size:12px;color:var(--mute)}.facts .v{font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.legend{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12px;color:var(--mute);margin-bottom:10px}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px;vertical-align:-1px;background:var(--c)}
+.legend .lg-line{height:2px;vertical-align:3px;border-radius:0}.legend .tick{width:2px;border-radius:0;margin-left:4px}
+.chart{position:relative;height:170px;margin:6px 34px 0 30px}
+.plot{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+.plot .total{stroke:var(--axis);stroke-width:1.5}
+.gl{position:absolute;left:0;right:0;border-top:1px solid var(--line)}.gl.base{border-color:var(--axis)}
+.gl span,.endl{position:absolute;font-size:11px;color:var(--mute);font-variant-numeric:tabular-nums}
+.gl span{right:100%;margin-right:6px;transform:translateY(-50%);top:0}
+.endl{left:100%;margin-left:6px;transform:translateY(50%);font-weight:650;color:var(--ink)}
+.hit{position:absolute;top:0;bottom:0}.hit:hover{border-left:1px solid var(--axis)}
+.hit b{position:absolute;left:-5px;width:9px;height:9px;margin-bottom:-4.5px;border-radius:50%;background:var(--series);
+box-shadow:0 0 0 2px var(--card);opacity:0}.hit:hover b{opacity:1}
+.xax{display:flex;justify-content:space-between;font-size:11px;color:var(--mute);margin:6px 34px 0 30px;font-variant-numeric:tabular-nums}
+.lane{display:grid;grid-template-columns:86px minmax(0,1fr);align-items:center;gap:8px;font-size:12px;margin-bottom:6px}
+.lane .who{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.lane .who b{font-weight:650}
+.track{position:relative;height:22px;background:linear-gradient(var(--line),var(--line)) 0 7px/100% 1px no-repeat}
+.seg{position:absolute;top:1px;height:13px;min-width:3px;border-radius:4px;background:var(--series);box-shadow:0 0 0 1px var(--card)}
+.seg.fail{background:var(--bad)}.seg.live{background:var(--good);animation:pulse 2s infinite}
+.cm{position:absolute;top:16px;width:2px;height:6px;margin-left:-1px;background:var(--ink);opacity:.75}
+.tl-ax{margin:2px 0 0 94px}
+.sec{margin-top:16px}.sec:first-child{margin-top:0}
+.task{display:grid;grid-template-columns:16px minmax(0,1fr) auto;gap:2px 8px;padding:7px 0;border-bottom:1px solid var(--line);font-size:14px}
+.task:last-child{border:0}.task .g{font-size:10px;line-height:20px;text-align:center;color:var(--mute)}
+.t-done .g{color:var(--series)}.t-doing .g{color:var(--good-ink);animation:pulse 2s infinite}
+.t-done .tt{color:var(--mute)}.task .meta{grid-column:2/4;font-size:12px;color:var(--mute);overflow-wrap:anywhere}
+.chip{font-size:11px;font-weight:600;padding:1px 7px;border-radius:99px;background:var(--line);color:var(--mute);white-space:nowrap;align-self:start;margin-top:1px}
+details>summary{cursor:pointer;font-size:13px;color:var(--mute);padding:8px 0;list-style:none;user-select:none}
+details>summary::-webkit-details-marker{display:none}details>summary:before{content:"▸ "}details[open]>summary:before{content:"▾ "}
+.acard{padding:10px 0;border-bottom:1px solid var(--line)}.acard:last-child{border:0;padding-bottom:0}.acard:first-of-type{padding-top:0}
+.acts{margin-top:6px;color:var(--mute);overflow-wrap:anywhere}.acts div{padding-left:14px;text-indent:-14px}
+.k-tool:before{content:"› ";color:var(--series)}.k-say:before{content:"“ ";color:var(--axis)}
+.k-error:before,.k-retry:before{content:"✕ ";color:var(--bad-ink)}.k-end:before{content:"✓ ";color:var(--good-ink)}
+.k-error,.k-retry{color:var(--bad-ink)}
+.commit{display:grid;grid-template-columns:auto minmax(0,1fr);gap:0 10px;padding:6px 0;border-bottom:1px solid var(--line);font-size:14px}
+.commit:last-child{border:0}.commit code{color:var(--mute);line-height:21px}.commit .meta{grid-column:2;font-size:12px;color:var(--mute)}
+.msg{padding:8px 0;border-bottom:1px solid var(--line);font-size:14px;overflow-wrap:anywhere}.msg:last-child{border:0}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--mute)}
+.filters{display:none;gap:6px;margin-bottom:12px;flex-wrap:wrap}.js .filters{display:flex}
+.filters button{font:inherit;font-size:13px;font-weight:600;padding:4px 12px;border-radius:99px;border:1px solid var(--line);
+background:var(--card);color:var(--mute);cursor:pointer}
+body:not([data-f]) .filters [data-f=all],body[data-f=all] .filters [data-f=all],body[data-f=say] .filters [data-f=say],
+body[data-f=tool] .filters [data-f=tool],body[data-f=error] .filters [data-f=error]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.sess{font-size:12px;font-weight:650;color:var(--mute);text-transform:uppercase;letter-spacing:.05em;padding:14px 0 6px;border-bottom:1px solid var(--line)}
+.sess:first-child{padding-top:0}
+.ln{padding:5px 0 5px 16px;text-indent:-16px;border-bottom:1px solid var(--line);overflow-wrap:anywhere;font-size:14px}
+.ln.k-tool,.ln.k-error,.ln.k-retry{font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.ln.k-tool{color:var(--mute)}.ln.k-tool b{color:var(--ink);font-weight:600}
+body[data-f=say] .ln:not(.k-say),body[data-f=tool] .ln:not(.k-tool),
+body[data-f=error] .ln:not(.k-error):not(.k-retry){display:none}
+#tip{position:fixed;z-index:9;pointer-events:none;max-width:260px;padding:6px 9px;border-radius:8px;font-size:12px;line-height:1.4;
+background:var(--ink);color:var(--bg);white-space:pre-line;box-shadow:0 4px 14px rgba(0,0,0,.25);display:none}
+[data-tip]{cursor:default}
+"""
+
+JS = r"""(() => {
+  const main = document.querySelector('main'), live = document.getElementById('live');
+  document.documentElement.classList.add('js');
+  const tail = () => document.querySelector('[data-tail]');
+  const atBottom = () => innerHeight + scrollY >= document.body.scrollHeight - 60;
+  try { const f = sessionStorage.getItem('f'); if (f) document.body.dataset.f = f; } catch (e) {}
+  if (tail()) scrollTo(0, document.body.scrollHeight);
+
+  let shown = main.innerHTML, busy = false;
+  async function tick() {
+    if (document.hidden || busy) return;
+    busy = true;
+    try {
+      const r = await fetch(location.pathname, {cache: 'no-store'});
+      if (!r.ok) throw 0;
+      const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
+      const next = doc.querySelector('main');
+      if (next && next.innerHTML !== shown) {
+        const open = {}, stick = tail() && atBottom();
+        main.querySelectorAll('details[id]').forEach(d => open[d.id] = d.open);
+        main.innerHTML = shown = next.innerHTML;
+        main.querySelectorAll('details[id]').forEach(d => { if (d.id in open) d.open = open[d.id]; });
+        if (stick) scrollTo(0, document.body.scrollHeight);
+        hide();
+      }
+      document.title = doc.title;
+      const a = document.querySelector('link[rel=icon]'), b = doc.querySelector('link[rel=icon]');
+      if (a && b && a.href !== b.href) a.href = b.href;
+      live.className = 'on';
+      live.textContent = 'live · ' + new Date().toLocaleTimeString([], {hour12: false});
+    } catch (e) {
+      live.className = 'off';
+      live.textContent = 'offline, retrying';
+    }
+    busy = false;
+  }
+  setInterval(tick, 4000);
+  document.addEventListener('visibilitychange', tick);
+  tick();
+
+  // tooltips: the text is in data-tip (set with textContent, never as HTML)
+  const tip = document.createElement('div');
+  tip.id = 'tip';
+  document.body.appendChild(tip);
+  function hide() { tip.style.display = 'none'; }
+  function show(e) {
+    const t = e.target.closest && e.target.closest('[data-tip]');
+    if (!t) return hide();
+    tip.textContent = t.dataset.tip;
+    tip.style.display = 'block';
+    const w = tip.offsetWidth, h = tip.offsetHeight;
+    tip.style.left = Math.max(6, Math.min(innerWidth - w - 6, e.clientX - w / 2)) + 'px';
+    tip.style.top = (e.clientY - h - 14 < 6 ? e.clientY + 18 : e.clientY - h - 14) + 'px';
+  }
+  document.addEventListener('pointermove', show);
+  document.addEventListener('pointerdown', show);
+  document.addEventListener('scroll', hide, {passive: true});
+
+  document.addEventListener('click', e => {
+    const b = e.target.closest('.filters button');
+    if (!b) return;
+    document.body.dataset.f = b.dataset.f;
+    try { sessionStorage.setItem('f', b.dataset.f); } catch (e) {}
+  });
+})();
+"""
+
+
+# ---------------------------------------------------------------- small pieces
+
+def e(x):
+    return html.escape(str(x), quote=True)
+
+
+def pill(state, text=None):
+    cls, glyph = STATES.get(state, ("idle", "◌"))
+    return f"<span class='pill p-{cls}'><i>{glyph}</i>{e(text or state)}</span>"
+
+
+def dur(seconds):
+    s = max(0, int(seconds))
+    if s < 3600:
+        return f"{max(1, s // 60)}m"
+    if s < DAY:
+        return f"{s // 3600}h {(s % 3600) // 60:02d}m"
+    return f"{s // DAY}d {(s % DAY) // 3600}h"
+
+
+def clock(ts, span=0):
+    return time.strftime("%a %H:%M" if span > 20 * 3600 else "%H:%M", time.localtime(ts))
+
+
+def money(x):
+    return f"${x:,.2f}" if x < 100 else f"${x:,.0f}"
+
+
+def counts(p):
+    """(done, doing, total) tasks, zeros while there is no task list."""
+    t = p["tasks"]
+    if not t or "total" not in t:
+        return 0, 0, 0
+    return t["done"], sum(1 for i in t["items"] if i["status"] == "doing"), t["total"]
+
+
+def attention(p, now):
+    """What the human should know about, worst first: [(level, text)], level "bad" or "warn"."""
+    out = []
+    active = p["state"] in ("running", "stuck")
+    if p["state"] == "stuck":
+        why = next((a["detail"] for a in p["agents"] if a["state"] in ("backoff", "error") and a["detail"]), "")
+        out.append(("bad", "Stuck: every agent is failing or waiting on one that is" + (f" ({why})" if why else "")
+                    + ". Usually usage limits or a bad token."))
+    for a in p["agents"]:
+        if a["state"] == "missing" and active and p["docker_ok"]:
+            out.append(("bad", f"Agent {a['id']} has no container."))
+        elif a["state"] in ("error", "needs-login") or (a["state"] == "backoff" and p["state"] != "stuck"):
+            out.append(("warn", f"Agent {a['id']}: {a['state']}" + (f" ({a['detail']})" if a["detail"] else "")))
+        elif a["stale"]:
+            out.append(("warn", f"Agent {a['id']} is running but has written nothing for {ago(a['last_activity'], now)}."))
+    if p["tasks"] and "error" in p["tasks"]:
+        out.append(("warn", "tasks.json is not valid JSON."))
+    if p["state"] == "running" and p["bootstrapped"] and p["commits"] and now - p["commits"][0]["time"] > STALL_SECONDS:
+        out.append(("warn", f"No commits for {ago(p['commits'][0]['time'], now)}."))
+    if p["pending_messages"]:
+        out.append(("warn", f"{plural(p['pending_messages'], 'message')} from you not picked up yet."))
+    if not p["docker_ok"]:
+        out.append(("warn", "Docker isn't reachable from the dashboard, so agent states may be out of date."))
+    return sorted(out, key=lambda x: x[0] != "bad")
+
+
+def alerts_card(items):
+    """items: [(level, html)]"""
+    if not items:
+        return ""
+    rows = "".join(f"<div class='alert a-{lvl}'><i>{'✕' if lvl == 'bad' else '▲'}</i><div>{text}</div></div>"
+                   for lvl, text in items)
+    return f"<section class='card alerts'>{rows}</section>"
+
+
+def progress_bar(p):
+    done, doing, total = counts(p)
+    if not total:
+        return "<div class=bar><span class=b-todo style='flex:1'></span></div>"
+    segs = [("done", done, "done"), ("doing", doing, "in progress"), ("todo", total - done - doing, "to do")]
+    return "<div class=bar>" + "".join(
+        f"<span class=b-{k} style='flex:{n}' data-tip='{n} {label}'></span>" for k, n, label in segs if n) + "</div>"
+
+
+def step_path(points, key, t0, t1, ymax):
+    """An SVG step line through history points in a 0-100 box, carried flat to the right edge."""
+    span = max(1, t1 - t0)
+    xy = [(round(100 * (h["time"] - t0) / span, 2), round(100 - 100 * h[key] / ymax, 2)) for h in points]
+    return f"M{xy[0][0]} {xy[0][1]}" + "".join(f"H{x}V{y}" for x, y in xy[1:]) + "H100", xy
+
+
+def history_window(p, now):
+    """(points, start, end) for the burn-up, or None when there is nothing to draw yet."""
+    h = p.get("history") or []
+    if len(h) < 2 or not max(x["total"] for x in h):
+        return None
+    end = h[-1]["time"] if p["done"] else now
+    return h, h[0]["time"], max(end, h[0]["time"] + 60)
+
+
+def sparkline(p, now):
+    w = history_window(p, now)
+    if not w:
+        return ""
+    h, t0, t1 = w
+    d, xy = step_path(h, "done", t0, t1, max(x["total"] for x in h))
+    return (f"<svg class=spark viewBox='0 0 100 100' preserveAspectRatio=none role=img "
+            f"aria-label='Tasks done over time' data-tip='Tasks done since {e(clock(t0, t1 - t0))}'>"
+            f"<path class=area d='{d}V100H{xy[0][0]}Z'/><path d='{d}'/></svg>")
+
+
+def eta_text(p):
+    if p["done"]:
+        return "finished"
+    if p["state"] != "running" or p.get("eta_seconds") is None:
+        return ""
+    s = p["eta_seconds"]
+    if s < 5400:
+        return f"about {max(5, round(s / 300) * 5)}m left" if s else "wrapping up"
+    return f"about {round(s / 3600)}h left" if s < 2 * DAY else f"about {round(s / DAY)} days left"
+
+
+# ---------------------------------------------------------------- overview
+
+def project_card(p, now):
+    done, doing, total = counts(p)
+    name = e(p["name"])
+    h = [f"<section class=card><div class=row><h2><a href='/p/{name}'>{name}</a></h2>{pill(p['state'])}</div>"]
+    if total:
+        sub = f"{done} of {total} tasks" + (f" · {eta_text(p)}" if eta_text(p) else "")
+        h.append(f"<div class=headline><div class=pct>{100 * done // total}%<small>{e(sub)}</small></div>"
+                 f"{sparkline(p, now)}</div>")
+    else:
+        h.append(f"<div class=headline><div class=mute>{e(progress_text(p))}</div></div>")
+    h.append(progress_bar(p))
+    h.append("<div class=agents>")
+    for a in p["agents"]:
+        st = a["state"]
+        badge = st + (f" {ago(a['since'], now)}" if st == "running" and a["since"] else "")
+        doing_now = a["last_actions"][-1][1] if st == "running" and a["last_actions"] else a["detail"]
+        if a["stale"]:
+            doing_now = f"no output for {ago(a['last_activity'], now)}"
+        h.append(f"<a class=agent href='/log/{name}/{a['id']}'><span class=who>#{a['id']} <span>{e(a['role'])}</span></span>"
+                 f"<span class=now>{e(doing_now)}</span>{pill('backoff' if a['stale'] else st, badge)}</a>")
+    h.append("</div>")
+    last = f"last commit {ago(p['commits'][0]['time'], now)} ago" if p["commits"] else "no commits yet"
+    h.append(f"<div class=foot><span>{plural(p['commit_count'], 'commit')} · {e(last)}</span>"
+             f"<span class=num>est. {money(p['cost'])} · 24h {money(p['cost_24h'])}</span></div></section>")
+    return "".join(h)
+
+
+def html_overview(projects, now):
+    notes = [(lvl, f"<b><a href='/p/{e(p['name'])}'>{e(p['name'])}</a></b> · {e(text)}")
+             for p in projects for lvl, text in attention(p, now)]
+    notes.sort(key=lambda x: x[0] != "bad")
+    live = [p for p in projects if p["state"] in ("running", "stuck")]
+    agents = [a for p in live for a in p["agents"]]
+    working = sum(1 for a in agents if a["state"] == "running" and not a["stale"])
+    done = sum(counts(p)[0] for p in projects)
+    total = sum(counts(p)[2] for p in projects)
+    states = {}
+    for p in projects:
+        states[p["state"]] = states.get(p["state"], 0) + 1
+    mix = ", ".join(f"{n} {s}" for s, n in sorted(states.items(), key=lambda x: -x[1]))
+    attn = (f"<div class=v>{len(notes)}</div><div class=s>{'see below' if notes else ''}</div>" if notes
+            else "<div class='v ok'>✓</div><div class=s>all clear</div>")
+    body = ["<div class='grid tiles'>",
+            f"<div class='card tile'><div class=k>Projects</div><div class=v>{len(projects)}</div><div class=s>{e(mix)}</div></div>",
+            f"<div class='card tile'><div class=k>Agents working</div><div class=v>{working}<small> / {len(agents)}</small></div>"
+            f"<div class=s>in {plural(len(live), 'active project')}</div></div>",
+            f"<div class='card tile'><div class=k>Spend, last 24h</div><div class=v>{money(sum(p['cost_24h'] for p in projects))}</div>"
+            f"<div class=s>est. {money(sum(p['cost'] for p in projects))} all time · {done}/{total} tasks</div></div>",
+            f"<div class='card tile'><div class=k>Needs attention</div>{attn}</div></div>",
+            alerts_card(notes)]
+    if not projects:
+        body.append("<section class=card>No projects yet. Ask the control room to start one.</section>")
+    rank = {"stuck": 0, "running": 1, "paused": 2, "stopped": 3, "done": 4}
+    body.append("<div class='grid projects'>" + "".join(
+        project_card(p, now) for p in sorted(projects, key=lambda p: (rank.get(p["state"], 9), p["name"]))) + "</div>")
+    return page("Agent Lab", "<span class=logo></span>Agent Lab", "".join(body), 20, notes)
+
+
+# ---------------------------------------------------------------- project page
+
+def hero(p, now):
+    done, doing, total = counts(p)
+    pct = 100 * done // total if total else 0
+    c = 2 * 3.14159 * 40
+    ring = (f"<div class=ring><svg viewBox='0 0 96 96'><circle cx=48 cy=48 r=40 />"
+            f"<circle class=fg cx=48 cy=48 r=40 stroke-dasharray='{c * pct / 100:.1f} {c:.1f}'"
+            f"{'' if pct else ' stroke-opacity=0'}/></svg>"
+            f"<div>{pct}%<small>{done} / {total}</small></div></div>" if total else
+            f"<div class=ring><svg viewBox='0 0 96 96'><circle cx=48 cy=48 r=40 /></svg><div><small>{e(progress_text(p))}</small></div></div>")
+    facts = []
+    if total:
+        rate = p.get("tasks_per_hour")
+        facts.append(("Time left" if p["state"] == "running" else "Status",
+                      (eta_text(p) or "no pace yet").replace(" left", "") if p["state"] == "running" else p["state"],
+                      f"{rate:.1f} tasks/hour lately" if rate and p["state"] == "running" else f"{doing} in progress"))
+    running = sum(1 for a in p["agents"] if a["state"] == "running")
+    facts.append(("Agents", f"{running} of {len(p['agents'])} running", p["model"] or "default model"))
+    facts.append(("Commits", f"{p['commit_count']}",
+                  f"last {ago(p['commits'][0]['time'], now)} ago" if p["commits"] else "none yet"))
+    facts.append(("Spend (est.)", money(p["cost"]), f"{money(p['cost_24h'])} in the last 24h"))
+    if p["created"]:
+        facts.append(("Started", ago(p["created"], now) + " ago", time.strftime("%a %d %b, %H:%M", time.localtime(p["created"]))))
+    cells = "".join(f"<div><div class=k>{e(k)}</div><div class=v>{e(v)}</div><div class='k'>{e(s)}</div></div>"
+                    for k, v, s in facts)
+    return (f"<section class=card><div class=row><h2>{e(p['name'])}</h2>{pill(p['state'])}</div>"
+            f"<div class=hero style='margin-top:14px'>{ring}<div class=facts>{cells}</div></div>{progress_bar(p)}</section>")
+
+
+def burnup(p, now):
+    w = history_window(p, now)
+    if not w:
+        return ""
+    h, t0, t1 = w
+    span = t1 - t0
+    ymax = max(x["total"] for x in h)
+    d_done, xy = step_path(h, "done", t0, t1, ymax)
+    d_total, xy_total = step_path(h, "total", t0, t1, ymax)
+    grid = "".join(f"<div class='gl{' base' if not v else ''}' style='bottom:{100 * v / ymax:.2f}%'><span>{v}</span></div>"
+                   for v in sorted({0, ymax // 2, ymax}))
+    hits = []
+    for i, (x, y) in enumerate(xy):
+        nxt = xy[i + 1][0] if i + 1 < len(xy) else 100
+        if nxt - x < 0.05 and i + 1 < len(xy):
+            continue
+        tipx = f"{clock(h[i]['time'], span)}\n{h[i]['done']} of {h[i]['total']} tasks done"
+        hits.append(f"<div class=hit style='left:{x}%;width:{max(0.3, nxt - x):.2f}%' data-tip='{e(tipx)}'>"
+                    f"<b style='bottom:{100 - y:.2f}%'></b></div>")
+    last = h[-1]
+    end_done = f"<span class=endl style='bottom:{100 * last['done'] / ymax:.2f}%'>{last['done']}</span>"
+    end_total = (f"<span class=endl style='bottom:{100 * last['total'] / ymax:.2f}%;color:var(--mute);font-weight:500'>"
+                 f"{last['total']}</span>" if last["total"] - last["done"] > ymax * 0.12 else "")
+    mid = t0 + span / 2
+    return (f"<section class=card><h3>Tasks done over time</h3>"
+            f"<div class=legend><span><i class=lg-line style='--c:var(--series)'></i>Done</span>"
+            f"<span><i class=lg-line style='--c:var(--axis)'></i>Planned</span></div>"
+            f"<div class=chart>{grid}<svg class=plot viewBox='0 0 100 100' preserveAspectRatio=none role=img "
+            f"aria-label='Tasks done over time: {last['done']} of {last['total']}'>"
+            f"<path class=area d='{d_done}V100H{xy[0][0]}Z'/><path class=total d='{d_total}'/><path d='{d_done}'/></svg>"
+            f"{''.join(hits)}{end_done}{end_total}</div>"
+            f"<div class=xax><span>{e(clock(t0, span))}</span><span>{e(clock(mid, span))}</span>"
+            f"<span>{'now' if not p['done'] else e(clock(t1, span))}</span></div></section>")
+
+
+def timeline(p, now):
+    """The last day, one lane per agent: sessions as bars, commits as ticks under them."""
+    t0 = now - DAY
+    if p["created"] and p["created"] > t0:
+        t0 = min(p["created"], now - 3600)
+    span = now - t0
+
+    def X(t):
+        return max(0.0, min(100.0, 100 * (t - t0) / span))
+
+    ticks = {}
+    for c in p.get("activity") or []:
+        m = re.fullmatch(r"agent-(\d+)", c["author"])
+        ticks.setdefault(int(m.group(1)) if m else 0, []).append(c["time"])
+    lanes = []
+    for a in p["agents"]:
+        segs = []
+        for s in a["recent_sessions"]:
+            if s["end"] < t0:
+                continue
+            what = "failed" if s["failed"] else "hit the time limit" if s["timeout"] else "finished"
+            tip = (f"{s['kind']} session, {what}\n{clock(s['start'])} to {clock(s['end'])} · {dur(s['end'] - s['start'])}"
+                   f"\nest. {money(s['cost'])} · {s['turns']} turns")
+            segs.append(f"<div class='seg{' fail' if s['failed'] else ''}' style='left:{X(s['start']):.2f}%;"
+                        f"width:{X(s['end']) - X(s['start']):.2f}%' data-tip='{e(tip)}'></div>")
+        if a["state"] == "running" and a["since"]:
+            tip = f"running now\nsince {clock(a['since'])} · {dur(now - a['since'])}"
+            segs.append(f"<div class='seg live' style='left:{X(a['since']):.2f}%;width:{100 - X(a['since']):.2f}%' "
+                        f"data-tip='{e(tip)}'></div>")
+        marks = "".join(f"<i class=cm style='left:{X(t):.2f}%'></i>" for t in ticks.get(a["id"], []) if t >= t0)
+        lanes.append(f"<div class=lane><div class=who><b>#{a['id']}</b> <span class=mute>{e(a['role'])}</span></div>"
+                     f"<div class=track>{''.join(segs)}{marks}</div></div>")
+    if any(t >= t0 for t in ticks.get(0, [])):
+        marks = "".join(f"<i class=cm style='left:{X(t):.2f}%'></i>" for t in ticks[0] if t >= t0)
+        lanes.append(f"<div class=lane><div class=who><b>you</b> <span class=mute>steer</span></div>"
+                     f"<div class=track>{marks}</div></div>")
+    if not lanes:
+        return ""
+    axis = "".join(f"<span>{'now' if i == 4 else e(clock(t0 + span * i / 4))}</span>" for i in range(5))
+    title = "Last 24 hours" if span >= DAY - 1 else f"Since the start ({dur(span)})"
+    return (f"<section class=card><h3>{title}</h3><div class=legend>"
+            "<span><i style='--c:var(--series)'></i>Session</span><span><i style='--c:var(--good)'></i>Running now</span>"
+            "<span><i style='--c:var(--bad)'></i>Failed</span><span><i class=tick style='--c:var(--ink)'></i>Commit</span></div>"
+            f"{''.join(lanes)}<div class='xax tl-ax'>{axis}</div></section>")
+
+
+def task_row(t):
+    glyph = {"done": "✓", "doing": "●", "todo": "○"}[t["status"]]
+    meta = " · ".join(x for x in (t["lock"], t["notes"]) if x)
+    pri = f"<span class=chip>P{t['priority']}</span>" if t["priority"] is not None and t["status"] != "done" else "<span></span>"
+    return (f"<div class='task t-{t['status']}'><span class=g>{glyph}</span><span class=tt>{e(t['title'] or t['id'])} "
+            f"<code class=mute>{e(t['id'])}</code></span>{pri}"
+            + (f"<div class=meta>{e(meta)}</div>" if meta else "") + "</div>")
+
+
+def tasks_card(p):
+    t = p["tasks"]
+    if not t or "items" not in t:
+        return ""
+    by = {"doing": [], "todo": [], "done": []}
+    for item in t["items"]:
+        by[item["status"]].append(item)
+    by["todo"].sort(key=lambda x: x["priority"] if x["priority"] is not None else 9)
+    name = e(p["name"])
+    h = ["<section class=card>"]
+    if by["doing"]:
+        h.append(f"<div class=sec><h3>In progress · {len(by['doing'])}</h3>" + "".join(map(task_row, by["doing"])) + "</div>")
+    if by["todo"]:
+        first, rest = by["todo"][:6], by["todo"][6:]
+        h.append(f"<div class=sec><h3>Up next · {len(by['todo'])}</h3>" + "".join(map(task_row, first)))
+        if rest:
+            h.append(f"<details id='d-{name}-todo'><summary>{len(rest)} more</summary>" + "".join(map(task_row, rest)) + "</details>")
+        h.append("</div>")
+    if by["done"]:
+        h.append(f"<div class=sec><h3>Done · {len(by['done'])}</h3><details id='d-{name}-done'><summary>Show finished tasks</summary>"
+                 + "".join(map(task_row, by["done"])) + "</details></div>")
+    h.append("</section>")
+    return "".join(h)
+
+
+def agents_card(p, now):
+    name = e(p["name"])
+    h = ["<section class=card><h3>Agents</h3>"]
+    for a in p["agents"]:
+        st = a["state"]
+        badge = st + (f" {ago(a['since'], now)}" if st == "running" and a["since"] else "")
+        meta = plural(a["sessions"], "session") + (f", {a['errors']} failed" if a["errors"] else "") + f" · est. {money(a['cost'])}"
+        lines = []
+        if a["stale"]:
+            lines.append(f"<div class=k-error>no output for {e(ago(a['last_activity'], now))}</div>")
+        if a["detail"] and st != "running":
+            lines.append(f"<div>{e(a['detail'])}</div>")
+        lines += [f"<div class=k-{e(k)}>{e(text)}</div>" for k, text in a["last_actions"][-3:]]
+        h.append(f"<div class=acard><div class=row><span><b>#{a['id']}</b> {e(a['role'])} "
+                 f"<span class='mute small'>· {e(meta)}</span></span>{pill('backoff' if a['stale'] else st, badge)}</div>"
+                 f"<div class='acts mono'>{''.join(lines)}</div>"
+                 f"<div class=small style='margin-top:4px'><a href='/log/{name}/{a['id']}' style='color:var(--series)'>Open log →</a></div></div>")
+    h.append("</section>")
+    return "".join(h)
+
+
+def commits_card(p, now):
+    if not p["commits"]:
+        return ""
+    rows = "".join(f"<div class=commit><code>{e(c['sha'])}</code><span>{e(short(c['subject'], 110))}</span>"
+                   f"<span class=meta>{e(c['author'])} · {e(ago(c['time'], now))} ago</span></div>" for c in p["commits"])
+    return f"<section class=card><h3>Latest commits</h3>{rows}</section>"
+
+
+def messages_card(p):
+    msgs = p.get("messages") or []
+    if not msgs:
+        return ""
+    rows = "".join(f"<div class=msg><div class=row><span class='mute small'>{e(m['when'])}</span>"
+                   f"{pill('done', 'handled') if m['handled'] else pill('backoff', 'waiting')}</div>{e(m['text'])}</div>"
+                   for m in reversed(msgs))
+    return f"<section class=card><h3>Your messages</h3>{rows}</section>"
+
+
+def html_project(p, now):
+    notes = [(lvl, e(text)) for lvl, text in attention(p, now)]
+    name = e(p["name"])
+    tail = (f"<section class=card><h3>NOTES.md</h3><details id='d-{name}-notes'><summary>Show the last lines</summary>"
+            f"<pre>{e(p['notes_tail'])}</pre></details></section>" if p["notes_tail"] else "")
+    body = (alerts_card(notes) + "<div class='grid cols'><div class=stack>" + hero(p, now) + burnup(p, now)
+            + timeline(p, now) + tasks_card(p) + "</div><div class=stack>" + agents_card(p, now) + messages_card(p)
+            + commits_card(p, now) + tail + "</div></div>")
+    crumbs = f"<a href='/'><span class=logo></span>Agent Lab</a><span class=sep>/</span>{name}"
+    return page(f"{p['name']} · Agent Lab", crumbs, body, 20, notes)
+
+
+# ---------------------------------------------------------------- log page
+
+def html_log(pdir, agent):
+    lines = labstat.log_lines(pdir / "logs" / f"agent-{agent}", 400)
+    rows = []
+    for kind, text in lines:
+        if kind == "file":
+            m = re.match(r"(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)\d\d_(\w+)", text)
+            label = f"Session · {m.group(3)}.{m.group(2)}. {m.group(4)}:{m.group(5)} UTC · from {m.group(6)}" if m else text
+            rows.append(f"<div class=sess>{e(label)}</div>")
+        elif kind == "tool" and ": " in text:
+            tool, rest = text.split(": ", 1)
+            rows.append(f"<div class='ln k-tool'><b>{e(tool)}</b> {e(rest)}</div>")
+        else:
+            rows.append(f"<div class='ln k-{e(kind)}'>{e(text)}</div>")
+    filters = ("<div class=filters><button data-f=all>All</button><button data-f=say>Messages</button>"
+               "<button data-f=tool>Tools</button><button data-f=error>Errors</button></div>")
+    body = (f"{filters}<section class=card data-tail>{''.join(rows) or 'No sessions yet.'}</section>"
+            "<div class='mute small' style='margin-top:10px'>Last two sessions, newest at the bottom. Follows along while you stay at the end.</div>")
+    name = e(pdir.name)
+    crumbs = (f"<a href='/'><span class=logo></span>Agent Lab</a><span class=sep>/</span><a href='/p/{name}'>{name}</a>"
+              f"<span class=sep>/</span>agent {agent}")
+    return page(f"agent {agent} · {pdir.name}", crumbs, body, 10)
+
+
+# ---------------------------------------------------------------- page shell and server
+
+def page(title, crumbs, body, refresh, notes=()):
+    colour = "#dc3c3d" if any(n[0] == "bad" for n in notes) else "#fbb315" if notes else "#0aac23"
+    icon = quote(f"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='4' "
+                 f"fill='#191919'/><circle cx='8' cy='8' r='4' fill='{colour}'/></svg>")
+    if notes:
+        title = f"({len(notes)}) {title}"
+    return (f"<!doctype html><html lang=en><head><meta charset=utf-8>"
+            f"<meta name=viewport content='width=device-width,initial-scale=1,viewport-fit=cover'>"
+            f"<meta name=theme-color content='#f6f6f4' media='(prefers-color-scheme:light)'>"
+            f"<meta name=theme-color content='#0b0b0b' media='(prefers-color-scheme:dark)'>"
+            f"<meta name=apple-mobile-web-app-capable content=yes><meta name=mobile-web-app-capable content=yes>"
+            f"<noscript><meta http-equiv=refresh content={int(refresh)}></noscript>"
+            f"<link rel=icon href=\"data:image/svg+xml,{icon}\"><title>{e(title)}</title><style>{CSS}</style></head>"
+            f"<body><div class=top><div class=wrap><div class=crumbs>{crumbs}</div>"
+            f"<span id=live>updated {time.strftime('%H:%M:%S')}</span></div></div>"
+            f"<div class=wrap><main>{body}</main></div><script src='/app.js'></script></body></html>")
+
+
+_cache, _cache_lock = {}, threading.Lock()
+
+
+def info(pdir, now, ttl=2):
+    """project_info, shared between the requests of a couple of seconds: every open page polls."""
+    with _cache_lock:
+        hit = _cache.get(pdir.name)
+        if not hit or now - hit[0] > ttl:
+            hit = _cache[pdir.name] = (now, labstat.project_info(pdir, now, rich=True))
+        return hit[1]
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "agent-lab"
+
+    def send(self, code, body, ctype="text/html; charset=utf-8"):
+        data = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; "
+                         "connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        path = urlparse(self.path).path.rstrip("/") or "/"
+        now = time.time()
+        try:
+            if path == "/":
+                return self.send(200, html_overview([info(d, now) for d in labstat.project_dirs()], now))
+            if path == "/app.js":
+                return self.send(200, JS, "text/javascript; charset=utf-8")
+            if path == "/api/status":
+                data = [info(d, now) for d in labstat.project_dirs()]
+                return self.send(200, json.dumps(data, indent=1), "application/json")
+            m = re.fullmatch(r"/p/([a-z0-9-]+)", path)
+            if m and labstat.project_dir(m.group(1)):
+                return self.send(200, html_project(info(labstat.project_dir(m.group(1)), now), now))
+            m = re.fullmatch(r"/log/([a-z0-9-]+)/(\d{1,3})", path)
+            if m and labstat.project_dir(m.group(1)):
+                return self.send(200, html_log(labstat.project_dir(m.group(1)), int(m.group(2))))
+            return self.send(404, page("Not found", "<a href='/'><span class=logo></span>Agent Lab</a>",
+                                       "<section class=card>Nothing here. <a href='/'>Back to the overview</a></section>", 600))
+        except Exception as exc:  # keep serving; show the error rather than a blank page
+            return self.send(500, page("Error", "<a href='/'><span class=logo></span>Agent Lab</a>",
+                                       f"<section class=card><pre>{e(exc)}</pre></section>", 30))
+
+    def log_message(self, *args):
+        pass
+
+
+def serve(bind, port):
+    if bind not in ("127.0.0.1", "localhost", "::1"):
+        print(f"warning: dashboard listening on {bind}; make sure only your own devices can reach it "
+              f"(Tailscale or your LAN), never the open internet.", file=sys.stderr)
+    srv = ThreadingHTTPServer((bind, port), Handler)
+    print(f"Agent Lab dashboard on http://{bind}:{port}/", file=sys.stderr)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
