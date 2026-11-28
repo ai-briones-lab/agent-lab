@@ -3,7 +3,7 @@
 # One iteration = a fresh clone of the shared repo + one headless Claude Code session.
 #
 # Mounts (set up by ./lab start):
-#   /upstream  shared bare git repo (read-write)
+#   /upstream  shared bare git repo (only objects/ and refs/ are writable)
 #   /logs      this agent's log folder on the host (read-write)
 #   /control   project control folder on the host (read-only; PAUSE file lives here)
 set -uo pipefail

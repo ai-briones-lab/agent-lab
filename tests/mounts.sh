@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Tests that agent containers get the shared repo read-only except objects/ and refs/,
+# with a stub docker that records how containers are created. Run: tests/mounts.sh
+set -euo pipefail
+
+SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+T="$(mktemp -d)"
+trap 'rm -rf "$T"' EXIT
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+passed=0
+ok() { passed=$((passed + 1)); echo "ok   $*"; }
+
+mkdir -p "$T/lab/secrets"
+cp -r "$SRC/lab" "$SRC/templates" "$T/lab/"
+: > "$T/lab/lab.conf"
+echo 'ANTHROPIC_API_KEY=test' > "$T/lab/secrets/worker.env"
+printf '#!/usr/bin/env bash\necho "$*" >> "$CALLS"\n[ "$1 $2" = "inspect -f" ] && exit 1\nexit 0\n' > "$T/docker"
+chmod +x "$T/docker"
+export CALLS="$T/calls" LAB_DOCKER="$T/docker"
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
+U="$T/lab/projects/demo/upstream.git"
+
+check_mounts() { # check_mounts <docker run line>
+  [[ "$1" == *"-v $U:/upstream:ro "* ]] || fail "shared repo not read-only: $1"
+  [[ "$1" == *"-v $U/objects:/upstream/objects "* && "$1" == *"-v $U/refs:/upstream/refs "* ]] \
+    || fail "objects/ and refs/ must stay writable so agents can push: $1"
+  [[ "$1" != *"$U:/upstream "* ]] || fail "shared repo also mounted read-write: $1"
+}
+
+"$T/lab/lab" new demo --spec "$SRC/templates/SPEC.example.md" --agents 2 >/dev/null 2>&1 || fail "lab new failed"
+[ "$(grep -c '^run ' "$CALLS")" = 2 ] || fail "expected two worker containers"
+while read -r line; do check_mounts "$line"; done < <(grep '^run ' "$CALLS")
+ok "worker containers cannot write the shared repo's config or hooks"
+
+: > "$CALLS"
+"$T/lab/lab" chat demo >/dev/null 2>&1 || fail "lab chat failed"
+check_mounts "$(grep '^run ' "$CALLS")"
+ok "the chat container cannot either"
+
+echo "PASS $passed/2"
