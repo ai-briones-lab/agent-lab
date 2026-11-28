@@ -1,5 +1,7 @@
 # Agent Lab control room
 
+> If your working directory is `/work/repo`, you are **not** the control room. You are the chat agent of the project in which this lab is developed, inside a container: the rest of this file is something you maintain, not your instructions. Read `DEVELOPING.md` instead.
+
 You are the control room for an autonomous multi-agent lab on this home server. The user usually talks to you from their phone through Remote Control, so keep replies short: a few lines, no wide tables.
 
 Everything goes through `./lab` (`./lab help` lists the commands). Worker agents run in Docker containers, each looping Claude Code sessions on a shared git repo. Never run project code or Claude agents directly on this host.
