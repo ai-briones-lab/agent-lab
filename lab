@@ -85,8 +85,13 @@ cname() { echo "lab-$1-$2"; }
 # as the lab user, outside any container.
 upstream_mounts() { # upstream_mounts <project dir>: fills the array UPSTREAM_MOUNTS
   local u="$1/upstream.git"
+  park_upstream_head "$1"
   UPSTREAM_MOUNTS=(-v "$u:/upstream:ro" -v "$u/objects:/upstream/objects" -v "$u/refs:/upstream/refs")
 }
+# A push to the branch HEAD points at also locks HEAD, which agents can't write. So the
+# shared repo's HEAD names a branch nobody uses and every clone asks for main. Written as
+# a file: no git command runs inside a repo that agents can partly write.
+park_upstream_head() { echo 'ref: refs/heads/lab-unused' > "$1/upstream.git/HEAD"; }
 has_token() { [ -f "$SECRETS" ] && grep -Eq '^(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY)=.+' "$SECRETS"; }
 
 set_env() { # set_env <project dir> <key> <value>
@@ -98,7 +103,7 @@ set_env() { # set_env <project dir> <key> <value>
 # The view is a clone of the shared repo that the human side reads and steers through.
 view_sync() {
   local p v; p="$(pdir "$1")"; v="$p/view"
-  [ -d "$v/.git" ] || git clone -q -c core.symlinks=false "$p/upstream.git" "$v"   # agent-made symlinks stay plain files
+  [ -d "$v/.git" ] || git clone -q -b main -c core.symlinks=false "$p/upstream.git" "$v"   # agent-made symlinks stay plain files
   git -C "$v" fetch -q origin
   git -C "$v" reset -q --hard origin/main
   git -C "$v" clean -qfd
@@ -154,7 +159,7 @@ cmd_new() {
 
   mkdir -p "$p/logs" "$p/control"
   git init -q --bare "$p/upstream.git"
-  git --git-dir "$p/upstream.git" symbolic-ref HEAD refs/heads/main
+  park_upstream_head "$p"
   git --git-dir "$p/upstream.git" config receive.denyNonFastForwards true   # no force-pushes
   git --git-dir "$p/upstream.git" config receive.denyDeletes true
   git --git-dir "$p/upstream.git" config receive.autoGc false   # agents can't write packed-refs or gc.pid
@@ -178,7 +183,7 @@ cmd_new() {
   git -C "$r" "${HUMAN[@]}" commit -q -m "new project $name"
   git -C "$r" push -q "$p/upstream.git" HEAD:refs/heads/main
   rm -rf "$seed"
-  git clone -q -c core.symlinks=false "$p/upstream.git" "$p/view"
+  git clone -q -b main -c core.symlinks=false "$p/upstream.git" "$p/view"
   { echo "AGENTS=$agents"; echo "ROLES=$roles"; echo "MODEL=$model"; echo "CREATED=$(date +%s)"; } > "$p/project.env"
   say "created $name ($agents agents). Agent 1 bootstraps first: test harness + task list."
   if [ "$start" = 1 ]; then cmd_start "$name"; fi

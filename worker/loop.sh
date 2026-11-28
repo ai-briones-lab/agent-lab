@@ -85,7 +85,7 @@ if [ "${MODE:-}" = chat ]; then
   [ -n "${MODEL:-}" ] && export ANTHROPIC_MODEL="$MODEL"
   if [ ! -d "$WORK/.git" ]; then
     rm -rf "$WORK"
-    git clone -q "$UPSTREAM" "$WORK" 2>>"$LOGS/loop.err" || { state error "git clone failed, see loop.err"; nap 60; exit 1; }
+    git clone -q -b main "$UPSTREAM" "$WORK" 2>>"$LOGS/loop.err" || { state error "git clone failed, see loop.err"; nap 60; exit 1; }
   fi
   cd "$WORK" || exit 1
   # Nobody can answer the workspace trust dialog or the "Enable Remote Control?" prompt
@@ -125,7 +125,7 @@ while [ "$stopping" = 0 ]; do
 
   cd /
   rm -rf "$WORK"
-  if ! git clone -q "$UPSTREAM" "$WORK" 2>>"$LOGS/loop.err"; then
+  if ! git clone -q -b main "$UPSTREAM" "$WORK" 2>>"$LOGS/loop.err"; then
     state error "git clone failed, see loop.err"; nap 60; continue
   fi
   cd "$WORK" || continue

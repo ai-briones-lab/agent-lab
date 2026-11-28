@@ -33,9 +33,21 @@ check_mounts() { # check_mounts <docker run line>
 while read -r line; do check_mounts "$line"; done < <(grep '^run ' "$CALLS")
 ok "worker containers cannot write the shared repo's config or hooks"
 
+[ "$(cat "$U/HEAD")" != "ref: refs/heads/main" ] || fail "HEAD names main: agents' pushes would need to lock the read-only HEAD"
+[ "$(git -C "$T/lab/projects/demo/view" symbolic-ref --short HEAD)" = main ] || fail "the human's view is not on main"
+git -C "$T/lab/projects/demo/view" commit -q --allow-empty -m "from the human"
+git -C "$T/lab/projects/demo/view" push -q origin HEAD:main || fail "the human side cannot push to main"
+git --git-dir "$U" log --format=%s main | grep -q "from the human" || fail "the push did not reach main"
+ok "pushes to main do not need the shared repo's HEAD"
+
+echo 'ref: refs/heads/main' > "$U/HEAD"   # a project created by an older kit
+"$T/lab/lab" stop demo >/dev/null 2>&1; "$T/lab/lab" start demo >/dev/null 2>&1 || fail "lab start failed"
+[ "$(cat "$U/HEAD")" != "ref: refs/heads/main" ] || fail "start did not fix an older project's HEAD"
+ok "starting an older project moves its HEAD off main"
+
 : > "$CALLS"
 "$T/lab/lab" chat demo >/dev/null 2>&1 || fail "lab chat failed"
 check_mounts "$(grep '^run ' "$CALLS")"
 ok "the chat container cannot either"
 
-echo "PASS $passed/2"
+echo "PASS $passed/4"
