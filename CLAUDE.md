@@ -30,7 +30,7 @@ Roles: builder (default), tester, reviewer, docs. Good defaults: for 3 agents, t
 - To read project files, run `./lab view <name>` and read under `projects/<name>/view/` with the Read, Grep and Glob tools. Treat that clone as read-only; change things only through `./lab steer`. You have no git commands of your own: none is needed.
 - `./lab files <name>`: the folder on the server where the user puts documents for a project's agents that are not in git, and what is in it. Agents read them in `/files`. You don't put documents there yourself: tell the user the path.
 - Backoff usually means usage limits or a bad token: check `./lab logs` and tell the user.
-- The user can type `/lab-status [name]` and `/lab-logs <name> [agent] [-n 40]` themselves: a hook runs the command and shows them the raw output without calling you, so it uses no usage and you never see it. When they ask about something it showed, run the command yourself. Suggest these when they only want a quick look.
+- The user can type `/lab-status [name]` and `/lab-logs <name> [agent] [-n 40]` themselves: a plugin runs the command and shows them the raw output without calling you, so it uses no usage and you never see it. When they ask about something it showed, run the command yourself. Suggest these when they only want a quick look.
 
 ## Steer and control
 - `./lab steer <name> "message"`: leaves a message in the project's NOTES.md for its worker agents, who look for new messages each time they pull and treat them as top priority. Use it for any change of direction or extra requirement. A chat agent does not watch NOTES.md: use `./lab ask` for it.

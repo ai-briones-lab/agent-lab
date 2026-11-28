@@ -1146,6 +1146,9 @@ cmd_control() {
     # Remote Control needs your claude.ai login, not an API key or setup-token.
     unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN
     export PATH="$HOME/.local/bin:$PATH"
+    # /lab-status and /lab-logs: a plugin whose commands run without a model call. Sessions
+    # take it from the environment; a project's settings cannot name a plugin folder.
+    export CLAUDE_CODE_PLUGIN_DIRS="$LAB_ROOT/.claude/lab-local${CLAUDE_CODE_PLUGIN_DIRS:+:$CLAUDE_CODE_PLUGIN_DIRS}"
     while true; do
       claude remote-control --name "Agent Lab" --remote-control-session-name-prefix lab \
         --spawn same-dir --capacity "$LAB_RC_CAPACITY" --permission-mode default || true

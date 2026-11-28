@@ -1,0 +1,1 @@
+{ "name": "lab-local", "version": "0.1.0", "description": "Control room commands that run without a model call: /lab-status, /lab-logs", "license": "GPL-3.0-or-later" }

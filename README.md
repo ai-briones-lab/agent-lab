@@ -71,7 +71,7 @@ Open the Claude app, tap **Code**, and open the **Agent Lab** session or start a
 - *"Ping me when it's done or if it gets stuck."* You'll get a push notification.
 - *"Ask the agent-lab agent to add a --quiet flag to status."* (`lab ask`: the project's chat agent does it and reports back)
 - *"Switch the workers to my plan."* (`lab auth plan`, after you approve the prompt)
-- `/lab-status` or `/lab-logs budget 2`: the raw output of `lab status` and `lab logs`, run by a hook on the server. The model is not called, so these use no usage.
+- `/lab-status` or `/lab-logs budget 2`: the raw output of `lab status` and `lab logs`, run by a plugin on the server. The model is not called, so these use no usage.
 
 From your computer, use the same session at https://claude.ai/code, the dashboard, or `./lab` over SSH.
 
@@ -104,7 +104,7 @@ agent-lab/
   lab.conf.local                optional: settings of this machine, not tracked by git
   labdash.py                    the web dashboard (./lab dashboard)
   CLAUDE.md, .claude/           instructions and permissions for the control room
-  .claude/local-commands/       slash commands a hook runs without a model call (/lab-status, /lab-logs)
+  .claude/lab-local/            plugin: slash commands that run without a model call (/lab-status, /lab-logs)
   worker/                       Dockerfile and loop.sh for agent containers
   templates/                    prompts, NOTES.md and SPEC template copied into new projects
   drafts/                       specs the control room writes before launching

@@ -22,19 +22,5 @@
       "Bash(cat secrets*)",
       "Bash(./lab auth set*)"
     ]
-  },
-  "hooks": {
-    "UserPromptExpansion": [
-      {
-        "matcher": "",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/local-cmd.sh",
-            "timeout": 120
-          }
-        ]
-      }
-    ]
   }
 }
