@@ -16,14 +16,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, urlparse
 
 import labstat
-from labstat import ago, plural, progress_text, short
+from labstat import BIG_CONTEXT, ago, chat_text, plural, progress_text, session_text, short, tokens
 
 DAY = 86400
 STALL_SECONDS = 3 * 3600   # agents running, but no commit for this long
 
 # state -> (colour class, glyph). The glyph and the word carry the meaning; colour only helps.
 STATES = {
-    "running": ("live", "●"), "done": ("done", "✓"),
+    "running": ("live", "●"), "chat": ("live", "●"), "done": ("done", "✓"),
     "backoff": ("warn", "▲"), "stuck": ("warn", "▲"), "needs-login": ("warn", "▲"),
     "error": ("bad", "✕"), "missing": ("bad", "✕"),
     "waiting": ("idle", "◌"), "starting": ("idle", "◌"), "stopping": ("idle", "◌"),
@@ -252,6 +252,22 @@ def money(x):
     return f"${x:,.2f}" if x < 100 else f"${x:,.0f}"
 
 
+def spend(p, day=False):
+    """(label, amount, note) for a project's cost. Sessions on the plan are usage, not a bill."""
+    cost, plan = (p["cost_24h"], p["cost_plan_24h"]) if day else (p["cost"], p["cost_plan"])
+    if plan > 0 and plan >= cost - 0.005:
+        return "Plan usage", money(cost), "at API prices, not a bill"
+    return "Spend (est.)", money(cost), f"{money(plan)} of it plan usage, not a bill" if plan > 0 else ""
+
+
+def chat_row(p, now):
+    c = p["chat"]
+    if not c:
+        return ""
+    return (f"<div class=agent><span class=who>chat <span>agent</span></span>"
+            f"<span class=now>{e(chat_text(c, now).partition(' · ')[2] or c['detail'])}</span>{pill(c['state'])}</div>")
+
+
 def counts(p):
     """(done, doing, total) tasks, zeros while there is no task list."""
     t = p["tasks"]
@@ -275,6 +291,17 @@ def attention(p, now):
             out.append(("warn", f"Agent {a['id']}: {a['state']}" + (f" ({a['detail']})" if a["detail"] else "")))
         elif a["stale"]:
             out.append(("warn", f"Agent {a['id']} is running but has written nothing for {ago(a['last_activity'], now)}."))
+        big = max([a["context"] or 0] + [s["context_peak"] for s in a["recent_sessions"][-3:]])
+        if big >= BIG_CONTEXT and active:
+            out.append(("warn", f"Agent {a['id']} has a session with {tokens(big)} tokens of context: "
+                                "every step of a session that long costs several times more than in a fresh one."))
+        if labstat.other_credential(a, p):
+            was = {"plan": "the plan", "api": "the API key"}.get(a["auth"], "the credential it was started with")
+            out.append(("warn", f"Agent {a['id']} still runs on {was}: it keeps it until the project is restarted."))
+    if p["chat"] and p["chat"]["state"] == "needs-login":
+        out.append(("warn", "The chat agent is not signed in" + (f" ({p['chat']['detail']})" if p["chat"]["detail"] else "") + "."))
+    if p["workers"] and active and not p["auth"][p["auth"]["mode"]]:
+        out.append(("bad", "No credential is stored for the workers (./lab auth status)."))
     if p["tasks"] and "error" in p["tasks"]:
         out.append(("warn", "tasks.json is not valid JSON."))
     if p["state"] == "running" and p["bootstrapped"] and p["commits"] and now - p["commits"][0]["time"] > STALL_SECONDS:
@@ -364,10 +391,13 @@ def project_card(p, now):
             doing_now = f"no output for {ago(a['last_activity'], now)}"
         h.append(f"<a class=agent href='/log/{name}/{a['id']}'><span class=who>#{a['id']} <span>{e(a['role'])}</span></span>"
                  f"<span class=now>{e(doing_now)}</span>{pill('backoff' if a['stale'] else st, badge)}</a>")
+    h.append(chat_row(p, now))
     h.append("</div>")
     last = f"last commit {ago(p['commits'][0]['time'], now)} ago" if p["commits"] else "no commits yet"
+    label, amount, note = spend(p)
+    tip = f" data-tip='{e(note)}'" if note else ""
     h.append(f"<div class=foot><span>{plural(p['commit_count'], 'commit')} · {e(last)}</span>"
-             f"<span class=num>est. {money(p['cost'])} · 24h {money(p['cost_24h'])}</span></div></section>")
+             f"<span class=num{tip}>{e(label.lower())} {amount} · 24h {money(p['cost_24h'])}</span></div></section>")
     return "".join(h)
 
 
@@ -376,6 +406,9 @@ def html_overview(projects, now):
              for p in projects for lvl, text in attention(p, now)]
     notes.sort(key=lambda x: x[0] != "bad")
     live = [p for p in projects if p["state"] in ("running", "stuck")]
+    day, day_plan = sum(p["cost_24h"] for p in projects), sum(p["cost_plan_24h"] for p in projects)
+    all_plan = day_plan > 0 and day_plan >= day - 0.005
+    day_note = "at API prices, not a bill" if all_plan else f"{money(day_plan)} of it plan usage" if day_plan > 0 else ""
     agents = [a for p in live for a in p["agents"]]
     working = sum(1 for a in agents if a["state"] == "running" and not a["stale"])
     done = sum(counts(p)[0] for p in projects)
@@ -390,13 +423,14 @@ def html_overview(projects, now):
             f"<div class='card tile'><div class=k>Projects</div><div class=v>{len(projects)}</div><div class=s>{e(mix)}</div></div>",
             f"<div class='card tile'><div class=k>Agents working</div><div class=v>{working}<small> / {len(agents)}</small></div>"
             f"<div class=s>in {plural(len(live), 'active project')}</div></div>",
-            f"<div class='card tile'><div class=k>Spend, last 24h</div><div class=v>{money(sum(p['cost_24h'] for p in projects))}</div>"
-            f"<div class=s>est. {money(sum(p['cost'] for p in projects))} all time · {done}/{total} tasks</div></div>",
+            f"<div class='card tile'><div class=k>{'Plan usage' if all_plan else 'Spend'}, last 24h</div><div class=v>{money(day)}</div>"
+            f"<div class=s>{e(day_note + ' · ' if day_note else '')}est. {money(sum(p['cost'] for p in projects))} all time"
+            f" · {done}/{total} tasks</div></div>",
             f"<div class='card tile'><div class=k>Needs attention</div>{attn}</div></div>",
             alerts_card(notes)]
     if not projects:
         body.append("<section class=card>No projects yet. Ask the control room to start one.</section>")
-    rank = {"stuck": 0, "running": 1, "paused": 2, "stopped": 3, "done": 4}
+    rank = {"stuck": 0, "running": 1, "chat": 2, "paused": 3, "stopped": 4, "done": 5}
     body.append("<div class='grid projects'>" + "".join(
         project_card(p, now) for p in sorted(projects, key=lambda p: (rank.get(p["state"], 9), p["name"]))) + "</div>")
     return page("Agent Lab", "<span class=logo></span>Agent Lab", "".join(body), 20, notes)
@@ -420,10 +454,16 @@ def hero(p, now):
                       (eta_text(p) or "no pace yet").replace(" left", "") if p["state"] == "running" else p["state"],
                       f"{rate:.1f} tasks/hour lately" if rate and p["state"] == "running" else f"{doing} in progress"))
     running = sum(1 for a in p["agents"] if a["state"] == "running")
-    facts.append(("Agents", f"{running} of {len(p['agents'])} running", p["model"] or "default model"))
+    if p["agents"] or not p["chat"]:
+        facts.append(("Agents", f"{running} of {len(p['agents'])} running", p["model"] or "default model"))
+    if p["chat"]:
+        c = p["chat"]
+        facts.append(("Chat agent", c["state"] if c["sessions"] is None else plural(c["sessions"], "session") + " open",
+                      f"last active {ago(c['last_activity'], now)} ago" if c["last_activity"] else c["model"]))
     facts.append(("Commits", f"{p['commit_count']}",
                   f"last {ago(p['commits'][0]['time'], now)} ago" if p["commits"] else "none yet"))
-    facts.append(("Spend (est.)", money(p["cost"]), f"{money(p['cost_24h'])} in the last 24h"))
+    label, amount, note = spend(p)
+    facts.append((label, amount, note or f"{money(p['cost_24h'])} in the last 24h"))
     if p["created"]:
         facts.append(("Started", ago(p["created"], now) + " ago", time.strftime("%a %d %b, %H:%M", time.localtime(p["created"]))))
     cells = "".join(f"<div><div class=k>{e(k)}</div><div class=v>{e(v)}</div><div class='k'>{e(s)}</div></div>"
@@ -489,7 +529,7 @@ def timeline(p, now):
                 continue
             what = "failed" if s["failed"] else "hit the time limit" if s["timeout"] else "finished"
             tip = (f"{s['kind']} session, {what}\n{clock(s['start'])} to {clock(s['end'])} · {dur(s['end'] - s['start'])}"
-                   f"\nest. {money(s['cost'])} · {s['turns']} turns")
+                   f"\nest. {money(s['cost'])}{' of plan usage' if s['auth'] == 'plan' else ''} · {session_text(s)}")
             segs.append(f"<div class='seg{' fail' if s['failed'] else ''}' style='left:{X(s['start']):.2f}%;"
                         f"width:{X(s['end']) - X(s['start']):.2f}%' data-tip='{e(tip)}'></div>")
         if a["state"] == "running" and a["since"]:
@@ -557,6 +597,10 @@ def agents_card(p, now):
         lines = []
         if a["stale"]:
             lines.append(f"<div class=k-error>no output for {e(ago(a['last_activity'], now))}</div>")
+        if a["context"]:
+            lines.append(f"<div>context now: {tokens(a['context'])} tokens</div>")
+        elif a["last_session"]:
+            lines.append(f"<div>last session: {e(session_text(a['last_session']))}</div>")
         if a["detail"] and st != "running":
             lines.append(f"<div>{e(a['detail'])}</div>")
         lines += [f"<div class=k-{e(k)}>{e(text)}</div>" for k, text in a["last_actions"][-3:]]
@@ -564,6 +608,10 @@ def agents_card(p, now):
                  f"<span class='mute small'>· {e(meta)}</span></span>{pill('backoff' if a['stale'] else st, badge)}</div>"
                  f"<div class='acts mono'>{''.join(lines)}</div>"
                  f"<div class=small style='margin-top:4px'><a href='/log/{name}/{a['id']}' style='color:var(--series)'>Open log →</a></div></div>")
+    if p["chat"]:
+        c = p["chat"]
+        h.append(f"<div class=acard><div class=row><span><b>chat</b> agent <span class='mute small'>· {e(c['model'])}</span></span>"
+                 f"{pill(c['state'])}</div><div class='acts mono'><div>{e(chat_text(c, now))}</div></div></div>")
     h.append("</section>")
     return "".join(h)
 

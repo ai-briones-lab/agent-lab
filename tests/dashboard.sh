@@ -11,6 +11,8 @@ trap 'kill "${SERVER:-}" 2>/dev/null || true; rm -rf "$T"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 passed=0
 ok() { passed=$((passed + 1)); echo "ok   $*"; }
+# In a pipe, plain grep and not "grep -q": -q stops reading at the first match, and the
+# command before it then fails on the closed pipe every now and then.
 
 python3 "$SRC/tests/fixtures.py" "$T/lab" --evil
 export LAB_ROOT="$T/lab" LAB_DOCKER="$T/lab/docker"
@@ -25,13 +27,33 @@ grep -q '■ markdown-lsp \[running\] bootstrapping' <<<"$out" || fail "status: 
 grep -q '1 message from you not handled yet' <<<"$out" || fail "status: pending message missing"
 ok "status shows progress, states and pending messages"
 
+grep -q '■ house-docs \[chat\] chat only, no worker team' <<<"$out" || fail "status: a project with only a chat agent is not 'stopped'"
+grep -q 'chat agent running · 1 session open in the Claude app · last active 2m ago' <<<"$out" || fail "status: open chat sessions missing"
+ok "status lists the chat agent and its open sessions"
+
+head -n 1 <<<"$out" | grep >/dev/null 'workers use your Claude plan.*not a bill.*plan token stored · API key stored' || fail "status: billing mode missing"
+grep -q '■ tiny-db .*all plan usage at API prices, not a bill' <<<"$out" || fail "status: plan usage should not read as a bill"
+grep -q '■ invoice-parser .*est. \$[0-9.]* (24h \$[0-9.]*)$' <<<"$out" || fail "status: API spend should stay a plain estimate"
+! grep -q 'fake-plan-token\|fake-api-key' <<<"$out" || fail "status printed a credential"
+grep -q 'agent 1 builder  done .* last: 37 turns, context 19k→63k' <<<"$out" || fail "status: context of the last session missing"
+grep -q 'agent 1 builder  running .* context [0-9]*k now' <<<"$out" || fail "status: context of the running session missing"
+ok "status shows who pays, and how large each agent's context is"
+
 stat status --json | python3 -c '
 import json, sys
 p = {x["name"]: x for x in json.load(sys.stdin)}
 assert "history" not in p["pixel-quest"], "status --json should stay cheap"
 assert sum(t["status"] == "doing" for t in p["pixel-quest"]["tasks"]["items"]) == 3
+assert p["tiny-db"]["tasks"]["total"] == 30, "tasks kept as one file each in tasks/ are not counted"
+last = p["tiny-db"]["agents"][0]["last_session"]
+assert (last["turns"], last["context_start"], last["context_peak"], last["auth"]) == ("37", 19000, 63400, "plan"), last
+assert p["pixel-quest"]["agents"][0]["context"] > 19000 and p["pixel-quest"]["agents"][0]["last_session"]["context_peak"] == 0
+assert p["tiny-db"]["cost_plan"] == p["tiny-db"]["cost"] > 0 and p["invoice-parser"]["cost_plan"] == 0
+chat = p["house-docs"]["chat"]
+assert p["house-docs"]["state"] == "chat" and chat["sessions"] == 1 and chat["last_activity"], chat
+assert p["pixel-quest"]["chat"] is None and p["pixel-quest"]["auth"]["mode"] == "plan"
 ' || fail "status --json"
-ok "status --json lists tasks, without the dashboard-only extras"
+ok "status --json lists tasks, context sizes, billing and the chat agent, without the dashboard-only extras"
 
 # --- the dashboard
 python3 "$SRC/labstat.py" serve --port "$PORT" 2>/dev/null &
@@ -39,7 +61,7 @@ SERVER=$!
 for _ in $(seq 50); do curl -sf -o /dev/null "localhost:$PORT/app.js" && break; sleep 0.1; done
 get() { curl -sf "localhost:$PORT$1"; }
 
-for path in / /p/pixel-quest /p/invoice-parser /p/tiny-db /p/markdown-lsp /p/evil /log/pixel-quest/1 /log/evil/1 \
+for path in / /p/pixel-quest /p/invoice-parser /p/tiny-db /p/markdown-lsp /p/house-docs /p/evil /log/pixel-quest/1 /log/evil/1 \
             /log/pixel-quest/99 /app.js /api/status; do
   get "$path" > /dev/null || fail "GET $path"
 done
@@ -61,14 +83,24 @@ for path in / /p/evil /log/evil/1; do
   ! grep -q '<script>alert\|<img src=x' "$T/page" || fail "$path: unescaped agent text"
   [ "$(grep -o '<script' "$T/page" | wc -l)" = 1 ] || fail "$path: expected exactly one script tag (app.js)"
 done
-get /p/evil | grep -q '&lt;script&gt;alert(1)' || fail "/p/evil: the escaped text should be visible"
+get /p/evil | grep >/dev/null '&lt;script&gt;alert(1)' || fail "/p/evil: the escaped text should be visible"
 ok "agent-controlled text is escaped"
 
 get / > "$T/page"
 grep -q 'invoice-parser</a></b> · Stuck' "$T/page" || fail "overview: stuck project not flagged"
 grep -q 'Agent 4 is running but has written nothing' "$T/page" || fail "overview: silent agent not flagged"
 grep -q '<title>(' "$T/page" || fail "overview: title should count what needs attention"
+grep -q 'tokens of context' "$T/page" || fail "overview: a very long session is not flagged"
 ok "overview flags what needs attention"
+
+grep -q 'house-docs</a></h2>.*chat <span>agent</span>' "$T/page" || fail "overview: the chat agent is missing from its project"
+get /p/house-docs | grep >/dev/null 'Chat agent</div><div class=v>1 session open' || fail "project page: open chat sessions missing"
+get /p/tiny-db > "$T/page"
+grep -q 'Plan usage</div>' "$T/page" || fail "project page: plan usage is shown as spend"
+grep -q 'last session: [0-9]* turns, context 19k→' "$T/page" || fail "project page: context of the last session missing"
+grep -q 'Done · 30' "$T/page" || fail "project page: tasks from tasks/ missing"
+get /p/invoice-parser | grep >/dev/null 'Spend (est.)' || fail "project page: API spend label"
+ok "pages show the chat agent, plan usage and context sizes"
 
 get /p/pixel-quest > "$T/page"
 for want in 'Tasks done over time' 'Last 24 hours' 'In progress · 3' 'Up next · 15' 'Done · 23' 'Your messages' \
@@ -77,15 +109,25 @@ for want in 'Tasks done over time' 'Last 24 hours' 'In progress · 3' 'Up next �
 done
 ok "project page has the chart, timeline, tasks and messages"
 
-get /p/markdown-lsp | grep -q 'bootstrapping' || fail "bootstrapping project page"
+get /p/markdown-lsp | grep >/dev/null 'bootstrapping' || fail "bootstrapping project page"
 get /api/status | python3 -c '
 import json, sys
 p = {x["name"]: x for x in json.load(sys.stdin)}
 q = p["pixel-quest"]
 assert q["history"][-1]["done"] == 23 and q["history"][-1]["total"] == 41, q["history"][-1]
+t = p["tiny-db"]["history"]
+assert t[-1]["done"] == 30 and t[-1]["total"] == 30 and t[0]["done"] == 0, (t[0], t[-1])
 assert q["eta_seconds"] and q["activity"] and len(q["messages"]) == 2
 assert p["tiny-db"]["done"] and p["markdown-lsp"]["tasks"] is None
 ' || fail "/api/status"
 ok "/api/status carries history, pace and messages"
+
+# An agent writes its own state.json: whatever is in it, status and the pages keep working.
+echo '[]' > "$T/lab/projects/house-docs/logs/chat/state.json"
+echo '{"state": ["x"], "detail": {"a": 1}, "since": "soon"}' > "$T/lab/projects/pixel-quest/logs/agent-1/state.json"
+stat status > /dev/null || fail "status fails on an odd state.json"
+sleep 2.5   # the pages share one reading of a project for two seconds
+get / > /dev/null && get /p/house-docs > /dev/null && get /p/pixel-quest > /dev/null || fail "pages fail on an odd state.json"
+ok "an odd state.json written by an agent does not break status or the pages"
 
 echo "PASS $passed"

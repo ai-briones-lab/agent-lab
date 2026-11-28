@@ -135,13 +135,16 @@ def fast_import(repo, commits):
 
 def event_log(rng, n, ending=None):
     lines = []
-    for _ in range(n):
+    for i in range(n):
         if rng.random() < 0.3:
             block = {"type": "text", "text": rng.choice(SAYS)}
         else:
             name, inp = rng.choice(TOOLS)
             block = {"type": "tool_use", "name": name, "input": inp}
-        lines.append({"type": "assistant", "message": {"content": [block]}})
+        # the context grows with every step, and nearly all of it is read from the cache
+        usage = {"input_tokens": 3, "cache_read_input_tokens": 19000 + i * 1200, "cache_creation_input_tokens": 1200,
+                 "output_tokens": 200}
+        lines.append({"type": "assistant", "message": {"content": [block], "usage": usage}})
         if rng.random() < 0.06:
             lines.append({"type": "user", "message": {"content": [
                 {"type": "tool_result", "is_error": True, "content": "Exit code 1\nFAIL 38/41\nERROR dash-ability: cooldown not reset"}]}})
@@ -151,7 +154,9 @@ def event_log(rng, n, ending=None):
 
 
 def project(root, name, *, age_h, roles, tasks, done, doing=0, state="running", last_commit_min=4,
-            messages=(), model="", stale_agent=None, seed=1, evil=False):
+            messages=(), model="", stale_agent=None, seed=1, evil=False, layout="json", auth=""):
+    """layout "dir" is one file per task in tasks/ (new projects), "json" the older tasks.json.
+    auth "plan" or "api" makes the sessions carry who paid and their context size, as newer loops record."""
     rng = random.Random(seed)
     p = root / "projects" / name
     (p / "logs").mkdir(parents=True)
@@ -169,6 +174,11 @@ def project(root, name, *, age_h, roles, tasks, done, doing=0, state="running", 
             t["title"] += EVIL
             t["notes"] = EVIL
 
+    def task_files(changed=None):
+        if layout == "dir":
+            return {f"tasks/{t['id']}.json": json.dumps(t, indent=1) for t in ([changed] if changed else tasks)}
+        return {"tasks.json": json.dumps(tasks, indent=1)}
+
     def notes(log):
         msgs = "".join(f"\n### {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(NOW - m * 60))} · from the human\n{text}\n"
                        for m, text in messages)
@@ -180,8 +190,7 @@ def project(root, name, *, age_h, roles, tasks, done, doing=0, state="running", 
                                                      "current_tasks/.gitkeep": ""})]
     log = []
     if tasks or state != "running":
-        commits.append((boot, "agent-1", "bootstrap", {"tasks.json": json.dumps(tasks, indent=1),
-                                                       ".lab/bootstrapped": "", "test.sh": "#!/bin/sh\n"}))
+        commits.append((boot, "agent-1", "bootstrap", {**task_files(), ".lab/bootstrapped": "", "test.sh": "#!/bin/sh\n"}))
         # finished tasks: front-loaded, with quiet spells, like real agents
         times = sorted(boot + (end - boot) * (rng.random() ** 0.8) for _ in range(done))
         for i, when in enumerate(times):
@@ -195,8 +204,8 @@ def project(root, name, *, age_h, roles, tasks, done, doing=0, state="running", 
             log.append(f"- agent {agent}: {t['title']} done, tests green.")
             subject = t["title"] + (EVIL if evil else "")
             commits.append((when, f"agent-{agent}", subject, {
-                "tasks.json": json.dumps(tasks, indent=1), "NOTES.md": notes(log),
-                f"current_tasks/{t['id']}.txt": None} if claim > boot else {"tasks.json": json.dumps(tasks, indent=1)}))
+                **task_files(t), "NOTES.md": notes(log),
+                f"current_tasks/{t['id']}.txt": None} if claim > boot else task_files(t)))
         for k in range(doing):
             t = tasks[done + k]
             agent = 1 + k % n
@@ -224,8 +233,10 @@ def project(root, name, *, age_h, roles, tasks, done, doing=0, state="running", 
                 stop = t + rng.randint(20, 90)
             cost = 0.02 if bad else round((stop - t) / 3600 * rng.uniform(1.6, 3.4), 2)
             fname = time.strftime("%Y%m%d-%H%M%S", time.gmtime(t)) + "_deadbeef.jsonl"
-            rows.append(f"{int(t)}\t{int(stop)}\t{1 if bad else 0}\t{cost}\t{rng.randint(20, 140)}\t"
-                        f"{'true' if bad else 'false'}\t{'init' if not rows and a == 1 else 'work'}\t{fname}")
+            turns = rng.randint(20, 140)
+            rows.append(f"{int(t)}\t{int(stop)}\t{1 if bad else 0}\t{cost}\t{turns}\t"
+                        f"{'true' if bad else 'false'}\t{'init' if not rows and a == 1 else 'work'}\t{fname}"
+                        + (f"\t{auth}\t19000\t{19000 + turns * 1200}" if auth else ""))
             last = (fname, stop, bad, cost)
             t = stop + (rng.choice([60, 120, 240, 480, 960]) if bad else 5)
         (adir / "sessions.tsv").write_text("\n".join(rows) + ("\n" if rows else ""))
@@ -254,9 +265,33 @@ def project(root, name, *, age_h, roles, tasks, done, doing=0, state="running", 
             detail = EVIL
         (adir / "state.json").write_text(json.dumps({"state": st, "detail": detail, "since": since, "agent": a,
                                                      "role": roles[a - 1]}))
-        docker.append(f"{a}\tlab-{name}-{a}\trunning\tUp 3 hours")
+        docker.append(f"{a}\tlab-{name}-{a}\trunning\tUp 3 hours\t{auth or 'plan'}")   # the plan is the mode in use
     (root / "docker.d").mkdir(exist_ok=True)
     (root / "docker.d" / name).write_text("\n".join(docker) + "\n")
+
+
+def chat_project(root, name, *, age_h, sessions=1, model="claude-fable-5-2"):
+    """A project with no worker team: only a chat agent the human talks to from the Claude app."""
+    p = root / "projects" / name
+    (p / "logs" / "chat").mkdir(parents=True)
+    (p / "control").mkdir()
+    subprocess.run(["git", "init", "-q", "--bare", str(p / "upstream.git")], check=True)
+    (p / "upstream.git" / "HEAD").write_text("ref: refs/heads/lab-unused\n")
+    t0 = NOW - int(age_h * 3600)
+    fast_import(p / "upstream.git", [(t0, "human", "first version", {"README.md": f"# {name}\n"}),
+                                     (NOW - 900, "agent-0", "Explain the setup", {"README.md": f"# {name}\nSetup.\n"})])
+    (p / "project.env").write_text(f"AGENTS=0\nROLES=\nMODEL=\nCREATED={t0}\nCHAT_MODEL={model}\n")
+    (p / "logs" / "chat" / "state.json").write_text(json.dumps({
+        "state": "running", "detail": f"Remote Control: open {name} in the Claude app ({model})", "since": t0 + 30,
+        "agent": 0, "role": "chat"}))
+    screen = "\x1b[8A\x1b[J·✔︎· Connected · repo · main\n    Capacity: {}/4 · New sessions will be created in the current directory\n"
+    (p / "logs" / "chat" / "remote-control.log").write_text(screen.format(0) + screen.format(sessions))
+    transcripts = p / "chat-home" / ".claude" / "projects" / "-work-repo"
+    transcripts.mkdir(parents=True)
+    (transcripts / "0f0f0f0f.jsonl").write_text("{}\n")
+    os.utime(transcripts / "0f0f0f0f.jsonl", (NOW - 120, NOW - 120))
+    (root / "docker.d").mkdir(exist_ok=True)
+    (root / "docker.d" / name).write_text(f"chat\tlab-{name}-chat\trunning\tUp 2 hours\t\n")
 
 
 def build(root, evil=False):
@@ -267,9 +302,14 @@ def build(root, evil=False):
                 (310, "Use WASD and arrow keys both, please.\n(handled by agent 2: both bindings are defaults now)"),
                 (12, "The dash feels too long. Halve the distance and add a short cooldown indicator.")])
     project(root, "invoice-parser", age_h=9, roles=["builder", "builder", "tester"], tasks=INVOICE, done=7, doing=2,
-            state="stuck", last_commit_min=128, seed=3)
+            state="stuck", last_commit_min=128, seed=3, auth="api")
     project(root, "tiny-db", age_h=70, roles=["builder", "builder", "tester", "docs"], tasks=TINYDB, done=30,
-            state="done", last_commit_min=11 * 60, seed=5, model="claude-opus-5-5")
+            state="done", last_commit_min=11 * 60, seed=5, model="claude-opus-5-5", layout="dir", auth="plan")
+    chat_project(root, "house-docs", age_h=30)
+    # Both worker credentials are stored (fake ones), and the plan is the one in use.
+    (root / "secrets").mkdir()
+    (root / "secrets" / "worker.env").write_text("CLAUDE_CODE_OAUTH_TOKEN=fake-plan-token\nANTHROPIC_API_KEY=fake-api-key\n")
+    (root / "secrets" / "worker.mode").write_text("plan\n")
     project(root, "markdown-lsp", age_h=0.2, roles=["builder", "builder", "tester"], tasks=[], done=0,
             last_commit_min=12, seed=9)
     if evil:

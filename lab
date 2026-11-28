@@ -33,10 +33,13 @@ fi
 : "${LAB_UPGRADE_PUSH:=}"
 : "${LAB_UPGRADE_REFUSE:=}"
 : "${LAB_UPGRADE_TEST_TIMEOUT:=900}"
+: "${LAB_ASK_TIMEOUT:=30m}"
 DOCKER="${LAB_DOCKER:-docker}"   # override only for testing
 CURL="${LAB_CURL:-curl}"         # override only for testing
 PROJECTS="$LAB_ROOT/projects"
-SECRETS="$LAB_ROOT/secrets/worker.env"
+SECRETS="$LAB_ROOT/secrets/worker.env"             # the workers' credentials: plan token and/or API key
+AUTH_MODE_FILE="$LAB_ROOT/secrets/worker.mode"     # which of the two workers get: plan or api
+AUTH_RUN_ENV="$LAB_ROOT/secrets/worker.run.env"    # what new containers receive: only the chosen one
 CHAT_LOGIN="$LAB_ROOT/secrets/chat-login"   # the chat agents' shared claude.ai login
 GH_SECRETS="$LAB_ROOT/secrets/github.env"
 STAT=(python3 "$LAB_ROOT/labstat.py")
@@ -66,7 +69,11 @@ Watching
   lab dashboard                     web dashboard (read-only), see lab.conf for bind/port
 
 Steering
-  lab steer <name> "message"        leave a top-priority message for the agents in NOTES.md
+  lab steer <name> "message"        leave a top-priority message for the worker agents in NOTES.md
+  lab ask <name> "message" [--wait SECONDS]
+                                    hand a message to the project's chat agent, which acts on it
+                                    and answers; after --wait (default 100) the answer is fetched
+                                    later with: lab ask <name> --result [ID]
 
 Chat
   lab chat <name> [--model M] [--from GIT_URL]
@@ -74,6 +81,11 @@ Chat
                                     in a new or existing project; default model: LAB_CHAT_MODEL.
                                     --from starts a new project as an unchanged copy of a repository
   lab chat-login <name> [--code C]  sign the chat agent in to claude.ai (once)
+
+Billing of the worker agents
+  lab auth [status]                 which credential workers use (plan or API key), which are stored
+  lab auth plan | api [--restart]   switch; running agents keep theirs until restarted (--restart)
+  lab auth set plan | api           store or replace a credential, typed at a prompt in a terminal
 
 Setup
   lab build                         build the worker image
@@ -107,7 +119,26 @@ upstream_mounts() { # upstream_mounts <project dir>: fills the array UPSTREAM_MO
 # shared repo's HEAD names a branch nobody uses and every clone asks for main. Written as
 # a file: no git command runs inside a repo that agents can partly write.
 park_upstream_head() { echo 'ref: refs/heads/lab-unused' > "$1/upstream.git/HEAD"; }
-has_token() { [ -f "$SECRETS" ] && grep -Eq '^(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY)=.+' "$SECRETS"; }
+
+# Workers run either on the plan (the token from "claude setup-token") or on an API key. Both
+# can be stored in secrets/worker.env; a container only ever receives the chosen one.
+auth_key() { case "$1" in plan) echo CLAUDE_CODE_OAUTH_TOKEN ;; api) echo ANTHROPIC_API_KEY ;; esac; }
+auth_name() { case "$1" in plan) echo "plan token" ;; api) echo "API key" ;; esac; }
+auth_other() { case "$1" in plan) echo api ;; api) echo plan ;; esac; }
+auth_has() { [ -f "$SECRETS" ] && grep -Eq "^$(auth_key "$1")=.+" "$SECRETS"; }
+auth_mode() { # the chosen mode, else the only credential there is (labstat.py follows the same rule)
+  local m=""
+  if [ -f "$AUTH_MODE_FILE" ]; then read -r m < "$AUTH_MODE_FILE" || true; fi
+  case "$m" in plan | api) echo "$m"; return 0 ;; esac
+  if auth_has api && ! auth_has plan; then echo api; else echo plan; fi
+}
+has_token() { auth_has "$(auth_mode)"; }
+auth_run_env() { # auth_run_env <mode>: write the env file for new containers, without the other credential
+  local drop; drop="$(auth_key "$(auth_other "$1")")"
+  (umask 077; grep -v "^$drop=" "$SECRETS" > "$AUTH_RUN_ENV.tmp" || true)
+  mv -f "$AUTH_RUN_ENV.tmp" "$AUTH_RUN_ENV"
+}
+container_auth() { "$DOCKER" inspect -f '{{index .Config.Labels "lab.auth"}}' "$1" 2>/dev/null || true; }
 
 set_env() { # set_env <project dir> <key> <value>
   local f="$1/project.env"
@@ -197,7 +228,10 @@ cmd_new() {
   rm -f "$r/.lab/bootstrapped"
   cp "$spec" "$r/SPEC.md"
   [ -f "$r/NOTES.md" ] || cp "$LAB_ROOT/templates/NOTES.md" "$r/NOTES.md"
-  touch "$r/current_tasks/.gitkeep"
+  # Every agent adds lines to NOTES.md: take both sides instead of stopping on a conflict.
+  grep -qs '^NOTES.md ' "$r/.gitattributes" || echo 'NOTES.md merge=union' >> "$r/.gitattributes"
+  mkdir -p "$r/notes"
+  touch "$r/current_tasks/.gitkeep" "$r/notes/.gitkeep"
   git -C "$r" add -A
   git -C "$r" "${HUMAN[@]}" commit -q -m "new project $name"
   git -C "$r" push -q "$p/upstream.git" HEAD:refs/heads/main
@@ -222,23 +256,32 @@ cmd_start() {
   "$DOCKER" image inspect "$LAB_IMAGE" >/dev/null 2>&1 || die "worker image not built yet: run ./lab build"
   rm -f "$p/control/PAUSE"
 
-  local roles=() i role c st
+  local roles=() i role c st mode have
   IFS=',' read -r -a roles <<< "${ROLES:-}"
-  [ "$AGENTS" -gt 0 ] && ! has_token && die "put a worker token in secrets/worker.env first (README, step 3)"
+  mode="$(auth_mode)"
+  if [ "$AGENTS" -gt 0 ]; then
+    has_token || die "no $(auth_name "$mode") stored for the workers: see ./lab auth status (README, step 3)"
+    auth_run_env "$mode"
+  fi
   for ((i = 1; i <= AGENTS; i++)); do
     role="${roles[$((i - 1))]:-builder}"
     c="$(cname "$name" "$i")"
     st="$("$DOCKER" inspect -f '{{.State.Status}}' "$c" 2>/dev/null || true)"
     if [ "$st" = running ]; then continue; fi
-    if [ -n "$st" ]; then "$DOCKER" start "$c" >/dev/null; say "restarted agent $i"; continue; fi
+    if [ -n "$st" ]; then
+      have="$(container_auth "$c")"
+      if [ "$have" = "$mode" ]; then "$DOCKER" start "$c" >/dev/null; say "restarted agent $i"; continue; fi
+      # A container keeps the credential it was created with: make a new one for the current mode.
+      "$DOCKER" rm "$c" >/dev/null || true
+    fi
     mkdir -p "$p/logs/agent-$i"
     upstream_mounts "$p"
     "$DOCKER" run -d --init --name "$c" \
       --restart unless-stopped --stop-timeout 60 \
       --user "$(id -u):$(id -g)" \
-      --label "lab.project=$name" --label "lab.agent=$i" \
+      --label "lab.project=$name" --label "lab.agent=$i" --label "lab.auth=$mode" \
       --cpus "$LAB_CPUS" --memory "$LAB_MEMORY" \
-      --env-file "$SECRETS" \
+      --env-file "$AUTH_RUN_ENV" -e "LAB_AUTH=$mode" \
       -e "AGENT_ID=$i" -e "AGENT_COUNT=$AGENTS" -e "ROLE=$role" -e "PROJECT=$name" \
       -e "MODEL=$MODEL" -e "SESSION_TIMEOUT=$LAB_SESSION_TIMEOUT" \
       -e "MAX_BUDGET_USD=$LAB_MAX_BUDGET_USD" -e "KEEP_LOGS=$LAB_KEEP_LOGS" \
@@ -246,7 +289,7 @@ cmd_start() {
       -v "$p/logs/agent-$i:/logs" \
       -v "$p/control:/control:ro" \
       "$LAB_IMAGE" >/dev/null
-    say "started agent $i ($role)"
+    say "started agent $i ($role, on the $(auth_name "$mode"))"
   done
   if [ -n "${CHAT_MODEL:-}" ]; then start_chat "$name" "$CHAT_MODEL"; fi
 
@@ -293,7 +336,120 @@ cmd_steer() {
   [ -n "$name" ] && [ -n "$msg" ] || die 'usage: lab steer <name> "message"'
   need_project "$name"
   with_view "$name" "message for the agents" apply_message "$msg"
-  say "message added to NOTES.md; agents read it at the start of their next session"
+  say "message added to NOTES.md; worker agents see it at their next pull, at the latest in their next session"
+  if grep -q '^AGENTS=0' "$(pdir "$name")/project.env" 2>/dev/null; then
+    say "$name has no worker agents, and a chat agent does not watch NOTES.md: use ./lab ask $name \"...\""
+  fi
+}
+
+# ---- billing of the worker agents
+
+running_workers() { # lines "<project> <agent> <mode or ->" for every running worker container
+  "$DOCKER" ps --filter label=lab.agent --format '{{.Label "lab.project"}} {{.Label "lab.agent"}} {{.Label "lab.auth"}}' 2>/dev/null \
+    | awk '$2 ~ /^[0-9]+$/ { print $1, $2, ($3 == "" ? "-" : $3) }' || true   # docker down: nothing runs
+}
+
+projects_not_on() { # projects_not_on <mode>: projects with running workers started with another credential
+  running_workers | awk -v m="$1" '$3 != m { print $1 }' | sort -u
+}
+
+auth_status() {
+  local mode k; mode="$(auth_mode)"
+  case "$mode" in
+    plan) say "workers use your Claude plan: their costs in ./lab status are API-equivalent estimates, not a bill" ;;
+    api) say "workers use the API key: pay as you go, costs in ./lab status are estimates of the bill" ;;
+  esac
+  for k in plan api; do
+    printf '  %-10s %s\n' "$(auth_name "$k")" "$(if auth_has "$k"; then echo stored; else echo "missing (in a terminal on the server: ./lab auth set $k)"; fi)"
+  done
+  has_token || echo "  the $(auth_name "$mode") is missing: workers cannot start"
+  local other; other="$(projects_not_on "$mode" | tr '\n' ' ')"
+  if [ -n "$other" ]; then
+    echo "  still running on the previous credential: ${other% }"
+    echo "  they keep it until restarted: ./lab auth $mode --restart (or stop and start the project)"
+  fi
+}
+
+restart_workers() { # restart_workers <name>: new worker containers, the chat agent stays as it is
+  local name="$1" n paused=0
+  [ ! -e "$(pdir "$name")/control/PAUSE" ] || paused=1
+  for n in $("$DOCKER" ps -a --filter "label=lab.project=$name" --format '{{.Label "lab.agent"}}'); do
+    [[ "$n" =~ ^[0-9]+$ ]] || continue
+    "$DOCKER" stop -t 60 "$(cname "$name" "$n")" >/dev/null || true
+    "$DOCKER" rm "$(cname "$name" "$n")" >/dev/null || true
+  done
+  with_view "$name" "clear task locks after restart" apply_clear_locks >/dev/null
+  cmd_start "$name"
+  if [ "$paused" = 1 ]; then touch "$(pdir "$name")/control/PAUSE"; say "$name stays paused"; fi   # start resumes: undo that
+}
+
+auth_switch() { # auth_switch <plan|api> [--restart]
+  local mode="$1" restart="${2:-}" name others
+  [ -z "$restart" ] || [ "$restart" = --restart ] || die "usage: lab auth $mode [--restart]"
+  auth_has "$mode" || die "no $(auth_name "$mode") is stored, nothing was changed. Store it in a terminal on the server (never in a chat): ./lab auth set $mode"
+  (umask 077; echo "$mode" > "$AUTH_MODE_FILE")
+  case "$mode" in
+    plan) say "workers started from now on use your Claude plan (usage limits apply, nothing is billed per token)" ;;
+    api) say "workers started from now on use the API key: every session is billed to the API account" ;;
+  esac
+  others="$(projects_not_on "$mode")"
+  [ -n "$others" ] || return 0
+  if [ -z "$restart" ]; then
+    say "still running on the previous credential: $(echo $others)"
+    say "they keep it until restarted. To restart them now (sessions in progress are cut): ./lab auth $mode --restart"
+    return 0
+  fi
+  for name in $others; do
+    valid_name "$name"
+    say "restarting the workers of $name; each gets up to 60s to wrap up..."
+    restart_workers "$name"
+  done
+}
+
+auth_set() { # auth_set <plan|api>: the credential is typed at a prompt, or comes on standard input
+  local kind="$1" key value=""
+  key="$(auth_key "$kind")"
+  # Inside a Claude session the credential would pass through the conversation.
+  [ -z "${CLAUDECODE:-}" ] || die "run ./lab auth set $kind yourself, in a terminal on the server: a credential must not pass through a chat"
+  if [ -t 0 ]; then
+    case "$kind" in
+      plan) echo "Paste the token printed by: claude setup-token" ;;
+      api) echo "Paste the API key from the Claude Console" ;;
+    esac
+    read -rs -p "(not shown while you type) > " value || true
+    echo
+  else
+    IFS= read -r value || true
+  fi
+  value="${value//[[:space:]]/}"
+  [ -n "$value" ] || die "nothing entered: nothing was changed"
+  [[ "$value" =~ ^[A-Za-z0-9._~+/=-]+$ ]] || die "that does not look like a credential (unexpected characters): nothing was changed"
+  case "$kind:$value" in
+    plan:sk-ant-api*) die "that is an API key, not a plan token: use ./lab auth set api" ;;
+    api:sk-ant-oat*) die "that is a plan token, not an API key: use ./lab auth set plan" ;;
+  esac
+  # Storing a credential never changes who pays: the mode in use stays, unless this is the first one.
+  local mode="$kind"
+  if auth_has plan || auth_has api; then mode="$(auth_mode)"; fi
+  mkdir -p "$LAB_ROOT/secrets"
+  (umask 077; { grep -v "^$key=" "$SECRETS" 2>/dev/null || true; echo "$key=$value"; } > "$SECRETS.tmp")
+  mv -f "$SECRETS.tmp" "$SECRETS"
+  chmod 600 "$SECRETS"
+  (umask 077; echo "$mode" > "$AUTH_MODE_FILE")
+  say "stored the $(auth_name "$kind") in secrets/worker.env"
+  auth_status
+}
+
+cmd_auth() {
+  case "${1:-status}" in
+    status) [ $# -le 1 ] || die "usage: lab auth status"; auth_status ;;
+    plan | api) [ $# -le 2 ] || die "usage: lab auth $1 [--restart]"; auth_switch "$@" ;;
+    set)
+      case "${2:-}" in plan | api) ;; *) die "usage: lab auth set plan | api" ;; esac
+      [ $# -eq 2 ] || die "usage: lab auth set plan | api (the credential is asked for, never given on the command line)"
+      auth_set "$2" ;;
+    *) die "usage: lab auth [status] | lab auth plan|api [--restart] | lab auth set plan|api" ;;
+  esac
 }
 
 cmd_rm() {
@@ -388,7 +544,7 @@ start_chat() { # start_chat <name> <model>
   local name="$1" model="$2" p c st; p="$(pdir "$name")"; c="$(cname "$name" chat)"
   st="$("$DOCKER" inspect -f '{{.State.Status}}' "$c" 2>/dev/null || true)"
   # A container created before the login was shared has no /login mount: replace it.
-  if [ -n "$st" ] && ! "$DOCKER" inspect -f '{{range .Mounts}}{{println .Destination}}{{end}}' "$c" 2>/dev/null | grep -qx /login; then
+  if [ -n "$st" ] && ! "$DOCKER" inspect -f '{{range .Mounts}}{{println .Destination}}{{end}}' "$c" 2>/dev/null | grep -x /login >/dev/null; then
     "$DOCKER" stop -t 30 "$c" >/dev/null 2>&1 || true
     "$DOCKER" rm "$c" >/dev/null 2>&1 || true
     st=""
@@ -480,6 +636,100 @@ cmd_chat_login() {
     tmux kill-session -t "$s" 2>/dev/null || true
     say "signed in. Remote Control starts within 20s: open the \"$name\" session in the Claude app"
   fi
+}
+
+# ---- asking a chat agent
+#
+# "lab ask" hands a message to a project's chat agent without the human relaying it: a
+# headless Claude session in the chat container, in the same clone and on the same claude.ai
+# login as the sessions the human opens from the Claude app, beside them. The message and the
+# answer are files in the project's logs/chat/asks/, which the container sees as /logs/asks.
+
+# Runs in the chat container: lab-ask <id> <time limit>. Kept here and not in the worker
+# image, so that it also works in a chat container started before an upgrade.
+ASK_SCRIPT='
+id="$1"; limit="$2"; d="${LAB_ASK_DIR:-/logs/asks}"
+export HOME="${LAB_ASK_HOME:-/home/chat}"
+unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN   # the claude.ai login, never a worker credential
+finish() { echo "$1" > "$d/$id.rc.tmp" && mv -f "$d/$id.rc.tmp" "$d/$id.rc"; exit 0; }
+cd "${LAB_ASK_WORK:-/work/repo}" 2>/dev/null || { echo "the chat agent has no clone of the project yet" > "$d/$id.out"; finish 1; }
+args=(-p --permission-mode bypassPermissions --output-format json)
+[ -n "${MODEL:-}" ] && args+=(--model "$MODEL")
+timeout --signal=INT --kill-after=30 "$limit" claude "${args[@]}" < "$d/$id.msg" > "$d/$id.json" 2> "$d/$id.err"; rc=$?
+jq -r ".result // empty" "$d/$id.json" > "$d/$id.out" 2>/dev/null
+[ -s "$d/$id.out" ] || { head -c 2000 "$d/$id.err"; head -c 2000 "$d/$id.json"; } > "$d/$id.out" 2>/dev/null
+finish "$rc"
+'
+
+# The chat agent can write in logs/chat/, so everything read back from there is opened
+# without following links (labstat.py _read-file), and the folder itself must be a real one.
+asks_dir() { # asks_dir <name>: prints the folder, refusing one that was replaced by a link
+  local d; d="$(pdir "$1")/logs/chat"
+  [ ! -L "$d" ] && [ ! -L "$d/asks" ] || die "logs/chat/asks of $1 is a link: not touching it"
+  echo "$d/asks"
+}
+
+ask_show() { # ask_show <name> <id>: the answer if there is one, else how to get it later
+  local name="$1" id="$2" d rc
+  d="$(asks_dir "$name")"
+  [ -e "$d/$id.msg" ] || die "no such request for $name: $id"
+  if rc="$("${STAT[@]}" _read-file "$d" "$id.rc" 8)"; then
+    rc="${rc//[!0-9]/}"
+    case "$rc" in
+      0) say "answer from the chat agent of $name ($id):" ;;
+      124) say "the chat agent of $name was stopped after $LAB_ASK_TIMEOUT (LAB_ASK_TIMEOUT). What it left ($id):" ;;
+      *) say "the request to the chat agent of $name failed (exit ${rc:-?}, $id):" ;;
+    esac
+    "${STAT[@]}" _read-file "$d" "$id.out" 20000 || true
+    [ "$rc" = 0 ]
+  elif chat_running "$name"; then
+    say "the chat agent of $name is working on it ($id). Its answer: ./lab ask $name --result $id"
+  else
+    die "the chat agent of $name stopped before answering ($id): send the message again"
+  fi
+}
+
+cmd_ask() {
+  local usage='usage: lab ask <name> "message" [--wait SECONDS] | lab ask <name> --result [ID]'
+  local name="${1:-}"; [ -n "$name" ] || die "$usage"; shift
+  need_project "$name"
+  local d; d="$(asks_dir "$name")"
+  if [ "${1:-}" = --result ]; then
+    [ $# -le 2 ] || die "$usage"
+    local id="${2:-}"
+    if [ -z "$id" ]; then
+      id="$(cd "$d" 2>/dev/null && ls -1 -- *.msg 2>/dev/null | tail -n 1 || true)"; id="${id%.msg}"
+      [ -n "$id" ] || die "nothing was asked of $name yet"
+    fi
+    [[ "$id" =~ ^[0-9]{8}-[0-9]{6}-[0-9]+$ ]] || die "not a request id: $id"
+    ask_show "$name" "$id"
+    return
+  fi
+  local msg="${1:-}" wait_s=100
+  [ -n "$msg" ] || die "$usage"
+  shift
+  if [ "${1:-}" = --wait ]; then wait_s="${2:-}"; shift 2 || die "$usage"; fi
+  [ $# -eq 0 ] || die "$usage"
+  [[ "$wait_s" =~ ^[0-9]{1,5}$ ]] || die "--wait takes a number of seconds"
+  chat_running "$name" || die "$name has no chat agent running, so nobody can take the message: start one with ./lab chat $name"
+  chat_signed_in "$name" || die "the chat agent of $name is not signed in yet: ./lab chat-login $name"
+  local id; id="$(date -u +%Y%m%d-%H%M%S)-$$"
+  mkdir -p "$d"
+  ( set -o noclobber   # a file or link already waiting under this name is not written through
+    : > "$d/$id.msg" ) 2>/dev/null || die "couldn't create the request file in logs/chat/asks"
+  {
+    echo "[This message comes from the lab's control room, sent with \"./lab ask\" on the human's behalf."
+    echo "Nobody follows this session live and nobody can answer a question: do what is asked, then reply"
+    echo "with what you did, what you found, and what is left for the human to decide. The human may be"
+    echo "working with another session in this same clone: leave uncommitted changes that are not yours.]"
+    echo
+    printf '%s\n' "$msg"
+  } > "$d/$id.msg"
+  "$DOCKER" exec -d "$(cname "$name" chat)" bash -c "$ASK_SCRIPT" lab-ask "$id" "$LAB_ASK_TIMEOUT" \
+    || die "couldn't reach the chat container of $name"
+  local waited=0
+  while [ ! -f "$d/$id.rc" ] && [ "$waited" -lt "$wait_s" ]; do sleep 1; waited=$((waited + 1)); done
+  ask_show "$name" "$id"
 }
 
 # ---- upgrading the lab itself
@@ -690,7 +940,9 @@ cmd_doctor() {
   check "tmux" "install tmux (needed for the control room)" command -v tmux
   check "claude on the host" "install Claude Code, then run claude and /login with your claude.ai account" claude_ok
   check "worker image" "run ./lab build" "$DOCKER" image inspect "$LAB_IMAGE"
-  check "worker token in secrets/worker.env" "see README, step 3" has_token
+  local mode; mode="$(auth_mode)"
+  check "worker credential ($(auth_name "$mode")) in secrets/worker.env" "in a terminal: ./lab auth set $mode (README, step 3)" has_token
+  echo "  note  workers use the $(auth_name "$mode"): plan token $(auth_has plan && echo stored || echo missing), API key $(auth_has api && echo stored || echo missing). Switch with ./lab auth plan|api."
   if [ -f "$SECRETS" ]; then check "secrets/worker.env is private" "run chmod 600 secrets/worker.env" secrets_private; fi
   check "control room running" "run ./lab control" tmux has-session -t lab-control
   if [ "$(id -u)" = 0 ]; then
@@ -712,6 +964,8 @@ case "$cmd" in
   pause) cmd_pause "$@" ;;
   resume) cmd_resume "$@" ;;
   steer) cmd_steer "$@" ;;
+  ask) cmd_ask "$@" ;;
+  auth) cmd_auth "$@" ;;
   chat) cmd_chat "$@" ;;
   chat-login) cmd_chat_login "$@" ;;
   rm) cmd_rm "$@" ;;

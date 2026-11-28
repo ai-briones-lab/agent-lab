@@ -23,10 +23,12 @@ mkdir -p projects drafts secrets
 chmod 700 secrets
 if [ ! -f secrets/worker.env ]; then
   cat > secrets/worker.env <<'EOF'
-# Credentials for the worker containers. Use ONE of these and delete the other line.
-# Subscription: run "claude setup-token" on any machine and paste the token here.
+# Credentials for the worker containers. Store them with "./lab auth set plan" or
+# "./lab auth set api" (typed at a prompt), and choose with "./lab auth plan" or "./lab auth api".
+# Both can be stored: a worker only ever receives the chosen one.
+# Subscription: the token printed by "claude setup-token".
 CLAUDE_CODE_OAUTH_TOKEN=
-# Or pay-as-you-go: an API key from https://platform.claude.com (set a spend limit there).
+# Pay-as-you-go: an API key from https://platform.claude.com (set a spend limit there).
 ANTHROPIC_API_KEY=
 EOF
 fi
@@ -80,7 +82,7 @@ fi
 cat <<EOF
 
 Setup done. Next:
-  1. Put a worker token in secrets/worker.env (see the comments in that file).
+  1. Give the workers a credential: ./lab auth set plan (your subscription) or ./lab auth set api
   2. ./lab control, then: tmux attach -t lab-control
      Answer the one-time prompts, press space for the QR code, scan it with your phone, Ctrl+B D to detach.
   3. ./lab doctor

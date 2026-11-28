@@ -10,6 +10,8 @@ trap 'rm -rf "$T"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 passed=0
 ok() { passed=$((passed + 1)); echo "ok   $*"; }
+# In a pipe, plain grep and not "grep -q": -q stops reading at the first match, and the
+# command before it then fails on the closed pipe every now and then.
 
 mkdir -p "$T/lab/secrets"
 cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/templates" "$T/lab/"
@@ -37,11 +39,11 @@ ok "worker containers cannot write the shared repo's config or hooks"
 [ "$(git -C "$T/lab/projects/demo/view" symbolic-ref --short HEAD)" = main ] || fail "the human's view is not on main"
 git -C "$T/lab/projects/demo/view" commit -q --allow-empty -m "from the human"
 git -C "$T/lab/projects/demo/view" push -q origin HEAD:main || fail "the human side cannot push to main"
-git --git-dir "$U" log --format=%s main | grep -q "from the human" || fail "the push did not reach main"
+git --git-dir "$U" log --format=%s main | grep >/dev/null "from the human" || fail "the push did not reach main"
 ok "pushes to main do not need the shared repo's HEAD"
 
 if command -v python3 >/dev/null; then
-  "$T/lab/lab" status demo | grep -q 'from the human' || fail "status does not show main's commits"
+  "$T/lab/lab" status demo | grep >/dev/null 'from the human' || fail "status does not show main's commits"
   ok "status reads main although HEAD is parked"
 else
   echo "skip status reads main although HEAD is parked (no python3 here)"

@@ -36,9 +36,11 @@ It copies the setup Anthropic described in [Building a C compiler with a team of
    ```
    This checks the tools, creates the folders and builds the worker image.
 
-3. **Give the workers a credential** in `secrets/worker.env`, keeping one line:
-   - `CLAUDE_CODE_OAUTH_TOKEN=...` from `claude setup-token`. This runs on your subscription, so all agents share your plan's usage limits, and they'll hit them quickly. When they do, the agents back off and retry on their own.
-   - or `ANTHROPIC_API_KEY=...` from the Claude Console. This is pay-as-you-go: set a spend limit in the Console, and optionally `LAB_MAX_BUDGET_USD` in `lab.conf` to cap each session.
+3. **Give the workers a credential.** Each command asks for it at a prompt and stores it in `secrets/worker.env`:
+   - `./lab auth set plan`: the token printed by `claude setup-token`. Workers then run on your subscription: all agents share your plan's usage limits, and they'll hit them quickly. When they do, the agents back off and retry on their own.
+   - `./lab auth set api`: an API key from the Claude Console. This is pay-as-you-go: set a spend limit in the Console, and optionally `LAB_MAX_BUDGET_USD` in `lab.conf` to cap each session.
+
+   You can store both and switch with `./lab auth plan` or `./lab auth api` (see [Who pays for the workers](#who-pays-for-the-workers)).
 
 4. **Start the control room**:
    ```bash
@@ -67,17 +69,31 @@ Open the Claude app, tap **Code**, and open the **Agent Lab** session or start a
 - *"Tell the agents to use SQLite instead of JSON files."* (`lab steer`)
 - *"Pause the budget project."* / *"Add a reviewer agent."* / *"Stop it."*
 - *"Ping me when it's done or if it gets stuck."* You'll get a push notification.
+- *"Ask the agent-lab agent to add a --quiet flag to status."* (`lab ask`: the project's chat agent does it and reports back)
+- *"Switch the workers to my plan."* (`lab auth plan`, after you approve the prompt)
 
 From your computer, use the same session at https://claude.ai/code, the dashboard, or `./lab` over SSH.
 
 ## How a project runs
 
-1. `lab new` creates `projects/<name>/upstream.git` with your `SPEC.md`, the agent prompts in `.lab/`, `NOTES.md` and `current_tasks/`, then starts the containers.
-2. **Agent 1 bootstraps** (`.lab/INIT_PROMPT.md`): a skeleton, `test.sh` (with a `--fast` sample mode), and `tasks.json`. The other agents wait for `.lab/bootstrapped`.
-3. **Every session after that** (`.lab/AGENT_PROMPT.md`), each agent clones the repo fresh, reads the spec, notes and git log, claims one task with a lock file, works on it, tests, updates notes and tasks, pushes, and releases the lock. Then the loop starts a new session.
+1. `lab new` creates `projects/<name>/upstream.git` with your `SPEC.md`, the agent prompts in `.lab/`, `NOTES.md`, `notes/` and `current_tasks/`, then starts the containers.
+2. **Agent 1 bootstraps** (`.lab/INIT_PROMPT.md`): a skeleton, `test.sh` (with a `--fast` sample mode), and the task list, one file per task in `tasks/`. The other agents wait for `.lab/bootstrapped`.
+3. **Every session after that** (`.lab/AGENT_PROMPT.md`), each agent clones the repo fresh, reads the spec, notes and git log, claims one task with a lock file, works on it, tests, updates its task file and its own notes, pushes, and releases the lock. Then the session ends and the loop starts a new one.
 4. When everything in the definition of done is verified, an agent writes `DONE.md` and all agents go idle.
 
-You can edit `.lab/AGENT_PROMPT.md` in a project's repo to change how its agents behave, or `templates/` to change it for future projects.
+You can edit `.lab/AGENT_PROMPT.md` in a project's repo to change how its agents behave, or `templates/` to change it for future projects. A project keeps the prompts it was created with: a change to `templates/` (also one that comes with an upgrade) only reaches new projects.
+
+### Keeping sessions cheap
+
+A session pays for its whole context again at every step, so cost grows with the square of a session's length: a session of 40 steps costs a dollar or two, one that chains several tasks and reaches 150k tokens costs several times that. The prompts and the loop are built around this:
+
+- **One task per session.** After its task is pushed, an agent ends the session; the next one starts with a small context.
+- **Small tool output.** Tests and builds write to a file and agents read its last lines. The loop also caps what one command or one file read can return (`BASH_MAX_OUTPUT_LENGTH`, `CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS`).
+- **No shared files to fight over.** Each task is its own file, each agent writes its own `notes/agent-N.md`, and the shared `NOTES.md` is merged by union, so agents don't spend turns resolving conflicts.
+- **No invented work.** Agents add a task only when the definition of done needs it, and write `DONE.md` when it is met. While every open task is claimed by another agent, the loop waits instead of starting a session that would find nothing to do.
+- **Steering in mid-session.** Agents look for new messages from you (`lab steer`) each time they pull, not only when a session starts.
+
+`./lab status` and the dashboard show each session's turns and how far its context grew (`context 19k→87k`), and the dashboard flags sessions beyond 120k tokens.
 
 ### Files on the server
 
@@ -90,16 +106,36 @@ agent-lab/
   worker/                       Dockerfile and loop.sh for agent containers
   templates/                    prompts, NOTES.md and SPEC template copied into new projects
   drafts/                       specs the control room writes before launching
-  secrets/worker.env            worker credential (chmod 600)
+  secrets/worker.env            worker credentials: plan token and/or API key (chmod 600)
+  secrets/worker.mode           which of the two workers get: plan or api (./lab auth)
   secrets/github.env            optional GitHub token for ./lab publish (chmod 600)
   secrets/chat-login/           claude.ai login shared by all chat agents (./lab chat-login, once)
   projects/<name>/
     upstream.git                the shared repo: the real project
     view/                       a clone for you to read; ./lab steer pushes from here
     logs/agent-N/               session logs (stream-json), sessions.tsv, state.json
+    logs/chat/                  the chat agent's state and log; asks/ holds ./lab ask messages and answers
+    chat-home/                  the chat agent's home: its settings, memory and session transcripts
     control/PAUSE               present = paused
     project.env                 agent count, roles, model, where it was published
 ```
+
+### Who pays for the workers
+
+Worker agents run on one of two credentials, both kept in `secrets/worker.env`:
+
+- **plan**: the token from `claude setup-token`. Sessions count against your subscription's usage limits and nothing is billed per token. The costs the lab shows for such sessions are what they would have cost at API prices, not a bill.
+- **api**: an API key. Every session is billed to the API account.
+
+`./lab auth status` shows which one is in use and which are stored, never the credentials themselves; `./lab status` and `./lab doctor` show it too, and the dashboard labels plan usage as such and warns about agents still running on the other credential. `./lab auth plan` and `./lab auth api` switch. A container only ever receives the chosen credential, and a running agent keeps the one it was started with: the switch applies to agents started afterwards, or to all of them right away with `--restart` (which cuts their current sessions short). The control room asks for your approval before switching, because it changes who pays.
+
+Store or replace a credential with `./lab auth set plan` or `./lab auth set api`, in a terminal on the server: it is typed at a prompt and never appears on a command line. The command refuses to run inside a Claude session, and the control room is not allowed to run it, so a credential never has to pass through a chat. Storing one does not change the mode in use. Chat agents are not concerned: they always run on the claude.ai login.
+
+### Talking to a project's agent
+
+`./lab chat <name>` starts one agent in the project that you talk to from the Claude app (Code tab), on the claude.ai login you give it once with `./lab chat-login`. `./lab status` shows such a project as `chat` with the number of sessions you have open.
+
+`./lab ask <name> "message"` lets the control room hand that agent a message without you relaying it. The message starts a separate headless session in the chat agent's container: same clone, same login (plan usage, never the workers' API key), same project instructions and memory, beside whatever session you have open. It does the work and its answer is printed. If it takes longer than `--wait` seconds (100 by default), the command returns a request id and `./lab ask <name> --result [id]` prints the answer later; `LAB_ASK_TIMEOUT` (30 minutes) bounds one request. Two things to know: the session you have open does not see the message or the answer, and both sessions work in the same files, so don't have them edit the same thing at once.
 
 ### Publishing a project to GitHub
 
@@ -121,7 +157,7 @@ Keep the settings of your machine in `lab.conf.local`, which git ignores: an upg
 
 ## Costs and safety
 
-- Every agent is a full Claude Code session running nonstop. Start with 2–3 agents, watch the cost line in `lab status`, then scale. The cost figures are Claude Code's own estimates. On a subscription they show the equivalent API cost, not a bill.
+- Every agent is a full Claude Code session running nonstop. Start with 2–3 agents, watch the cost line in `lab status`, then scale. The cost figures are Claude Code's own estimates. For sessions run on the plan they show the equivalent API cost, not a bill, and are labelled as plan usage.
 - Agents run with permission prompts off, so the container is the safety boundary. Each one sees only its project's repo, its log folder and the pause flag, plus the internet. Never mount your home directory into the containers, and don't put secrets in specs.
 - `test.sh` decides what "done" means. Agents optimize for passing it, so a weak test suite gives you a weak result. Look at the result yourself before you rely on it.
 - The repo refuses force-pushes and branch deletions, so git history can always get you back to a good state.
@@ -130,7 +166,8 @@ Keep the settings of your machine in `lab.conf.local`, which git ignores: an upg
 
 - `./lab doctor` checks the usual problems.
 - **Remote Control won't start:** an API key in the environment takes priority over your login. `./lab control` unsets it, but check `~/.claude/settings.json` too. Also update Claude Code.
-- **An agent is in backoff:** sessions are failing fast, usually because of usage limits or a bad token. `./lab logs <name> <agent>` shows the error.
+- **An agent is in backoff:** sessions are failing fast, usually because of usage limits or a bad token. `./lab logs <name> <agent>` shows the error, `./lab auth status` which credential the workers use.
+- **Agents wait with "every open task is claimed by another agent":** normal near the end of a project, when fewer tasks are left than there are agents. `./lab scale <name> <N>` saves the idle containers.
 - **No output for a long time:** usually a hung command. `docker restart lab-<name>-<N>` restarts that agent.
 - **A task stays locked after a crash:** agents clear locks older than 6 hours. `./lab stop` clears all of them.
 - **Projects need other tools** (Rust, Go, Playwright...): add them to `worker/Dockerfile`, run `./lab build`, then restart agents with `./lab stop <name> && ./lab start <name>`.

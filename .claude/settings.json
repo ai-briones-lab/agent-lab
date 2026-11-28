@@ -13,12 +13,15 @@
     "ask": [
       "Bash(./lab rm *)",
       "Bash(./lab publish *--public*)",
-      "Bash(./lab upgrade --*)"
+      "Bash(./lab upgrade --*)",
+      "Bash(./lab auth plan*)",
+      "Bash(./lab auth api*)"
     ],
     "deny": [
       "Read(./secrets/**)",
       "Edit(./secrets/**)",
-      "Bash(cat secrets*)"
+      "Bash(cat secrets*)",
+      "Bash(./lab auth set*)"
     ]
   }
 }

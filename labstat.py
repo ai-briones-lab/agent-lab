@@ -22,20 +22,21 @@ DOCKER = os.environ.get("LAB_DOCKER", "docker")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 REF = "refs/heads/main"  # the shared repo's HEAD is parked on an unused branch (see ./lab)
 STALE_SECONDS = 20 * 60  # running, but no log output for this long
+BIG_CONTEXT = 120_000    # tokens: a session this large pays several times more per step than a fresh one
 
 
 # ---------------------------------------------------------------- helpers
 
-def run(cmd, timeout=10):
+def run(cmd, timeout=10, stdin=None):
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, input=stdin, errors="replace")
         return p.returncode, p.stdout
     except (OSError, subprocess.TimeoutExpired):
         return 1, ""
 
 
-def git(pdir, *args):
-    rc, out = run(["git", "--git-dir", str(pdir / "upstream.git"), *args])
+def git(pdir, *args, stdin=None):
+    rc, out = run(["git", "--git-dir", str(pdir / "upstream.git"), *args], stdin=stdin)
     return out if rc == 0 else ""
 
 
@@ -50,6 +51,24 @@ def read_kv(path):
     except OSError:
         pass
     return data
+
+
+def auth_info():
+    """Which credential new worker agents get, and which ones are stored. Never the values.
+    The same rule as auth_mode in ./lab: the chosen mode, else the only credential there is."""
+    stored = read_kv(LAB_ROOT / "secrets" / "worker.env")
+    have = {"plan": bool(stored.get("CLAUDE_CODE_OAUTH_TOKEN")), "api": bool(stored.get("ANTHROPIC_API_KEY"))}
+    try:
+        mode = (LAB_ROOT / "secrets" / "worker.mode").read_text().split()[0]
+    except (OSError, IndexError):
+        mode = ""
+    if mode not in have:
+        mode = "api" if have["api"] and not have["plan"] else "plan"
+    return {"mode": mode, **have}
+
+
+def tokens(n):
+    return f"{n / 1000:.0f}k" if n >= 1000 else str(n)
 
 
 def short(text, n=140):
@@ -154,6 +173,18 @@ def describe(ev):
     return out
 
 
+def context_size(ev):
+    """Tokens of context sent with one assistant turn of the main conversation, or None."""
+    if ev.get("type") != "assistant" or ev.get("parent_tool_use_id"):
+        return None
+    u = (ev.get("message") or {}).get("usage")
+    if not isinstance(u, dict):
+        return None
+    n = sum(u.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+            if isinstance(u.get(k), int))
+    return n or None
+
+
 def log_lines(adir, limit):
     """Recent described events for one agent, oldest first, spanning the last two sessions."""
     files = sorted(f for f in adir.glob("*.jsonl") if not f.is_symlink())[-2:]
@@ -169,20 +200,21 @@ def log_lines(adir, limit):
 
 def docker_agents(name):
     rc, out = run([DOCKER, "ps", "-a", "--filter", f"label=lab.project={name}",
-                   "--format", '{{.Label "lab.agent"}}\t{{.Names}}\t{{.State}}\t{{.Status}}'])
+                   "--format", '{{.Label "lab.agent"}}\t{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Label "lab.auth"}}'])
     if rc != 0:
         return None  # docker unavailable: don't guess
-    agents = {}
+    agents = {}  # worker agents by number, and the chat agent under "chat"
     for line in out.splitlines():
         parts = line.split("\t")
-        if len(parts) == 4 and parts[0].isdigit():
-            agents[int(parts[0])] = {"container": parts[1], "state": parts[2], "status": parts[3]}
+        if len(parts) >= 4 and (parts[0].isdigit() or parts[0] == "chat"):
+            agents[int(parts[0]) if parts[0].isdigit() else "chat"] = {
+                "container": parts[1], "state": parts[2], "status": parts[3], "auth": parts[4] if len(parts) > 4 else ""}
     return agents
 
 
 def session_stats(adir, now):
-    stats = {"sessions": 0, "errors": 0, "cost": 0.0, "cost_24h": 0.0, "last_end": 0, "recent_fail": 0,
-             "recent_sessions": []}
+    stats = {"sessions": 0, "errors": 0, "cost": 0.0, "cost_24h": 0.0, "cost_plan": 0.0, "cost_plan_24h": 0.0,
+             "last_end": 0, "recent_fail": 0, "recent_sessions": [], "last_session": None}
     try:
         if (adir / "sessions.tsv").is_symlink():
             return stats
@@ -199,13 +231,20 @@ def session_stats(adir, now):
         except ValueError:
             continue
         failed = rc not in (0, 124) or p[5] == "true"  # 124 = hit the time limit
+        # Newer loops also record who paid and how large the context was at the start and at its peak.
+        auth = p[8] if len(p) > 8 and p[8] in ("plan", "api") else ""
+        ctx = [int(x) if x.isdigit() else 0 for x in p[9:11]] + [0, 0]
+        session = {"start": start, "end": end, "failed": failed, "cost": cost, "turns": p[4], "kind": p[6],
+                   "timeout": rc == 124, "auth": auth, "context_start": ctx[0], "context_peak": ctx[1]}
         stats["sessions"] += 1
         stats["errors"] += failed
         stats["cost"] += cost
+        stats["cost_plan"] += cost if auth == "plan" else 0
+        stats["last_session"] = session
         if now - end < 86400:
             stats["cost_24h"] += cost
-            stats["recent_sessions"].append({"start": start, "end": end, "failed": failed, "cost": cost,
-                                             "turns": p[4], "kind": p[6], "timeout": rc == 124})
+            stats["cost_plan_24h"] += cost if auth == "plan" else 0
+            stats["recent_sessions"].append(session)
         stats["last_end"] = max(stats["last_end"], end)
         results.append(failed)
     for failed in reversed(results):  # consecutive failures at the end
@@ -216,38 +255,85 @@ def session_stats(adir, now):
     return stats
 
 
+def read_state(adir):
+    """An agent's state.json as {"state", "detail", "since", "role"}. The agent writes that file,
+    so anything can be in it: other shapes and types are dropped."""
+    try:
+        st = None if (adir / "state.json").is_symlink() else json.loads((adir / "state.json").read_text())
+    except (OSError, ValueError):
+        st = None
+    st = st if isinstance(st, dict) else {}
+    since = st.get("since")
+    return {"state": short(st.get("state") or "starting", 30), "detail": short(st.get("detail") or "", 200),
+            "since": since if isinstance(since, (int, float)) and not isinstance(since, bool) else None,
+            "role": short(st["role"], 30) if isinstance(st.get("role"), str) and st["role"] else ""}
+
+
 def agent_info(pdir, n, roles, dock, now):
     adir = pdir / "logs" / f"agent-{n}"
-    try:
-        st = {} if (adir / "state.json").is_symlink() else json.loads((adir / "state.json").read_text())
-    except (OSError, ValueError):
-        st = {}
+    st = read_state(adir)
     logs = sorted(f for f in adir.glob("*.jsonl") if not f.is_symlink())
     latest = logs[-1] if logs else None
-    actions = []
+    actions, context = [], None
     if latest:
         for ev in events(tail_lines(latest, 128 * 1024)):
             actions.extend(describe(ev))
+            context = context_size(ev) or context
     info = {
         "id": n,
-        "role": st.get("role") or (roles[n - 1] if n - 1 < len(roles) and roles[n - 1] else "builder"),
-        "state": st.get("state", "starting"),
-        "detail": st.get("detail", ""),
-        "since": st.get("since"),
+        "role": st["role"] or (roles[n - 1] if n - 1 < len(roles) and roles[n - 1] else "builder"),
+        "state": st["state"],
+        "detail": st["detail"],
+        "since": st["since"],
         "last_actions": actions[-5:],
         "last_activity": latest.stat().st_mtime if latest else None,
         "stale": False,
+        "context": None,  # tokens of context in the session that is running now
+        "auth": "",       # "plan" or "api": the credential this agent's container was started with
         **session_stats(adir, now),
     }
     if dock is not None:
         d = dock.get(n)
         info["container"] = d
+        info["auth"] = (d or {}).get("auth", "")
         if not d:
             info["state"] = "missing"
         elif d["state"] != "running":
             info["state"] = "stopped" if d["state"] in ("exited", "created", "dead") else d["state"]
-    if info["state"] == "running" and info["last_activity"] and now - info["last_activity"] > STALE_SECONDS:
-        info["stale"] = True
+    if info["state"] == "running":
+        info["context"] = context
+        if info["last_activity"] and now - info["last_activity"] > STALE_SECONDS:
+            info["stale"] = True
+    return info
+
+
+def chat_info(pdir, env, dock, now):
+    """The project's chat agent (./lab chat), or None when it has none."""
+    d = (dock or {}).get("chat")
+    if not d and not env.get("CHAT_MODEL"):
+        return None
+    cdir = pdir / "logs" / "chat"
+    st = read_state(cdir)
+    info = {"state": st["state"], "detail": st["detail"], "since": st["since"],
+            "model": env.get("CHAT_MODEL", ""), "sessions": None, "last_activity": None}
+    if dock is not None:
+        info["container"] = d
+        if not d:
+            info["state"] = "stopped"
+        elif d["state"] != "running":
+            info["state"] = "stopped" if d["state"] in ("exited", "created", "dead") else d["state"]
+    if info["state"] == "running":
+        # Remote Control keeps redrawing "Capacity: 1/4": the sessions open in the Claude app.
+        found = re.findall(r"Capacity: (\d+)/\d+", "\n".join(tail_lines(cdir / "remote-control.log", 16 * 1024)))
+        info["sessions"] = int(found[-1]) if found else None
+    # Every session writes its transcript in the agent's home as it goes.
+    tdir = pdir / "chat-home" / ".claude" / "projects"
+    try:
+        if not any(x.is_symlink() for x in (tdir, tdir.parent, tdir.parent.parent)):
+            times = [f.lstat().st_mtime for f in tdir.glob("*/*.jsonl") if not f.is_symlink() and not f.parent.is_symlink()]
+            info["last_activity"] = max(times) if times else None
+    except OSError:
+        pass
     return info
 
 
@@ -286,20 +372,75 @@ def is_done(task):
     return str(task.get("status", "")).lower() in DONE_WORDS
 
 
+def cat_blobs(pdir, shas):
+    """The contents of blobs, in order, read with a single git process."""
+    try:
+        out = subprocess.run(["git", "--git-dir", str(pdir / "upstream.git"), "cat-file", "--batch"],
+                             input=("\n".join(shas) + "\n").encode(), capture_output=True, timeout=20).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    texts, pos = [], 0
+    for sha in shas:  # each answer is "<sha> blob <size>\n<content>\n"
+        end = out.find(b"\n", pos)
+        head = out[pos:end].split() if end != -1 else []
+        if len(head) != 3 or head[0].decode() != sha or not head[2].isdigit():
+            break
+        size = int(head[2])
+        texts.append(out[end + 1:end + 1 + size].decode("utf-8", "replace"))
+        pos = end + 1 + size + 1
+    return texts
+
+
+_BLOBS = {}  # blob sha -> the task in that file, or None when it isn't one: a blob never changes
+TASK_FILE_MAX = 64 * 1024
+
+
+def tasks_at(pdir, rev):
+    """The tasks at a revision: one file per task in tasks/, or the tasks.json of older projects.
+    None when there is no task list. Raises ValueError when tasks.json isn't JSON."""
+    files = {}
+    for line in git(pdir, "ls-tree", "-l", rev, "tasks/").splitlines():
+        meta, _, path = line.partition("\t")
+        m = meta.split()
+        if len(m) == 4 and m[1] == "blob" and path.endswith(".json") and m[3].isdigit() and int(m[3]) <= TASK_FILE_MAX:
+            files[path] = m[2]
+    if not files:
+        raw = git(pdir, "show", f"{rev}:tasks.json")
+        return task_items(raw) if raw else None
+    files = dict(sorted(files.items())[:500])
+    missing = sorted({sha for sha in files.values() if sha not in _BLOBS})
+    if missing:
+        if len(_BLOBS) > 50000:
+            _BLOBS.clear()
+        for sha, text in zip(missing, cat_blobs(pdir, missing)):
+            try:
+                t = json.loads(text)
+                _BLOBS[sha] = t if isinstance(t, dict) else None
+            except ValueError:
+                _BLOBS[sha] = None
+    items = []
+    for path, sha in files.items():
+        stem = Path(path).stem
+        t = _BLOBS.get(sha)
+        # The file name is the task's id: the lock in current_tasks/ carries the same name.
+        items.append({**t, "id": stem} if t else {"id": stem, "title": "this task file is not valid JSON", "status": "todo"})
+    return items
+
+
 _HISTORY = {}  # (project dir, commit sha) -> (done, total): a commit never changes
 
 
 def task_history(pdir, limit=120):
-    """Tasks done and total after each commit that touched tasks.json, oldest first."""
+    """Tasks done and total after each commit that touched the task list, oldest first."""
     out = []
-    for line in git(pdir, "log", "-n", str(limit), "--format=%H%x09%ct", REF, "--", "tasks.json").splitlines():
+    for line in git(pdir, "log", "-n", str(limit), "--format=%H%x09%ct", REF, "--", "tasks.json", "tasks").splitlines():
         sha, _, ct = line.partition("\t")
         if not ct.isdigit():
             continue
         key = (str(pdir), sha)
         if key not in _HISTORY:
             try:
-                items = task_items(git(pdir, "show", f"{sha}:tasks.json") or "null")
+                items = tasks_at(pdir, sha) or []
                 _HISTORY[key] = (sum(map(is_done, items)), len(items))
             except ValueError:
                 _HISTORY[key] = None
@@ -351,19 +492,18 @@ def project_info(pdir, now=None, rich=False):
         locks.append({"task": Path(path).stem, "info": short(first[0] if first else "", 100)})
 
     tasks = None
-    raw = git(pdir, "show", f"{REF}:tasks.json")
-    if raw:
-        try:
-            items = task_items(raw)
-            held = {l["task"]: l["info"] for l in locks}
-            tasks = {"done": sum(map(is_done, items)), "total": len(items), "items": [
-                {"id": short(t.get("id", "?"), 60), "title": short(t.get("title", ""), 160),
-                 "priority": t.get("priority") if isinstance(t.get("priority"), int) else None,
-                 "status": "done" if is_done(t) else "doing" if str(t.get("id")) in held else "todo",
-                 "lock": held.get(str(t.get("id")), ""), "notes": short(t.get("notes", ""), 300)}
-                for t in items[:500]]}
-        except ValueError:
-            tasks = {"error": "tasks.json is not valid JSON"}
+    try:
+        items = tasks_at(pdir, REF)
+    except ValueError:
+        items, tasks = None, {"error": "tasks.json is not valid JSON"}
+    if items is not None:
+        held = {l["task"]: l["info"] for l in locks}
+        tasks = {"done": sum(map(is_done, items)), "total": len(items), "items": [
+            {"id": short(t.get("id", "?"), 60), "title": short(t.get("title", ""), 160),
+             "priority": t.get("priority") if isinstance(t.get("priority"), int) else None,
+             "status": "done" if is_done(t) else "doing" if str(t.get("id")) in held else "todo",
+             "lock": held.get(str(t.get("id")), ""), "notes": short(t.get("notes", ""), 300)}
+            for t in items[:500]]}
 
     notes = git(pdir, "show", f"{REF}:NOTES.md")
     dock = docker_agents(name)
@@ -371,8 +511,9 @@ def project_info(pdir, now=None, rich=False):
         n_agents = int(env.get("AGENTS", "0") or 0)
     except ValueError:
         n_agents = 0
-    ids = set(range(1, n_agents + 1)) | set(dock or {})
+    ids = set(range(1, n_agents + 1)) | {n for n in dock or {} if n != "chat"}
     agents = [agent_info(pdir, n, roles, dock, now) for n in sorted(ids)]
+    chat = chat_info(pdir, env, dock, now)
 
     extra = {}
     if rich:
@@ -394,7 +535,8 @@ def project_info(pdir, now=None, rich=False):
     elif paused:
         state = "paused"
     elif not running:
-        state = "stopped"
+        # No worker team at work. The human may still be talking to the project's chat agent.
+        state = "chat" if chat and chat["state"] not in ("stopped", "paused") else "stopped"
     elif (all(a["state"] in ("backoff", "error", "waiting") for a in running)
           and any(a["state"] in ("backoff", "error") for a in running)):
         state = "stuck"  # failing, or waiting on an agent that's failing
@@ -414,9 +556,15 @@ def project_info(pdir, now=None, rich=False):
         "pending_messages": pending_messages(notes),
         "notes_tail": "\n".join(notes.strip().splitlines()[-15:]) if notes else "",
         "agents": agents,
+        "workers": n_agents,
+        "chat": chat,
         "docker_ok": dock is not None,
+        # Claude Code's estimates at API prices. The plan part is usage of the subscription, not a bill.
         "cost": sum(a["cost"] for a in agents),
         "cost_24h": sum(a["cost_24h"] for a in agents),
+        "cost_plan": sum(a["cost_plan"] for a in agents),
+        "cost_plan_24h": sum(a["cost_plan_24h"] for a in agents),
+        "auth": auth_info(),
         "model": env.get("MODEL", ""),
         "created": int(env["CREATED"]) if env.get("CREATED", "").isdigit() else None,
         **extra,
@@ -429,7 +577,55 @@ def progress_text(p):
         return f"tasks {t['done']}/{t['total']}"
     if t and "error" in t:
         return t["error"]
-    return "bootstrapping" if not p["bootstrapped"] else "no tasks.json yet"
+    if not p["bootstrapped"]:
+        return "bootstrapping" if p["workers"] or not p["chat"] else "chat only, no worker team"
+    return "no task list yet"
+
+
+def cost_text(p):
+    """The cost line of a project. Sessions run on the plan are usage of the subscription, not a bill."""
+    text = f"est. ${p['cost']:.2f} (24h ${p['cost_24h']:.2f})"
+    if p["cost_plan"] > 0 and p["cost_plan"] >= p["cost"] - 0.005:
+        return text + ", all plan usage at API prices, not a bill"
+    if p["cost_plan"] > 0:
+        return text + f", ${p['cost_plan']:.2f} of it plan usage at API prices, not a bill"
+    return text
+
+
+def auth_text(auth):
+    names = {"plan": "plan token", "api": "API key"}
+    stored = " · ".join(f"{names[k]} {'stored' if auth[k] else 'missing'}" for k in names)
+    if not auth[auth["mode"]]:
+        return f"workers: no {names[auth['mode']]} stored, they cannot start (./lab auth status) · {stored}"
+    what = {"plan": "your Claude plan (their costs are API-equivalent estimates, not a bill)",
+            "api": "the API key (pay as you go)"}[auth["mode"]]
+    return f"workers use {what} · {stored}"
+
+
+def other_credential(a, p):
+    """True when this agent's container was not started with the credential that is now the chosen one.
+    A container from before billing modes carries no mark: it holds whatever was stored back then."""
+    live = (a.get("container") or {}).get("state") == "running"
+    return bool(live and a["auth"] != p["auth"]["mode"])
+
+
+def session_text(s):
+    """One finished session in a few words: turns and how far its context grew."""
+    text = f"{s['turns']} turns"
+    if s["context_peak"]:
+        text += f", context {tokens(s['context_start'])}→{tokens(s['context_peak'])}"
+    return text
+
+
+def chat_text(c, now):
+    bits = [c["state"] + (f" ({c['detail']})" if c["detail"] and c["state"] != "running" else "")]
+    if c["sessions"] is not None:
+        bits.append(f"{plural(c['sessions'], 'session')} open in the Claude app")
+    if c["last_activity"]:
+        bits.append(f"last active {ago(c['last_activity'], now)} ago")
+    if c["model"]:
+        bits.append(c["model"])
+    return " · ".join(bits)
 
 
 def plural(n, word):
@@ -450,11 +646,11 @@ def agent_state_text(a, now):
 def render_text(projects, now):
     if not projects:
         return "No projects yet. Create one with: ./lab new <name> --spec FILE"
-    out = []
+    out = [auth_text(projects[0]["auth"]), ""]
     for p in projects:
         last = f"last commit {ago(p['commits'][0]['time'], now)} ago" if p["commits"] else "no commits"
         out.append(f"■ {p['name']} [{p['state']}] {progress_text(p)} · {p['commit_count']} commits · {last}"
-                   f" · est. ${p['cost']:.2f} (24h ${p['cost_24h']:.2f})")
+                   f" · {cost_text(p)}")
         if not p["docker_ok"]:
             out.append("  (docker not reachable: agent states may be out of date)")
         if p["pending_messages"]:
@@ -465,9 +661,17 @@ def render_text(projects, now):
                 line += f", {a['errors']} failed"
             if a["stale"]:
                 line += f" · no output for {ago(a['last_activity'], now)}"
+            if a["context"]:
+                line += f" · context {tokens(a['context'])} now"
+            elif a["last_session"]:
+                line += f" · last: {session_text(a['last_session'])}"
+            if other_credential(a, p):
+                line += f" · still on {a['auth'] or 'its earlier credential'} until restarted"
             out.append(line)
             if a["state"] == "running" and a["last_actions"]:
                 out.append(f"      now: {a['last_actions'][-1][1]}")
+        if p["chat"]:
+            out.append(f"  chat agent {chat_text(p['chat'], now)}")
         if p["locks"]:
             out.append("  working on: " + ", ".join(l["task"] for l in p["locks"]))
         for c in p["commits"][:3]:
@@ -521,8 +725,8 @@ def cmd_wait(args):
         reason, code = None, None
         if p["done"]:
             reason, code = "DONE: the agents marked the project finished (DONE.md).", 0
-        elif p["state"] == "stopped":
-            reason, code = "STOPPED: no agents are running.", 3
+        elif p["state"] in ("stopped", "chat"):
+            reason, code = "STOPPED: no worker agents are running.", 3
         elif p["state"] == "paused" and all(a["state"] in ("paused", "stopped") for a in p["agents"]):
             reason, code = "PAUSED: all agents are paused.", 6
         elif p["state"] == "stuck":
@@ -545,6 +749,27 @@ def cmd_wait(args):
 def cmd_serve(args):
     import labdash  # the web pages live next to this file
     labdash.serve(args.bind, args.port)
+
+
+def cmd_read_file(args):
+    """Internal: print the start of a file that an agent may have written, for ./lab. Neither the
+    folder nor the file may be a link, the file must be a regular one, and control characters go."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        dfd = os.open(args.dir, flags | os.O_DIRECTORY)
+        try:
+            fd = os.open(args.name, flags, dir_fd=dfd)
+        finally:
+            os.close(dfd)
+        with os.fdopen(fd, "rb") as f:
+            import stat
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                sys.exit(1)
+            data = f.read(args.max)
+    except OSError:
+        sys.exit(1)
+    text = data.decode("utf-8", "replace")
+    print("".join(c for c in text if c in "\n\t" or (c >= " " and c != "\x7f")).rstrip("\n"))
 
 
 def cmd_insert_message(args):
@@ -586,6 +811,11 @@ def main():
     s.add_argument("--bind", default="127.0.0.1")
     s.add_argument("--port", type=int, default=8787)
     s.set_defaults(fn=cmd_serve)
+    s = sub.add_parser("_read-file")
+    s.add_argument("dir")
+    s.add_argument("name")
+    s.add_argument("max", type=int)
+    s.set_defaults(fn=cmd_read_file)
     s = sub.add_parser("_insert-message")
     s.add_argument("notes")
     s.add_argument("message")
