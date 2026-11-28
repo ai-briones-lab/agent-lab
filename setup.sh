@@ -34,6 +34,8 @@ EOF
 fi
 chmod 600 secrets/worker.env
 
+./lab link || echo "'lab' was not installed as a command; ./lab in $ROOT works all the same."
+
 echo "Building the worker image (a few minutes the first time)..."
 ./lab build
 
@@ -86,4 +88,5 @@ Setup done. Next:
   2. ./lab control, then: tmux attach -t lab-control
      Answer the one-time prompts, press space for the QR code, scan it with your phone, Ctrl+B D to detach.
   3. ./lab doctor
+"lab" is now a command: in a new terminal, type it in any directory (lab status, lab help).
 EOF

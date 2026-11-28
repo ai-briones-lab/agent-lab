@@ -34,7 +34,7 @@ It copies the setup Anthropic described in [Building a C compiler with a team of
    ```bash
    cd ~/agent-lab && ./setup.sh
    ```
-   This checks the tools, creates the folders and builds the worker image.
+   This checks the tools, creates the folders, builds the worker image and makes `lab` a command (a link in `~/.local/bin`, or in `LAB_BIN_DIR`): in a new terminal you can type `lab status` in any directory instead of `./lab status` in this one. On a lab set up before this existed, run `./lab link` once. This page keeps writing `./lab`, which always works from the lab's folder.
 
 3. **Give the workers a credential.** Each command asks for it at a prompt and stores it in `secrets/worker.env`:
    - `./lab auth set plan`: the token printed by `claude setup-token`. Workers then run on your subscription: all agents share your plan's usage limits, and they'll hit them quickly. When they do, the agents back off and retry on their own.
