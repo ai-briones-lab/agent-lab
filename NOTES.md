@@ -20,3 +20,8 @@ B. New command to switch worker billing between API and plan usage, for example:
   - Control-room permissions: auth status can be allowed without a prompt; switching mode should ask the human, since it changes who pays. Update CLAUDE.md for the control room accordingly, and point that change out to the human.
 
 C. Nice to have: per-session context size (start, peak) and turns in ./lab status --json and the dashboard, so long sessions are visible without parsing logs.
+
+### 2026-11-28 22:17 UTC · from the human
+ADDITION to the improvement request (same handling: move into DEVELOPING.md, then remove from NOTES.md).
+
+D. The control room needs a way to send a message directly to a project's chat agent and have it act on it, without the human relaying it. Today ./lab steer only commits to NOTES.md, which a running chat session never sees unless the human tells it to pull. This is the planned ./lab ask <name> 'message' (item 2 of the planned list): raise its priority. Requirements: works while the human's chat session is open (or says clearly why it cannot), returns the agent's answer or at least an acknowledgement to the control room, runs on the same claude.ai login (plan usage, not the API), and can be run by the control room without a permission prompt. Also list open chat sessions in ./lab status: the control room wrongly reported this project as stopped while the human was chatting with its agent.
