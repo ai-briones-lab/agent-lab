@@ -71,6 +71,7 @@ Watching
   lab status [name] [--json]        progress, what each agent is doing, cost
   lab logs <name> [agent] [-n 40]   recent activity of one or all agents
   lab wait <name> [--timeout-min 110]   block until done, stuck, stalled or stopped
+  lab view <name>                   bring projects/<name>/view/ up to date, to read the project's files
   lab dashboard                     web dashboard (read-only), see lab.conf for bind/port
 
 Steering
@@ -630,6 +631,15 @@ cmd_chat() {
   fi
 }
 
+# view <name>: bring the human side's clone of the project up to date and say where it is.
+# The control room reads project files there; with this command it needs no git of its own.
+cmd_view() {
+  local name="${1:-}"; [ -n "$name" ] && [ $# -eq 1 ] || die "usage: lab view <name>"
+  need_project "$name"
+  view_sync "$name"
+  say "files of $name as of $(git -C "$(pdir "$name")/view" log -1 --format='%h %s (%cr)'): read them under projects/$name/view/ (don't change them there)"
+}
+
 # ---- tools per project
 #
 # A project that needs more than the worker image holds (ffmpeg, a compiler, ...) keeps a
@@ -1142,6 +1152,7 @@ case "$cmd" in
   ask) cmd_ask "$@" ;;
   auth) cmd_auth "$@" ;;
   chat) cmd_chat "$@" ;;
+  view) cmd_view "$@" ;;
   files) cmd_files "$@" ;;
   tools) cmd_tools "$@" ;;
   chat-stop) cmd_chat_stop "$@" ;;

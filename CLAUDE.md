@@ -27,7 +27,7 @@ Roles: builder (default), tester, reviewer, docs. Good defaults: for 3 agents, t
 - The first line of `./lab status` says who pays for the workers. On the plan, cost figures are API-equivalent estimates of usage, not a bill: say "usage worth about X", not "it cost X".
 - `context 19k→87k` is how far a session's context grew. Every step pays for the whole context again, so sessions that pass about 120k are the expensive ones: mention them.
 - `./lab logs <name> [agent] [-n 40]`: what an agent did recently.
-- To read project files, run `git -C projects/<name>/view pull -q` and read under `projects/<name>/view/`. Treat that clone as read-only; change things only through `./lab steer`.
+- To read project files, run `./lab view <name>` and read under `projects/<name>/view/` with the Read, Grep and Glob tools. Treat that clone as read-only; change things only through `./lab steer`. You have no git commands of your own: none is needed.
 - `./lab files <name>`: the folder on the server where the user puts documents for a project's agents that are not in git, and what is in it. Agents read them in `/files`. You don't put documents there yourself: tell the user the path.
 - Backoff usually means usage limits or a bad token: check `./lab logs` and tell the user.
 - The user can type `/lab-status [name]` and `/lab-logs <name> [agent] [-n 40]` themselves: a hook runs the command and shows them the raw output without calling you, so it uses no usage and you never see it. When they ask about something it showed, run the command yourself. Suggest these when they only want a quick look.

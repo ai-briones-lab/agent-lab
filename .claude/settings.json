@@ -2,7 +2,6 @@
   "permissions": {
     "allow": [
       "Bash(./lab *)",
-      "Bash(git -C projects/*)",
       "Bash(sleep *)",
       "Bash(tail *)",
       "Bash(head *)",

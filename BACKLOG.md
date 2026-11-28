@@ -17,7 +17,6 @@ Collected while the lab was set up and its first projects ran. None of it is sch
 - The phone app keeps listing sessions that no longer exist and does not say so: the lab should be the place that tells which sessions are really open. `./lab status` now gives the number of open sessions per chat agent, not yet which ones.
 
 ## Control room permissions
-- The allow rule `Bash(git -C projects/*)` is broader than what the control room needs (reading a project's view): it also allows writing, and running git inside `upstream.git`, which the kit itself avoids. Narrow it to what reading needs, or replace it with a `./lab` command that shows project files.
 - When the control room worked on the kit directly, every `git fetch`, `python3` and `docker` call became a phone prompt. With `./lab upgrade` it should never need those: check that its instructions leave no reason to.
 
 ## Bringing another project's work into the lab

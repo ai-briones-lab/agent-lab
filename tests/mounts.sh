@@ -59,4 +59,17 @@ ok "starting an older project moves its HEAD off main"
 check_mounts "$(grep '^run ' "$CALLS")"
 ok "the chat container cannot either"
 
+# The control room reads project files through "lab view", with no git permission of its own.
+W="$T/agent"; git clone -q -b main "$U" "$W"
+echo "from an agent" > "$W/RESULT.md"; git -C "$W" add RESULT.md; git -C "$W" commit -q -m "agent result"; git -C "$W" push -q origin HEAD:main
+echo scribble >> "$T/lab/projects/demo/view/NOTES.md"
+out="$("$T/lab/lab" view demo 2>&1)" || fail "lab view failed: $out"
+[ "$(cat "$T/lab/projects/demo/view/RESULT.md")" = "from an agent" ] || fail "lab view did not bring the view up to date"
+[ -z "$(git -C "$T/lab/projects/demo/view" status --porcelain)" ] || fail "lab view left changes in the view"
+[[ "$out" == *"projects/demo/view/"* && "$out" == *"agent result"* ]] || fail "lab view does not say where the files are and how recent: $out"
+if "$T/lab/lab" view nosuch >/dev/null 2>&1; then fail "lab view accepted an unknown project"; fi
+! grep -q 'Bash(git' "$SRC/.claude/settings.json" || fail "the control room is allowed git commands again: lab view is there for reading"
+grep -q '"Bash(./lab \*)"' "$SRC/.claude/settings.json" || fail "the control room may no longer run ./lab"
+ok "lab view brings the human's clone up to date, and the control room needs no git"
+
 echo "PASS $passed"
