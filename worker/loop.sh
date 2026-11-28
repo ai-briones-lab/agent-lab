@@ -117,6 +117,14 @@ prune_logs() {
 }
 
 nap() { sleep "$1" & wait $! || true; }   # interruptible sleep
+# idle <seconds>: wait with nothing to do, but notice "lab pause" (and a stop) within 20 s
+# so that the state shown to the human follows what they asked for.
+idle() {
+  local left="$1"
+  while [ "$left" -gt 0 ] && [ "$stopping" = 0 ] && [ ! -e "$CONTROL/PAUSE" ]; do
+    nap "$((left < 20 ? left : 20))"; left=$((left - 20))
+  done
+}
 
 stopping=0
 cpid=""
@@ -261,7 +269,7 @@ while [ "$stopping" = 0 ]; do
 
   if [ -e DONE.md ]; then
     # Finished. Idle cheaply; resume if someone deletes DONE.md.
-    state "done" "DONE.md present"; nap 300; continue
+    state "done" "DONE.md present"; idle 300; continue
   fi
 
   if [ -e .lab/bootstrapped ]; then
@@ -269,11 +277,11 @@ while [ "$stopping" = 0 ]; do
   elif [ "$AGENT_ID" = 1 ]; then
     prompt_file=.lab/INIT_PROMPT.md; kind=init
   else
-    state waiting "agent 1 is bootstrapping the project"; nap 60; continue
+    state waiting "agent 1 is bootstrapping the project"; idle 60; continue
   fi
   if [ ! -f "$prompt_file" ]; then state error "missing $prompt_file in repo"; nap 300; continue; fi
   if [ "$kind" = work ] && all_claimed; then
-    state waiting "every open task is claimed by another agent"; nap 120; continue
+    state waiting "every open task is claimed by another agent"; idle 120; continue
   fi
 
   head="$(git rev-parse --short=8 HEAD)"

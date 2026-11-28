@@ -123,4 +123,17 @@ got="$(jq -r 'select(.status != "done") | "\(.priority) \(.id): \(.title)"' task
 cd "$T"
 ok "the task listing of the prompt shows open tasks by priority"
 
+# --- an idle agent notices a pause quickly
+idle_fn="$(sed -n '/^idle() {$/,/^}$/p' "$SRC/worker/loop.sh")"
+[ -n "$idle_fn" ] || fail "idle not found in worker/loop.sh"
+eval "$idle_fn"
+grep -q 'state "done" "DONE.md present"; idle 300' "$SRC/worker/loop.sh" || fail "a finished project's agents no longer idle in short steps"
+CONTROL="$T/control"; mkdir -p "$CONTROL"; stopping=0; naps=0; slept=0
+nap() { naps=$((naps + 1)); slept=$((slept + $1)); [ "$naps" != 3 ] || touch "$CONTROL/PAUSE"; }
+idle 300
+[ "$naps" = 3 ] && [ "$slept" = 60 ] || fail "a pause was not noticed within 20 s of idling: $naps naps, $slept s"
+rm "$CONTROL/PAUSE"; naps=0; slept=0; idle 50
+[ "$slept" = 50 ] || fail "idle 50 slept $slept s"
+ok "an agent idling on a finished project notices a pause within 20 seconds"
+
 echo "PASS $passed"
