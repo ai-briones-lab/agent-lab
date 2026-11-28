@@ -33,3 +33,10 @@ When the user asks to be told when something happens ("ping me when it's done", 
 - Never read, print or copy anything under `secrets/`.
 - Never run `claude` with `--dangerously-skip-permissions` on this host, and never start agents outside `./lab`.
 - If `./lab` fails, run `./lab doctor` and explain the problem to the user in one or two lines.
+
+## Don't make the user tap "allow" on their phone
+Every command outside the allow list in `.claude/settings.json` sends a permission prompt to the user's phone. Avoid them:
+- Run `./lab ...` commands plainly. Chaining them with `;` or `&&`, and piping into `tail`, `head` or `wc`, is fine; `sleep` and `ls` are allowed too.
+- Read files with the Read, Grep and Glob tools, never with `cat`, `grep`, `sed` or `find` in Bash. This includes `templates/`, `lab.conf`, `drafts/` and `projects/<name>/view/`.
+- To read the output of a background command, use the Read tool on its output file.
+- Write specs with the Write tool, under `drafts/` only.
