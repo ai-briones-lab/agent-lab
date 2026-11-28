@@ -7,10 +7,10 @@ You are the first agent on a brand-new project, and the other agents are waiting
 3. Create a minimal skeleton that builds and runs.
 4. Create an executable `test.sh` at the repo root:
    - `./test.sh` runs everything. `./test.sh --fast` runs a quick subset, under about 2 minutes. When the suite is large, `--fast` runs a random sample seeded by `$AGENT_ID`, so different agents cover different tests.
-   - Output stays short: one summary line such as `PASS 12/40`, then one line per failure starting with `ERROR` and giving the reason. Verbose output goes to a log file under `/tmp`.
+   - Output stays short, because agents pay for every line they read: one line per failure starting with `ERROR` and giving the reason (at most 20, then a count of the rest), and a last line with the summary, such as `PASS 12/40`. Nothing for tests that pass. Verbose output goes to a log file under `/tmp`.
    - It exits non-zero if anything fails.
    - Most tests will fail at this stage. That's expected: failing tests are the to-do list. Make them check what SPEC.md's "Definition of done" and "How to verify" describe.
-5. Write `tasks.json`: 15 to 60 tasks that together meet the definition of done. Each is small enough for one session (under about 2 hours), as independent of the others as possible, and verifiable. Use the format at the end of `.lab/AGENT_PROMPT.md`. Order by priority, foundations first.
-6. Write a short `README.md` (how to build, run and test) and fill in `NOTES.md`, keeping its section headings.
+5. Write the task list: one file per task in `tasks/`, named `tasks/<id>.json`, in the format at the end of `.lab/AGENT_PROMPT.md`. Together the tasks meet the definition of done, and nothing more: no extras the spec doesn't ask for. Each is small enough for one session (about an hour, 40 tool calls), as independent of the others as possible, and verifiable. Usually 10 to 40 tasks. Give foundations the highest priority.
+6. Write a short `README.md` (how to build, run and test) and fill in `NOTES.md`, keeping its section headings and keeping it short: every agent reads it at the start of every session.
 7. Create the empty file `.lab/bootstrapped`. This releases the other agents.
 8. Commit and push: `git add -A && git commit -m "bootstrap" && git push`.

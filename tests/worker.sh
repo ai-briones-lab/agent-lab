@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# Tests what keeps worker sessions short and cheap: the pieces of worker/loop.sh that decide
+# whether a session starts and record how large it grew, and the layout that "lab new" gives
+# a project so that agents don't edit the same files. Run: tests/worker.sh
+set -euo pipefail
+
+SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+T="$(mktemp -d)"
+trap 'rm -rf "$T"' EXIT
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+passed=0
+ok() { passed=$((passed + 1)); echo "ok   $*"; }
+
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
+
+# The loop's functions, taken out of worker/loop.sh (the loop itself needs a container).
+fns="$(sed -n -e '/^context_stats() {$/,/^}$/p' -e '/^pending_messages() {$/,/^}$/p' -e '/^all_claimed() {$/,/^}$/p' "$SRC/worker/loop.sh")"
+[[ "$fns" == *"context_stats()"* && "$fns" == *"pending_messages()"* && "$fns" == *"all_claimed()"* ]] \
+  || fail "context_stats, pending_messages or all_claimed not found in worker/loop.sh"
+eval "$fns"
+
+# --- how large a session's context was
+turn() { printf '{"type":"assistant","parent_tool_use_id":%s,"message":{"usage":{"input_tokens":%s,"cache_read_input_tokens":%s,"cache_creation_input_tokens":%s}}}\n' "$@"; }
+{
+  echo '{"type":"system","subtype":"init"}'
+  turn null 4 15000 4000
+  echo 'not json at all'
+  turn '"toolu_1"' 9 900000 0     # a subagent's own context is not this conversation's
+  turn null 2 60000 1500
+  turn null 1 40000 500           # after a compaction the context is smaller again
+  echo '{"type":"result","num_turns":3,"total_cost_usd":1.5}'
+} > "$T/session.jsonl"
+[ "$(context_stats "$T/session.jsonl")" = "19004 61502" ] || fail "context start and peak: got '$(context_stats "$T/session.jsonl")'"
+: > "$T/empty.jsonl"
+[ "$(context_stats "$T/empty.jsonl")" = "0 0" ] || fail "a session without turns should give 0 0"
+grep -qF '"$LAB_AUTH" "${ctx_start:-0}" "${ctx_peak:-0}" >> "$LOGS/sessions.tsv"' "$SRC/worker/loop.sh" \
+  || fail "the loop no longer records who paid and the context size of each session"
+ok "the loop measures the context at the start and at the peak of a session"
+
+# --- a worker keeps only the credential it was started for
+pick="$(sed -n '/^case "${LAB_AUTH:-}" in$/,/^esac$/p' "$SRC/worker/loop.sh")"
+[ -n "$pick" ] || fail "the credential choice was not found in worker/loop.sh"
+kept() { ( export ANTHROPIC_API_KEY=key CLAUDE_CODE_OAUTH_TOKEN=token; LAB_AUTH="$1"; eval "$pick"
+           echo "$LAB_AUTH ${ANTHROPIC_API_KEY:-} ${CLAUDE_CODE_OAUTH_TOKEN:-}" ); }
+[ "$(kept plan)" = "plan  token" ] || fail "plan mode must drop the API key: $(kept plan)"
+[ "$(kept api)" = "api key " ] || fail "api mode must drop the plan token: $(kept api)"
+[ "$( (unset ANTHROPIC_API_KEY; CLAUDE_CODE_OAUTH_TOKEN=token; LAB_AUTH=; eval "$pick"; echo "$LAB_AUTH") )" = plan ] \
+  || fail "a container started by an older lab with only a plan token is on the plan"
+ok "a worker session runs on the chosen credential only, and records which"
+
+# --- a session starts only when there is something to do
+R="$T/repo"; git init -q "$R"; cd "$R"
+mkdir tasks current_tasks
+task() { printf '{"id": "%s", "title": "t", "priority": 1, "verify": [], "status": "%s", "notes": ""}\n' "$1" "$2" > "tasks/$1.json"; }
+printf '# Notes\n\n## Messages from the human\n\n## Decisions\n' > NOTES.md
+task parser done; task cli todo; task docs todo
+echo "agent 2" > current_tasks/cli.txt
+git add -A; git commit -q -m start
+! all_claimed || fail "an open task without a lock means there is work"
+echo "agent 3" > current_tasks/docs.txt; git add -A; git commit -q -m "claim docs"
+all_claimed || fail "every open task is locked: a session would find nothing to do"
+printf '# Notes\n\n## Messages from the human\n\n### 2026-01-01 10:00 UTC · from the human\nUse SQLite.\n\n## Decisions\n' > NOTES.md
+! all_claimed || fail "a new message from the human needs a session even when every task is claimed"
+printf '# Notes\n\n## Messages from the human\n\n### 2026-01-01 10:00 UTC · from the human\nUse SQLite.\n(handled by agent 2: done)\n\n## Decisions\n' > NOTES.md
+all_claimed || fail "a handled message is no reason for a session"
+AGENT_ID=3; GIT_AUTHOR_NAME=agent-3 git commit -q --amend --no-edit --reset-author
+! all_claimed || fail "an agent's own lock is its unfinished task: it must get a session"
+AGENT_ID=1
+all_claimed || fail "another agent's lock is still a reason to wait"
+GIT_COMMITTER_DATE="$(date -d '7 hours ago' -R)" git commit -q --amend --no-edit
+! all_claimed || fail "a lock older than six hours is stale: a session may take the task over"
+task cli done; task docs done
+! all_claimed || fail "with no open task, a session must check the definition of done"
+rm -rf tasks
+! all_claimed || fail "an older project without tasks/ must keep getting sessions"
+cd "$T"
+ok "no session starts while every open task is claimed and the human said nothing new"
+
+# --- the project layout
+mkdir -p "$T/lab/secrets"
+cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/templates" "$T/lab/"
+: > "$T/lab/lab.conf"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$T/docker"; chmod +x "$T/docker"
+LAB_DOCKER="$T/docker" "$T/lab/lab" new demo --spec "$SRC/templates/SPEC.example.md" --no-start >/dev/null 2>&1 || fail "lab new failed"
+V="$T/lab/projects/demo/view"
+[ -e "$V/notes/.gitkeep" ] || fail "a new project has no notes/ folder for the agents' own logs"
+grep -qx 'NOTES.md merge=union' "$V/.gitattributes" || fail "NOTES.md is not merged by union"
+! grep -q '^## Log' "$V/NOTES.md" || fail "the shared NOTES.md still has a log every agent appends to"
+
+# Two agents add a line to the same section of NOTES.md, and each writes its own notes file.
+git clone -q "$T/lab/projects/demo/upstream.git" -b main "$T/a1"
+git clone -q "$T/lab/projects/demo/upstream.git" -b main "$T/a2"
+for n in 1 2; do
+  ( cd "$T/a$n"
+    sed -i "s/^## Decisions\$/## Decisions\n- agent $n decided something/" NOTES.md
+    echo "- agent $n did its task" >> "notes/agent-$n.md"
+    mkdir -p tasks; echo "{\"id\": \"t$n\", \"status\": \"done\"}" > "tasks/t$n.json"
+    git add -A; git commit -q -m "agent $n" )
+done
+git -C "$T/a1" push -q origin HEAD:main
+git -C "$T/a2" pull -q --rebase origin main >/dev/null 2>&1 || fail "two agents adding to NOTES.md still conflict"
+grep -q 'agent 1 decided' "$T/a2/NOTES.md" && grep -q 'agent 2 decided' "$T/a2/NOTES.md" || fail "the merge lost a line of NOTES.md"
+! grep -q '^<<<<<<<\|^>>>>>>>' "$T/a2/NOTES.md" || fail "conflict markers in NOTES.md"
+ok "agents finishing at the same time don't conflict: own task file, own notes, NOTES.md merged by union"
+
+# --- what the agents are told
+A="$V/.lab/AGENT_PROMPT.md"; I="$V/.lab/INIT_PROMPT.md"
+grep -qi 'one session does one task' "$A" && grep -q "Don't claim another task" "$A" || fail "prompt: one task per session"
+grep -q 'tasks/<task-id>.json' "$A" && grep -q 'tasks/<id>.json' "$I" || fail "prompt: one file per task"
+! grep -q 'tasks\.json' "$A" "$I" || fail "prompt still mentions tasks.json"
+grep -q 'tail -n 20 /tmp/test.out' "$A" && grep -qi 'never read a large file whole' "$A" || fail "prompt: keep tool output small"
+grep -q 'Add a task only when the definition of done' "$A" && grep -q 'DONE.md' "$A" || fail "prompt: no scope creep"
+grep -q 'git diff ORIG_HEAD HEAD -- NOTES.md' "$A" || fail "prompt: look for human messages at each pull"
+grep -q 'notes/agent-N.md' "$A" || fail "prompt: per-agent notes"
+ok "the prompts ask for one task per session, small output, no extra tasks, and a look for messages at each pull"
+
+# The listing command of the prompt works on such task files.
+cd "$T/a2"; printf '{"id": "b", "title": "second", "priority": 2, "status": "todo"}\n' > tasks/b.json
+printf '{"id": "a", "title": "first", "priority": 1, "status": "todo"}\n' > tasks/a.json
+got="$(jq -r 'select(.status != "done") | "\(.priority) \(.id): \(.title)"' tasks/*.json | sort -n | head -n 20)"
+[ "$got" = $'1 a: first\n2 b: second' ] || fail "the task listing of the prompt gives: $got"
+cd "$T"
+ok "the task listing of the prompt shows open tasks by priority"
+
+echo "PASS $passed"

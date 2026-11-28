@@ -22,6 +22,13 @@ WORK=/work/repo
 # Empty lines in secrets/worker.env arrive as empty variables: drop them so they can't shadow the real credential.
 [ -n "${ANTHROPIC_API_KEY:-}" ] || unset ANTHROPIC_API_KEY
 [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] || unset CLAUDE_CODE_OAUTH_TOKEN
+# Who pays for this agent's sessions: "plan" (the subscription token) or "api" (the API key).
+# ./lab passes one credential and names it in LAB_AUTH; with both around, only that one is kept.
+case "${LAB_AUTH:-}" in
+  plan) unset ANTHROPIC_API_KEY ;;
+  api) unset CLAUDE_CODE_OAUTH_TOKEN ;;
+  *) if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] && [ -z "${ANTHROPIC_API_KEY:-}" ]; then LAB_AUTH=plan; else LAB_AUTH=api; fi ;;
+esac
 
 # The container runs as the host user's uid, which has no home dir in the image.
 # Chat agents get a persistent one mounted at /home/chat (it holds their login).
@@ -46,7 +53,7 @@ header() {
 # Session context (written by the lab loop)
 - You are agent $AGENT_ID of $AGENT_COUNT working in parallel on project "$PROJECT". Your role: $ROLE.
 - Session started $(date -u '+%Y-%m-%d %H:%M UTC'). Hard time limit: $SESSION_TIMEOUT, then you are stopped mid-work. Commit and push early and often.
-- No human is watching this session and nobody will answer questions. Make reasonable decisions and record them in NOTES.md.
+- No human is watching this session and nobody will answer questions. Make reasonable decisions and record them in the project's notes.
 - The environment variable AGENT_ID=$AGENT_ID is set; use it to seed anything random (like test sampling).
 
 ---
@@ -56,6 +63,41 @@ EOF
 
 result_field() { # result_field <log> <jq expr>: field from the final "result" event
   jq -rR "fromjson? | select(.type==\"result\") | $2" "$1" 2>/dev/null | tail -n1
+}
+
+# context_stats <log>: "<start> <peak>", the tokens of context the main conversation sent with
+# its first request and with its largest one. Every request pays for its whole context again,
+# so the peak says how expensive the session's later steps were.
+context_stats() {
+  jq -rR 'fromjson? | select(.type == "assistant" and .parent_tool_use_id == null) | .message.usage // empty
+          | (.input_tokens // 0) + (.cache_read_input_tokens // 0) + (.cache_creation_input_tokens // 0)' "$1" 2>/dev/null \
+    | awk 'NR == 1 { s = $1 } $1 > m { m = $1 } END { print s + 0, m + 0 }'
+}
+
+# Unhandled messages from the human in NOTES.md (counted as ./lab status counts them).
+pending_messages() {
+  awk '/^## / { s = ($0 ~ /^## Messages from the human/) }
+       s && /^### / { n++ }
+       s && tolower($0) ~ /handled by agent *[0-9]+/ { h++ }
+       END { exit !(n > h) }' NOTES.md 2>/dev/null
+}
+
+# True when a session would find nothing to do: every open task is held by another agent's
+# lock (younger than the six hours after which a lock is stale) and the human left no new
+# message. A lock this agent committed itself is its own unfinished task: that is work. Such a session would still cost a full start. With no open task at all, a session
+# is needed: it checks the definition of done and writes DONE.md.
+all_claimed() {
+  local open id t who now
+  compgen -G 'tasks/*.json' >/dev/null || return 1
+  open="$(jq -r 'select(.status != "done") | .id' tasks/*.json 2>/dev/null)" || return 1
+  [ -n "$open" ] || return 1
+  ! pending_messages || return 1
+  now="$(date +%s)"
+  while IFS= read -r id; do
+    [ -f "current_tasks/$id.txt" ] || return 1
+    read -r t who <<< "$(git log -1 --format='%ct %an' -- "current_tasks/$id.txt" 2>/dev/null)"
+    [ -n "${t:-}" ] && [ $((now - t)) -lt 21600 ] && [ "${who:-}" != "agent-${AGENT_ID:-}" ] || return 1
+  done <<< "$open"
 }
 
 prune_logs() {
@@ -133,7 +175,13 @@ if [ "${MODE:-}" = chat ]; then
     jq --slurpfile a "$acct" '.oauthAccount = $a[0]' "$cfg" > "$cfg.tmp" && mv -f "$cfg.tmp" "$cfg"
   }
   share_login
-  ( while :; do sleep 15; share_login; done ) 2>>"$LOGS/loop.err" &
+  # Remote Control redraws its screen into the log all day (over a megabyte an hour): start
+  # it over when it gets large. ./lab status only reads its last lines.
+  trim_log() {
+    local f="$LOGS/remote-control.log"
+    [ "$(stat -c %s "$f" 2>/dev/null || echo 0)" -lt 4000000 ] || : > "$f"
+  }
+  ( while :; do sleep 15; share_login; trim_log; done ) 2>>"$LOGS/loop.err" &
   while [ "$stopping" = 0 ]; do
     share_login; use_account
     if ! claude auth status >/dev/null 2>&1; then
@@ -156,6 +204,11 @@ if [ "${MODE:-}" = chat ]; then
   state stopped "container stopped"
   exit 0
 fi
+
+# Whatever a tool prints or a file read returns stays in the context and is paid for again
+# on every later step: cap both, so that one careless command can't bloat a session.
+export BASH_MAX_OUTPUT_LENGTH="${BASH_MAX_OUTPUT_LENGTH:-10000}"                                    # characters
+export CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS="${CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS:-10000}"
 
 backoff=60
 while [ "$stopping" = 0 ]; do
@@ -181,6 +234,9 @@ while [ "$stopping" = 0 ]; do
     state waiting "agent 1 is bootstrapping the project"; nap 60; continue
   fi
   if [ ! -f "$prompt_file" ]; then state error "missing $prompt_file in repo"; nap 300; continue; fi
+  if [ "$kind" = work ] && all_claimed; then
+    state waiting "every open task is claimed by another agent"; nap 120; continue
+  fi
 
   head="$(git rev-parse --short=8 HEAD)"
   log="$LOGS/$(date -u +%Y%m%d-%H%M%S)_${head}.jsonl"
@@ -204,8 +260,9 @@ while [ "$stopping" = 0 ]; do
   cost="$(result_field "$log" '.total_cost_usd // 0')"
   turns="$(result_field "$log" '.num_turns // 0')"
   is_error="$(result_field "$log" '.is_error // false')"
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$start" "$end" "$rc" "${cost:-0}" "${turns:-0}" \
-    "${is_error:-unknown}" "$kind" "$(basename "$log")" >> "$LOGS/sessions.tsv"
+  read -r ctx_start ctx_peak <<< "$(context_stats "$log")"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$start" "$end" "$rc" "${cost:-0}" "${turns:-0}" \
+    "${is_error:-unknown}" "$kind" "$(basename "$log")" "$LAB_AUTH" "${ctx_start:-0}" "${ctx_peak:-0}" >> "$LOGS/sessions.tsv"
   [ -s "${log%.jsonl}.stderr" ] || rm -f "${log%.jsonl}.stderr"
   prune_logs
 
