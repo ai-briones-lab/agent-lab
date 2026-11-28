@@ -114,3 +114,9 @@ To publish a project: `git -C projects/<name>/upstream.git push <your-remote-url
 - **No output for a long time:** usually a hung command. `docker restart lab-<name>-<N>` restarts that agent.
 - **A task stays locked after a crash:** agents clear locks older than 6 hours. `./lab stop` clears all of them.
 - **Projects need other tools** (Rust, Go, Playwright...): add them to `worker/Dockerfile`, run `./lab build`, then restart agents with `./lab stop <name> && ./lab start <name>`.
+
+## License
+
+Copyright (C) 2026 Andres Briones
+
+Agent Lab is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. It comes with no warranty. See [LICENSE](LICENSE).
