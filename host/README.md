@@ -9,6 +9,10 @@ host firewall. These are the files used on the reference host (Debian 13, QEMU 1
   `/dev/VG/labvm` with the VM's disk (a logical volume holding the Debian
   `genericcloud` image written with `qemu-img convert -O raw`).
 - `labvm-stop`: installed as `/usr/local/sbin/labvm-stop`; clean guest shutdown.
+- `labvm-dashboard.service`: optional systemd unit. Forwards the dashboard from the VM's
+  loopback to `127.0.0.1:8787` on the host, with the host's SSH key for the VM (here
+  `/root/labvm/id_ed25519`). To open it from another machine, tunnel through SSH:
+  `ssh -N -L 8787:127.0.0.1:8787 user@host`, then browse `http://localhost:8787`.
 - `nftables-lab.nft`: firewall rules to merge into the host ruleset. Also needs
   `net.ipv4.ip_forward = 1`.
 - `cloud-init/`: first-boot settings. Build the seed with

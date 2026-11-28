@@ -1,0 +1,18 @@
+[Unit]
+Description=Agent Lab dashboard, forwarded from the VM to this host's loopback
+After=labvm.service
+PartOf=labvm.service
+
+[Service]
+Type=simple
+# The dashboard listens on the VM's loopback only, so agent containers cannot open it.
+# This brings it to 127.0.0.1:8787 here; reach it from another machine through an SSH
+# tunnel to this host (ssh -N -L 8787:127.0.0.1:8787 ...), never by opening the port.
+ExecStart=/usr/bin/ssh -N -i /root/labvm/id_ed25519 -o UserKnownHostsFile=/root/labvm/known_hosts \
+  -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
+  -L 127.0.0.1:8787:127.0.0.1:8787 lab@10.77.0.2
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=labvm.service
