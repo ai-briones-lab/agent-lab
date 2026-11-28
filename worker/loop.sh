@@ -78,8 +78,8 @@ on_signal() {
 trap on_signal TERM INT
 
 # Chat mode: one Remote Control server instead of headless sessions, so the human can
-# talk to this agent from the Claude app. Needs a claude.ai login in the persistent
-# $HOME (./lab chat-login); the worker token can't drive Remote Control.
+# talk to this agent from the Claude app. Needs a claude.ai login (./lab chat-login, once
+# for all chat agents); the worker token can't drive Remote Control.
 if [ "${MODE:-}" = chat ]; then
   unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN   # would take priority over the login
   [ -n "${MODEL:-}" ] && export ANTHROPIC_MODEL="$MODEL"
@@ -97,7 +97,45 @@ if [ "${MODE:-}" = chat ]; then
       | .projects[$d] = ((.projects[$d] // {}) + {hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true})' \
       "$cfg" > "$cfg.tmp" && mv -f "$cfg.tmp" "$cfg"
   }
+  # One login for all chat agents: the credentials file in $HOME is a link to the copy in
+  # /login (secrets/chat-login on the host), so a sign-in or token refresh by one agent
+  # reaches the others. Claude Code may replace the link with a regular file when it
+  # writes: the newer of the two wins, then the link is put back. Remote Control also
+  # needs the account details that the sign-in stores in ~/.claude.json: they are kept
+  # next to the shared credentials and given to homes that have none.
+  share_login() {
+    local cred="$HOME/.claude/.credentials.json" shared=/login/.credentials.json
+    local cfg="$HOME/.claude.json" acct=/login/account.json fresh=0
+    [ -d /login ] || return 0
+    mkdir -p "$HOME/.claude"
+    if [ -f "$cred" ] && [ ! -L "$cred" ]; then
+      if [ ! -s "$shared" ] || [ "$cred" -nt "$shared" ]; then
+        cp -p "$cred" "$shared.tmp.$$" && chmod 600 "$shared.tmp.$$" && mv -f "$shared.tmp.$$" "$shared" && fresh=1
+      fi
+    fi
+    if [ "$(readlink "$cred" 2>/dev/null)" != "$shared" ]; then
+      ln -s "$shared" "$cred.link.$$" && mv -Tf "$cred.link.$$" "$cred"
+    fi
+    if [ -s "$cfg" ] && { [ "$fresh" = 1 ] || [ ! -s "$acct" ]; }; then
+      if (umask 077; jq -e '.oauthAccount // empty' "$cfg" > "$acct.tmp.$$") 2>/dev/null; then
+        mv -f "$acct.tmp.$$" "$acct"
+      else
+        rm -f "$acct.tmp.$$"
+      fi
+    fi
+  }
+  # Only while Claude Code is not running: it rewrites ~/.claude.json all the time.
+  use_account() {
+    local cfg="$HOME/.claude.json" acct=/login/account.json
+    [ -s "$acct" ] || return 0
+    [ -s "$cfg" ] || echo '{}' > "$cfg"
+    jq -e '.oauthAccount' "$cfg" >/dev/null 2>&1 && return 0
+    jq --slurpfile a "$acct" '.oauthAccount = $a[0]' "$cfg" > "$cfg.tmp" && mv -f "$cfg.tmp" "$cfg"
+  }
+  share_login
+  ( while :; do sleep 15; share_login; done ) 2>>"$LOGS/loop.err" &
   while [ "$stopping" = 0 ]; do
+    share_login; use_account
     if ! claude auth status >/dev/null 2>&1; then
       state needs-login "run ./lab chat-login $PROJECT"; nap 20; continue
     fi

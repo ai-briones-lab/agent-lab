@@ -21,7 +21,7 @@ cat > "$T/docker" <<'STUB'
 echo "$*" >> "$CALLS"
 case "$1" in
   run) touch "$CALLS.created" ;;
-  inspect) [ "$2" = -f ] && { [ -e "$CALLS.created" ] && echo running || exit 1; } ;;
+  inspect) [ "$2" = -f ] && { [ -e "$CALLS.created" ] || exit 1; case "$3" in *Mounts*) echo /login ;; *) echo running ;; esac; } ;;
 esac
 exit 0
 STUB
@@ -44,11 +44,51 @@ run="$(grep '^run ' "$CALLS")"
 [ "$(stat -c %a "$P/chat-home")" = 700 ] || fail "the login directory must be private"
 ok "starts one chat container with a private, persistent home"
 
-[[ "$run" != *"--env-file"* && "$run" != *"secrets"* ]] || fail "worker secrets reached the chat container: $run"
+[[ "$run" != *"--env-file"* && "$run" != *"worker.env"* && "$run" != *"secrets:"* && "$run" != *"secrets/:"* ]] \
+  || fail "worker secrets reached the chat container: $run"
 ok "keeps the worker secrets out of the chat container"
 
 [[ "$out" == *"chat-login demo"* ]] || fail "no hint to sign in: $out"
 ok "tells the human to sign in the first time"
+
+L="$T/lab/secrets/chat-login"
+[[ "$run" == *"$L:/login"* ]] || fail "the shared login directory is not mounted"
+[ "$(stat -c %a "$L")" = 700 ] || fail "the shared login directory must be private"
+echo '{"fake":"login"}' > "$L/.credentials.json"
+rm -f "$CALLS" "$CALLS.created"
+out2="$(lab chat other 2>&1)" || fail "lab chat failed for a second project: $out2"
+[[ "$out2" != *"chat-login"* && "$out2" == *'open the "other" session'* ]] || fail "a second project asked for a sign-in again: $out2"
+[[ "$(grep '^run ' "$CALLS")" == *"$L:/login"* ]] || fail "the second project does not get the shared login"
+ok "a second project reuses the shared login without a new sign-in"
+
+# The link logic of worker/loop.sh, run on its own against a fake home.
+H="$T/home"; mkdir -p "$H/.claude" "$T/login"
+share="$(sed -n -e '/^  share_login() {$/,/^  }$/p' -e '/^  use_account() {$/,/^  }$/p' "$SRC/worker/loop.sh" | sed "s|/login|$T/login|g")"
+[[ "$share" == *"share_login()"* && "$share" == *"use_account()"* ]] || fail "share_login or use_account not found in worker/loop.sh"
+eval "$share"
+echo first > "$H/.claude/.credentials.json"
+echo '{"oauthAccount":{"organizationUuid":"org-1"},"other":1}' > "$H/.claude.json"
+HOME="$H" share_login
+[ -L "$H/.claude/.credentials.json" ] && [ "$(cat "$T/login/.credentials.json")" = first ] || fail "a project's login was not moved to the shared one"
+[ "$(stat -c %a "$T/login/.credentials.json")" = 600 ] || fail "the shared login file must be private"
+[ "$(jq -r .organizationUuid "$T/login/account.json")" = org-1 ] || fail "the account details were not shared"
+[ "$(stat -c %a "$T/login/account.json")" = 600 ] || fail "the shared account file must be private"
+H3="$T/home3"; mkdir -p "$H3"; echo '{"keep":true}' > "$H3/.claude.json"
+HOME="$H3" share_login; HOME="$H3" use_account
+[ "$(jq -c '[.keep, .oauthAccount.organizationUuid]' "$H3/.claude.json")" = '[true,"org-1"]' ] || fail "a fresh home did not get the account details"
+rm "$H/.claude/.credentials.json"; echo second > "$H/.claude/.credentials.json"
+touch -d '+2 seconds' "$H/.claude/.credentials.json"
+HOME="$H" share_login
+[ -L "$H/.claude/.credentials.json" ] && [ "$(cat "$H/.claude/.credentials.json")" = second ] || fail "a newer login did not replace the shared one"
+rm "$H/.claude/.credentials.json"; echo stale > "$H/.claude/.credentials.json"
+touch -d '-1 hour' "$H/.claude/.credentials.json"
+HOME="$H" share_login
+[ "$(cat "$H/.claude/.credentials.json")" = second ] || fail "an older login overwrote the shared one"
+H2="$T/home2"; HOME="$H2" share_login
+[ "$(cat "$H2/.claude/.credentials.json")" = second ] || fail "a fresh home does not see the shared login"
+ok "the worker links each home to the shared login, newest sign-in wins"
+
+rm -f "$CALLS" "$CALLS.created"; touch "$CALLS.created"
 
 : > "$CALLS"
 lab chat demo >/dev/null 2>&1 || fail "second lab chat failed"
@@ -60,4 +100,4 @@ lab chat demo --model opus >/dev/null 2>&1 || fail "--model refused"
 grep -q '^CHAT_MODEL=opus' "$P/project.env" || fail "--model not recorded"
 ok "validates and records --model"
 
-echo "PASS $passed/6"
+echo "PASS $passed/8"

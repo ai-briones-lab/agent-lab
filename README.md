@@ -90,6 +90,7 @@ agent-lab/
   drafts/                       specs the control room writes before launching
   secrets/worker.env            worker credential (chmod 600)
   secrets/github.env            optional GitHub token for ./lab publish (chmod 600)
+  secrets/chat-login/           claude.ai login shared by all chat agents (./lab chat-login, once)
   projects/<name>/
     upstream.git                the shared repo: the real project
     view/                       a clone for you to read; ./lab steer pushes from here

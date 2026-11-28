@@ -28,6 +28,7 @@ DOCKER="${LAB_DOCKER:-docker}"   # override only for testing
 CURL="${LAB_CURL:-curl}"         # override only for testing
 PROJECTS="$LAB_ROOT/projects"
 SECRETS="$LAB_ROOT/secrets/worker.env"
+CHAT_LOGIN="$LAB_ROOT/secrets/chat-login"   # the chat agents' shared claude.ai login
 GH_SECRETS="$LAB_ROOT/secrets/github.env"
 STAT=(python3 "$LAB_ROOT/labstat.py")
 HUMAN=(-c user.name=human -c user.email=human@lab.local)
@@ -360,13 +361,23 @@ cmd_publish() {
 chat_running() { [ "$("$DOCKER" inspect -f '{{.State.Status}}' "$(cname "$1" chat)" 2>/dev/null)" = running ]; }
 
 # The chat agent: one container running Remote Control in the project's repo, so the
-# human talks to it from the Claude app. Its claude.ai login lives in chat-home/.
+# human talks to it from the Claude app. Its home is the project's chat-home/. Its
+# claude.ai login is shared by all chat agents: it lives in secrets/chat-login/, so the
+# human signs in once and not once per project (worker/loop.sh links it into the home).
+chat_signed_in() { [ -s "$CHAT_LOGIN/.credentials.json" ] || [ -f "$(pdir "$1")/chat-home/.claude/.credentials.json" ]; }
+
 start_chat() { # start_chat <name> <model>
   local name="$1" model="$2" p c st; p="$(pdir "$name")"; c="$(cname "$name" chat)"
   st="$("$DOCKER" inspect -f '{{.State.Status}}' "$c" 2>/dev/null || true)"
+  # A container created before the login was shared has no /login mount: replace it.
+  if [ -n "$st" ] && ! "$DOCKER" inspect -f '{{range .Mounts}}{{println .Destination}}{{end}}' "$c" 2>/dev/null | grep -qx /login; then
+    "$DOCKER" stop -t 30 "$c" >/dev/null 2>&1 || true
+    "$DOCKER" rm "$c" >/dev/null 2>&1 || true
+    st=""
+  fi
   if [ "$st" = running ]; then say "chat agent already running"; return 0; fi
   if [ -n "$st" ]; then "$DOCKER" start "$c" >/dev/null; say "restarted the chat agent"; return 0; fi
-  mkdir -p "$p/logs/chat" "$p/chat-home"; chmod 700 "$p/chat-home"
+  mkdir -p "$p/logs/chat" "$p/chat-home" "$CHAT_LOGIN"; chmod 700 "$p/chat-home" "$CHAT_LOGIN"
   upstream_mounts "$p"
   "$DOCKER" run -d -t --init --name "$c" \
     --restart unless-stopped --stop-timeout 30 \
@@ -378,6 +389,7 @@ start_chat() { # start_chat <name> <model>
     -v "$p/logs/chat:/logs" \
     -v "$p/control:/control:ro" \
     -v "$p/chat-home:/home/chat" \
+    -v "$CHAT_LOGIN:/login" \
     "$LAB_IMAGE" >/dev/null
   say "started the chat agent ($model)"
 }
@@ -406,7 +418,7 @@ cmd_chat() {
   fi
   set_env "$p" CHAT_MODEL "$model"
   start_chat "$name" "$model"
-  if [ -f "$p/chat-home/.claude/.credentials.json" ]; then
+  if chat_signed_in "$name"; then
     say "open the \"$name\" session in the Claude app (Code tab)"
   else
     say "first time: sign it in with ./lab chat-login $name"
