@@ -772,13 +772,25 @@ def messages_card(p):
     return f"<section class=card><h3>Your messages</h3>{rows}</section>"
 
 
+def resources_card(p):
+    tools, files = p.get("tools") or [], p.get("files") or []
+    if not tools and not files:
+        return ""
+    rows = ""
+    if tools:
+        rows += "<div class=msg><b>Extra tools</b> " + ", ".join(e(t) for t in tools) + "</div>"
+    if files:
+        rows += "<div class=msg><b>Files in /files</b> " + ", ".join(e(f) for f in files) + "</div>"
+    return f"<section class=card><h3>Tools and files</h3>{rows}</section>"
+
+
 def html_project(p, now):
     notes = [(lvl, e(text)) for lvl, text in attention(p, now)]
     name = e(p["name"])
     tail = (f"<section class=card><h3>NOTES.md</h3><details id='d-{name}-notes'><summary>Show the last lines</summary>"
             f"<pre>{e(p['notes_tail'])}</pre></details></section>" if p["notes_tail"] else "")
     body = (alerts_card(notes) + "<div class='grid cols'><div class=stack>" + hero(p, now) + burnup(p, now)
-            + timeline(p, now) + tasks_card(p) + "</div><div class=stack>" + agents_card(p, now) + messages_card(p)
+            + timeline(p, now) + tasks_card(p) + "</div><div class=stack>" + agents_card(p, now) + resources_card(p) + messages_card(p)
             + commits_card(p, now) + tail + "</div></div>")
     crumbs = f"<a href='/'><span class=logo></span>Agent Lab</a><span class=sep>/</span>{name}"
     return page(f"{p['name']} · Agent Lab", crumbs, body, 20, notes)

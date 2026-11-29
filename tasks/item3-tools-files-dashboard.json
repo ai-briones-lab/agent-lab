@@ -1,1 +1,12 @@
-{"id": "item3-tools-files-dashboard", "title": "Item 3b: dashboard shows each project's extra tools and /files contents (no CSS/theme edits)", "priority": 3, "verify": ["tests/toolsfiles.sh passes (stub-based, fails without the change)", "./test.sh shows no new failures", "Dashboard HTML from fixtures contains them"], "status": "todo", "notes": ""}
+{
+  "id": "item3-tools-files-dashboard",
+  "title": "Item 3b: dashboard shows each project's extra tools and /files contents (no CSS/theme edits)",
+  "priority": 3,
+  "verify": [
+    "tests/toolsfiles.sh passes (stub-based, fails without the change)",
+    "./test.sh shows no new failures",
+    "Dashboard HTML from fixtures contains them"
+  ],
+  "status": "done",
+  "notes": ""
+}
