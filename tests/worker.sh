@@ -192,6 +192,15 @@ Claude-Session: https://claude.ai/code/session_x"
   LAB_GIT_COAUTHOR="Ana Example <1+ana@users.noreply.example.invalid>" MODEL=opus commit_hook "$T/fresh"
   echo 7 > g; git commit -q -am "Body kept" -m "Generated with [Claude Code] is a phrase this line only quotes." -m "Co-Authored-By: Claude <noreply@anthropic.com>"
   [[ "$(msg .)" == *"only quotes."*"Assisted-by: Claude (opus)"* ]] || fail "a body line was removed, or a line naming no model hides the container's model: $(msg .)"
+  echo 6 > g; git commit -q -am "A rule in the body" -m "Before the rule
+---
+After it." -m "Assisted-by: is how such a line starts, says this sentence." -m "The body ends here."
+  [ "$(git log -1 --format='%(trailers:only,unfold)' | grep -c -e '^Assisted-by: Claude (opus)$' -e '^Co-authored-by: Ana Example')" = 2 ] && [[ "$(msg .)" == *$'After it.\n\nAssisted-by: is how'*$'ends here.\n\nAssisted-by: Claude (opus)\n'* ]] \
+    || fail "a --- line or a sentence about the line kept the lines from the end of the message: $(msg .)"
+  git config core.commentChar ';'; echo 5 > g; before="$(git rev-parse HEAD)"
+  GIT_EDITOR=true git commit -q -a -v >/dev/null 2>&1 || true
+  [ "$(git rev-parse HEAD)" = "$before" ] || fail "with another comment character an empty message went through"
+  git config --unset core.commentChar; git checkout -q g
   git -C "$T/kept" config core.hooksPath .husky; commit_hook "$T/kept" 2>"$T/hook.err"; git -C "$T/kept" config --unset core.hooksPath
   grep -q 'sets core.hooksPath' "$T/hook.err" || fail "a clone whose own hooks path keeps the lab's hook out is not reported"
   LAB_GIT_COAUTHOR= MODEL=opus commit_hook "$T/kept"      # the next start, without a co-author

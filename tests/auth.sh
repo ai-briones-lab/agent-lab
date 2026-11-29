@@ -133,7 +133,7 @@ assert [a["auth"] for a in p["agents"]] == ["api", "api"], p["agents"]
   git -C "$T/lab" init -q; git -C "$T/lab" commit -q --allow-empty -m "installed version"
   out="$(lab status 2>&1)"
   [[ "$out" == *"2 agents started before the last upgrade"*"./lab stop demo and ./lab start demo"* ]] || fail "status does not name agents created by an earlier version: $out"
-  out="$(STUB_VERSION="$(git -C "$T/lab" rev-parse --short HEAD)" lab status 2>&1)"
+  out="$(STUB_VERSION="$(git -C "$T/lab" rev-parse --short=12 HEAD)" lab status 2>&1)"
   [[ "$out" != *"before the last upgrade"* ]] || fail "agents created by the installed version are marked as old: $out"
   rm -rf "$T/lab/.git"
   ok "status names the agents that were started before the last upgrade"

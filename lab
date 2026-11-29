@@ -58,7 +58,7 @@ human_msg() { printf '%s\n' "$1"; [ -z "$LAB_GIT_COAUTHOR" ] || printf '\nCo-aut
 die() { echo "lab: $*" >&2; exit 1; }
 # The installed lab's commit, marked on each container it creates: status tells from it
 # which agents were started before the last upgrade.
-lab_version() { git -C "$LAB_ROOT" rev-parse --short HEAD 2>/dev/null || true; }
+lab_version() { git -C "$LAB_ROOT" rev-parse --short=12 HEAD 2>/dev/null || true; }
 say() { echo "lab: $*"; }
 
 usage() {
@@ -76,6 +76,7 @@ Projects
                                     image; a change recreates its worker containers
   lab files <name>                  where to put documents for the agents that are not in git, and
                                     which ones are there (the agents read them in /files)
+  lab source <name> [address]       show, or record, the repository a project was copied from
   lab publish <name> [--public]     push the project to GitHub (private unless --public), see lab.conf
                                     --create: for a copy of another repository, make the new one
   lab rm <name> --yes               delete a project and all its history
@@ -172,20 +173,48 @@ auth_run_env() { # auth_run_env <mode>: write the env file for new containers, w
 container_auth() { "$DOCKER" inspect -f '{{index .Config.Labels "lab.auth"}}' "$1" 2>/dev/null || true; }
 
 # Where a project was copied from ("--from"), kept so that publish can tell a way back from
-# a new repository. project.env is read as shell: only a plain address is kept, and never
-# one that carries a password.
+# a new repository, and a copy from a project of the lab's own. project.env is read as
+# shell, and publish prints the address: what stands before an "@" in a URL (a user, a
+# token, a password) is dropped, and an address that is not plain is kept as "unknown".
 record_source() { # record_source <project dir> <url or path>
-  [[ "$2" =~ ^[A-Za-z0-9@:/._~+-]+$ ]] && [[ ! "$2" =~ ://[^/@]*:[^/@]*@ ]] || return 0
-  set_env "$1" SOURCE "$2"
+  local u="$2"
+  [[ "$u" != *://*@* ]] || u="${u%%://*}://${u#*@}"
+  [[ "$u" =~ ^[A-Za-z0-9@:/._+-]+$ ]] || u=unknown
+  set_env "$1" SOURCE "$u"
 }
-# source_repo <address>: "owner/name" when the address is a repository on the lab's GitHub.
+project_source() { sed -n 's/^SOURCE=//p' "$(pdir "$1")/project.env" 2>/dev/null | tail -n 1 | tr -d "\"'"; }
+# source_repo <address>: "owner/name" in lower case when the address is a repository on the
+# lab's GitHub (LAB_GITHUB_URL), and nothing for any other address.
 source_repo() {
-  local u="${1%/}"; u="${u%.git}"
+  local u base host
+  u="$(printf '%s' "${1%/}" | tr '[:upper:]' '[:lower:]')"; u="${u%.git}"
+  base="$(printf '%s' "${LAB_GITHUB_URL%/}" | tr '[:upper:]' '[:lower:]')"
+  host="${base#*://}"; host="${host%%/*}"
   case "$u" in
-    "$LAB_GITHUB_URL"/*) echo "${u#"$LAB_GITHUB_URL"/}" ;;
-    *github.com[:/]*) echo "${u##*github.com[:/]}" ;;
+    "$base"/*) u="${u#"$base"/}" ;;
+    "git@$host:"*) u="${u#"git@$host:"}" ;;
+    "ssh://git@$host/"*) u="${u#"ssh://git@$host/"}" ;;
+    "ssh://$host/"*) u="${u#"ssh://$host/"}" ;;
+    *) return 0 ;;
+  esac
+  [[ "$u" =~ ^[^/:]+/[^/:]+$ ]] && echo "$u"
+  return 0
+}
+cmd_source() {
+  local name="${1:-}"; [ -n "$name" ] && [ $# -le 2 ] || die "usage: lab source <name> [address]"
+  need_project "$name"
+  if [ $# -eq 2 ]; then
+    [[ "$2" != -* ]] || die "usage: lab source <name> [address]"
+    record_source "$(pdir "$name")" "$2"
+  fi
+  local src; src="$(project_source "$name")"
+  case "$src" in
+    "") say "$name has no source recorded: publishing treats it as a project of the lab's own (a new repository if none exists, the lab's license if it has none). If it was copied from a repository, record that: ./lab source $name <address>" ;;
+    unknown) say "$name is a copy of a repository whose address was not kept: publishing creates no repository for it unasked and adds no license" ;;
+    *) say "$name was copied from $src: publishing creates no other repository for it unasked and adds no license" ;;
   esac
 }
+
 set_env() { # set_env <project dir> <key> <value>
   local f="$1/project.env"
   { grep -v "^$2=" "$f" 2>/dev/null || true; echo "$2=$3"; } > "$f.tmp"
@@ -550,14 +579,14 @@ cmd_publish() {
   [ -n "$GITHUB_TOKEN" ] || die "no GITHUB_TOKEN=... line in secrets/github.env"
 
   local repo="$LAB_GITHUB_OWNER/$name" code src
-  src="$(sed -n 's/^SOURCE=//p' "$(pdir "$name")/project.env" 2>/dev/null | tail -n 1)"
+  src="$(project_source "$name")"
   code="$(gh_api GET "/repos/$repo")" || die "couldn't reach GitHub"
   case "$code" in
     200) say "$repo exists on GitHub; its visibility is left as it is" ;;
     404)
       # A copy of someone's repository must not become a new repository unasked.
-      if [ -n "$src" ] && [ "$create" = 0 ] && [ "$(source_repo "$src" | tr '[:upper:]' '[:lower:]')" != "$(echo "$repo" | tr '[:upper:]' '[:lower:]')" ]; then
-        die "$name was copied from $src, and publishing does not go back there: it would create the new repository $repo. If that is what you want, run: ./lab publish $name --create (with --public for a public one). Publishing goes back to the source only when the project is named like that repository and LAB_GITHUB_OWNER is its owner."
+      if [ -n "$src" ] && [ "$create" = 0 ] && [ "$(source_repo "$src")" != "$(echo "$repo" | tr '[:upper:]' '[:lower:]')" ]; then
+        die "$name was copied from another repository ($src), and publishing does not go back there: it would create the new repository $repo. If that is what you want, run: ./lab publish $name --create (with --public for a public one). Publishing goes back to the source only when the project is named like that repository and LAB_GITHUB_OWNER is its owner."
       fi
       local body="{\"name\":\"$name\",\"private\":$private}"
       code="$(gh_api POST "/orgs/$LAB_GITHUB_OWNER/repos" "$body")" || die "couldn't reach GitHub"
@@ -872,14 +901,24 @@ cmd_chat_stop() {
   local c st left; c="$(cname "$name" chat)"
   st="$("$DOCKER" inspect -f '{{.State.Status}}' "$c" 2>/dev/null || true)"
   if [ -z "$st" ]; then say "$name has no chat agent running"; return 0; fi
-  # The clone goes with the container: say what would be lost, as far as it can be seen.
-  if [ "$st" = running ] && [ "$force" = 0 ]; then
-    left="$("$DOCKER" exec "$c" sh -c 'cd /work/repo 2>/dev/null || exit 0
-      git status --porcelain 2>/dev/null | head -n 5 | sed "s/^/changed, not committed: /"
-      git log --oneline --branches --not --remotes 2>/dev/null | head -n 5 | sed "s/^/committed, not pushed: /"' 2>/dev/null || true)"
+  # The clone goes with the container: say what would be lost. When that cannot be seen
+  # (the container is not running, or does not answer), nothing is assumed to be safe.
+  if [ "$force" = 0 ]; then
+    local how="Have the agent commit and push it first (./lab ask $name \"commit your work and push it to main; say what cannot go there\"), or throw it away with: ./lab chat-stop $name --force"
+    [ "$st" = running ] || die "the chat container of $name is $st, so its clone cannot be checked for work that is not pushed. If nothing in it matters: ./lab chat-stop $name --force"
+    left="$(timeout 30 "$DOCKER" exec "$c" sh -c 'cd /work/repo 2>/dev/null || { echo lab-checked; exit 0; }
+      git worktree list --porcelain 2>/dev/null | sed -n "s/^worktree //p" | while IFS= read -r w; do
+        git -C "$w" status --porcelain 2>/dev/null | head -n 5 | sed "s|^|changed, not committed, in $w: |"
+        git -C "$w" log --oneline HEAD --not --remotes 2>/dev/null | head -n 5 | sed "s/^/committed, not pushed: /"
+      done
+      git log --oneline --branches --not --remotes 2>/dev/null | head -n 5 | sed "s/^/committed, not pushed: /"
+      git stash list 2>/dev/null | head -n 3 | sed "s/^/stashed: /"
+      echo lab-checked' 2>/dev/null || true)"
+    [[ "$left" == *lab-checked ]] || die "couldn't look into the clone of $name's chat agent for work that is not pushed (the container did not answer). If nothing in it matters: ./lab chat-stop $name --force"
+    left="$(printf '%s\n' "$left" | grep -v '^lab-checked$' | awk '!seen[$0]++' || true)"
     if [ -n "$left" ]; then
       echo "$left" | cut -c1-160 | sed 's/^/  /' >&2
-      die "the chat agent of $name has work that is not pushed, and it would be lost. Have it commit and push first (./lab ask $name \"commit and push your work\"), or run: ./lab chat-stop $name --force"
+      die "the chat agent of $name has work that is not pushed, and it would be lost. $how"
     fi
   fi
   "$DOCKER" stop -t 30 "$c" >/dev/null 2>&1 || true
@@ -1299,6 +1338,7 @@ case "$cmd" in
   chat-login) cmd_chat_login "$@" ;;
   rm) cmd_rm "$@" ;;
   publish) cmd_publish "$@" ;;
+  source) cmd_source "$@" ;;
   list) cmd_list ;;
   status) exec "${STAT[@]}" status "$@" ;;
   logs) exec "${STAT[@]}" logs "$@" ;;

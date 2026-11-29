@@ -146,14 +146,35 @@ ok "publishes into a repository that already existed, and refuses when it holds 
 new_project copied
 echo "SOURCE=$FAKE/someone/original.git" >> "$T/lab/projects/copied/project.env"
 if out="$(lab publish copied 2>&1)"; then fail "a copy of another repository became a new repository unasked: $out"; fi
-[[ "$out" == *"copied from $FAKE/someone/original.git"*"./lab publish copied --create"* ]] && [ ! -e "$FAKE/acme/copied.body" ] \
+[[ "$out" == *"copied from another repository ($FAKE/someone/original.git)"*"./lab publish copied --create"* ]] && [ ! -e "$FAKE/acme/copied.body" ] \
   || fail "the refusal does not name the source and the way on, or the repository was created: $out"
 out="$(lab publish copied --create 2>&1)" || fail "publish --create failed: $out"
 grep -q '"private":true' "$FAKE/acme/copied.body" || fail "--create did not create a private repository"
 git -C "$FAKE/acme/copied.git" cat-file -e main:LICENSE 2>/dev/null && fail "the lab's license was added to a copied project"
+# Back to where it came from: the repository is there, under the lab's owner and the project's name.
 new_project back
-echo "SOURCE=$FAKE/Acme/Back.git/" >> "$T/lab/projects/back/project.env"
-out="$(lab publish back 2>&1)" || fail "publishing back to where the copy came from needs no --create: $out"
+mkdir -p "$FAKE/acme"; git clone -q --bare "$T/lab/projects/back/upstream.git" "$FAKE/acme/back.git"
+echo "SOURCE=\"$FAKE/Acme/Back.git/\"" >> "$T/lab/projects/back/project.env"
+echo more > "$T/seed-back/more.txt"; "${G[@]}" -C "$T/seed-back" add -A; "${G[@]}" -C "$T/seed-back" commit -q -m more; "${G[@]}" -C "$T/seed-back" push -q origin HEAD:main
+out="$(lab publish back 2>&1)" || fail "publishing back to where the copy came from failed: $out"
+[ "$(git -C "$FAKE/acme/back.git" log -1 --format=%s main)" = more ] || fail "the new commit did not go back to the source, or a license was put on top: $(git -C "$FAKE/acme/back.git" log --format=%s main)"
+# An address that is not plain is not kept, but the project stays a copy; a token is never kept.
+cp -r "$SRC/templates" "$T/lab/"; mkdir "$T/with space"; "${G[@]}" clone -q "$T/lab/projects/back/upstream.git" "$T/with space/repo" 2>/dev/null
+out="$(LAB_DOCKER=/bin/true lab new spaced --spec "$T/lab/LICENSE" --from "$T/with space/repo" --no-start 2>&1)" || fail "lab new --from a path with a space failed: $out"
+grep -qx 'SOURCE=unknown' "$T/lab/projects/spaced/project.env" || fail "a copy whose address cannot be kept is no longer known as a copy: $(cat "$T/lab/projects/spaced/project.env")"
+if out="$(lab publish spaced 2>&1)"; then fail "a copy with an unknown source became a new repository unasked: $out"; fi
+[[ "$(lab source spaced 2>&1)" == *"address was not kept"* ]] || fail "lab source does not say what is known about a copy"
+[[ "$(lab source demo 2>&1)" == *"no source recorded"*"./lab source demo <address>"* ]] || fail "lab source does not say how to record a source"
+lab source demo "https://ghp_SECRETTOKEN@github.com/Someone/Thing.git" >/dev/null 2>&1 || fail "lab source refused an address"
+grep -qx 'SOURCE=https://github.com/Someone/Thing.git' "$T/lab/projects/demo/project.env" || fail "a token in an address was kept, or the address lost: $(grep SOURCE "$T/lab/projects/demo/project.env")"
+lab source demo 'https://user:pa$$@github.com/a/b' >/dev/null 2>&1; ! grep -q 'pa\$' "$T/lab/projects/demo/project.env" || fail "a password was kept"
+sed -i '/^SOURCE=/d' "$T/lab/projects/demo/project.env"
+# Only an address on the lab's GitHub is a way back.
+fn="$(sed -n '/^source_repo() {$/,/^}$/p' "$SRC/lab")"; [ -n "$fn" ] || fail "source_repo not found in lab"; eval "$fn"
+src_is() { [ "$(LAB_GITHUB_URL="${3:-https://github.com}" source_repo "$1")" = "$2" ] || fail "source_repo $1 gave '$(LAB_GITHUB_URL="${3:-https://github.com}" source_repo "$1")', not '$2'"; }
+src_is https://github.com/Owner/Repo.git owner/repo; src_is git@github.com:o/r.git o/r; src_is ssh://git@github.com/o/r/ o/r; src_is https://GitHub.com/O/R o/r
+src_is https://notgithub.com/o/r ""; src_is https://gitlab.com/g/github.com/o/r ""; src_is /srv/mirror/github.com/o/r ""; src_is https://github.com/o/r/tree/main ""
+src_is https://github.com/o/r "" https://ghe.example.com; src_is git@ghe.example.com:o/r.git o/r https://ghe.example.com
 ok "a copied project gets no new repository unasked and no license from the lab"
 
 # With a co-author set, the lab's own commits name them, and publishing says how many

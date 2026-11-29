@@ -221,7 +221,7 @@ def lab_version():
     lab is not a git checkout)."""
     global _lab_version
     if _lab_version is None:
-        rc, out = run(["git", "-C", str(LAB_ROOT), "rev-parse", "--short", "HEAD"])
+        rc, out = run(["git", "-C", str(LAB_ROOT), "rev-parse", "--short=12", "HEAD"])
         _lab_version = out.strip() if rc == 0 else ""
     return _lab_version
 

@@ -61,16 +61,18 @@ commit_hook() {
 f="$1"
 [ -f "$f" ] || exit 0
 # An empty message (comments and the diff of "commit -v" set aside): git refuses it, so must we.
-[ -n "$(sed '/^# -\{24\} >8 -\{24\}$/,$d' "$f" | git stripspace --strip-comments)" ] || exit 0
+c="$(git config core.commentChar)"; [ "${#c}" = 1 ] || c='#'
+[ -n "$(awk -v s="$c ------------------------ >8 ------------------------" '$0 == s { exit } { print }' "$f" | git stripspace --strip-comments)" ] || exit 0
 claude='^[Cc][Oo]-[Aa]uthored-[Bb]y: *Claude.*<noreply@anthropic\.com> *$'
 model="$(sed -n "/$claude/{s/^[^:]*: *//;s/ *<.*//;p;q}" "$f")"
 [ "$model" != Claude ] || model=""
 sed -i -e "/$claude/d" -e '/^Claude-Session: /d' -e '/^[^[:alnum:]]*Generated with \[Claude Code\]([^)]*) *$/d' "$f"
 [ -z "$(tail -c 1 "$f")" ] || echo >> "$f"   # a merge message ends without a newline: the lines would join its subject
+# --no-divider: a "---" line in the body is text here, not the start of a patch.
 t=()
-grep -qi '^Assisted-by: ' "$f" || t+=(--trailer "Assisted-by: ${model:-$fallback}")
+git interpret-trailers --parse --no-divider "$f" | grep -qi '^Assisted-by:' || t+=(--trailer "Assisted-by: ${model:-$fallback}")
 [ -z "$coauthor" ] || t+=(--trailer "Co-authored-by: $coauthor")
-[ "${#t[@]}" -eq 0 ] || git interpret-trailers --in-place --if-exists addIfDifferent "${t[@]}" "$f"
+[ "${#t[@]}" -eq 0 ] || git interpret-trailers --in-place --no-divider --if-exists addIfDifferent "${t[@]}" "$f"
 exit 0
 EOF
   } > "$d/commit-msg.tmp" && chmod 755 "$d/commit-msg.tmp" && mv -f "$d/commit-msg.tmp" "$d/commit-msg" || return 1
@@ -292,7 +294,7 @@ if [ "${MODE:-}" = chat ]; then
 You run in a container on the human's lab server. The human talks to you from the Claude app. The lab's control room, another Claude session on that server, runs the \`./lab\` commands for the human and may hand you a message with \`./lab ask\`. You cannot run \`./lab\`: when something below needs it, ask the human to tell the control room.
 
 ### What lasts and what does not
-- \`/work/repo\`: your clone and working tree. It lives in the container: a restart keeps it, but it is gone when the container is recreated (\`./lab chat-stop\`, new tools, a new worker image). The same holds for \`/tmp\` and for whatever you install. What is not pushed is lost then.
+- \`/work/repo\`: your clone and working tree. It lives in the container: a restart keeps it, but it is gone when the container is recreated (\`./lab chat-stop\`, new tools, a new worker image). \`./lab chat-stop\` looks first: it stops when a tree, a branch or a stash here holds work that is not on origin, until the human has it thrown away. The same holds for \`/tmp\` and for whatever you install. What is not pushed is lost then.
 - \`origin\` = \`/upstream\`: the project's repository, \`projects/$PROJECT/upstream.git\` on the server. It is outside the container and stays. It is your only remote.
 - \`/home/chat\`: your home (memory, settings, the login). It is on the server and stays, but it is not versioned, and it is deleted with the project.
 $( [ ! -d "${FILES:-/files}" ] || echo "- \`${FILES:-/files}\`: documents the human gives this project without putting them in git (read-only, filled on the server, see \`./lab files\`). Look there when they mention a document." )
