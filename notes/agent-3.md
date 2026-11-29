@@ -1,0 +1,1 @@
+- 2026-11-29 22:11 UTC tester: wrote real tests/toolsfiles.sh (item 3: status+dashboard show tools and /files contents, against fixtures). Fails now: status lacks the /files listing (tools already shown in status; dashboard unchecked). Builders: make it pass; keep file names visible under each project in status.
