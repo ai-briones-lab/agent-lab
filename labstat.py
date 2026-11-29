@@ -213,6 +213,21 @@ def docker_agents(name):
     return agents
 
 
+def idle_containers():
+    """Worker containers that are not running (left by finished or stopped projects): list of
+    (name, project, state, status). A chat agent's container is never idle: it holds its work."""
+    rc, out = run([DOCKER, "ps", "-a", "--filter", "label=lab.project", "--format",
+                   '{{.Names}}\t{{.Label "lab.project"}}\t{{.Label "lab.agent"}}\t{{.State}}\t{{.Status}}'])
+    if rc != 0:
+        return []
+    found = []
+    for line in out.splitlines():
+        p = line.split("\t")
+        if len(p) >= 5 and p[2].isdigit() and p[3] != "running":
+            found.append((p[0], p[1], p[3], p[4]))
+    return found
+
+
 _lab_version = None
 
 
@@ -765,7 +780,15 @@ def cmd_status(args):
         projects = [project_info(pdir, now)]
     else:
         projects = [project_info(d, now) for d in project_dirs()]
-    print(json.dumps(projects, indent=1) if args.json else render_text(projects, now))
+    if args.json:
+        print(json.dumps(projects, indent=1))
+        return
+    text = render_text(projects, now)
+    idle = idle_containers()
+    if idle:
+        text += f"\n\nidle containers ({len(idle)}; ./lab prune removes them):\n" + "\n".join(
+            f"  {n} [{proj}] {status}" for n, proj, _state, status in idle)
+    print(text)
 
 
 def cmd_logs(args):

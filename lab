@@ -71,6 +71,7 @@ Projects
   lab scale <name> <N>              change the number of agents
   lab pause <name> | resume <name>  agents finish their current session, then wait
   lab stop <name>                   stop and remove the agent containers, clear task locks
+  lab prune [--dry-run]             remove stopped worker containers left by finished or stopped projects
   lab tools <name> [list | add <package...> | remove <package...>]
                                     Debian packages this project's agents get on top of the worker
                                     image; a change recreates its worker containers
@@ -394,6 +395,17 @@ cmd_stop() {
   fi
   with_view "$name" "clear task locks after stop" apply_clear_locks
   say "stopped $name"
+}
+
+cmd_prune() { # remove the stopped worker containers that finished or stopped projects left behind
+  local dry=0; [ "${1:-}" != "--dry-run" ] || dry=1
+  local n=0 name proj agent state
+  while IFS=$'\t' read -r name proj agent state _; do
+    [[ "$agent" =~ ^[0-9]+$ && "$state" != running ]] || continue   # never a running one, never a chat agent
+    n=$((n + 1))
+    if [ "$dry" = 1 ]; then say "would remove $name ($proj)"; else "$DOCKER" rm "$name" >/dev/null && say "removed $name ($proj)"; fi
+  done < <("$DOCKER" ps -a --filter label=lab.project --format '{{.Names}}\t{{.Label "lab.project"}}\t{{.Label "lab.agent"}}\t{{.State}}\t{{.Status}}')
+  [ "$n" -gt 0 ] || say "no idle containers"
 }
 
 cmd_pause() {
@@ -1325,6 +1337,7 @@ case "$cmd" in
   start) cmd_start "$@" ;;
   scale) [ $# -eq 2 ] || die "usage: lab scale <name> <N>"; cmd_start "$1" --agents "$2" ;;
   stop) cmd_stop "$@" ;;
+  prune) cmd_prune "$@" ;;
   pause) cmd_pause "$@" ;;
   resume) cmd_resume "$@" ;;
   steer) cmd_steer "$@" ;;
