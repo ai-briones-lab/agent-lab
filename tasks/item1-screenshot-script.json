@@ -1,1 +1,12 @@
-{"id": "item1-screenshot-script", "title": "Item 1: one command renders dashboard from tests/fixtures.py and writes PNGs (main, project view; desktop and 390px; mono light and dark) via chromium. Don't touch theme/CSS in labdash.py", "priority": 2, "verify": ["tests/screenshots.sh passes (stub-based, fails without the change)", "./test.sh shows no new failures", "Run the command, open a PNG"], "status": "todo", "notes": ""}
+{
+  "id": "item1-screenshot-script",
+  "title": "Item 1: one command renders dashboard from tests/fixtures.py and writes PNGs (main, project view; desktop and 390px; mono light and dark) via chromium. Don't touch theme/CSS in labdash.py",
+  "priority": 2,
+  "verify": [
+    "tests/screenshots.sh passes (stub-based, fails without the change)",
+    "./test.sh shows no new failures",
+    "Run the command, open a PNG"
+  ],
+  "status": "done",
+  "notes": "./screenshots.sh [OUTDIR]; tests/screenshots.sh uses a stub chromium. Mono light/dark via --blink-settings=preferredColorScheme (1=light,0=dark); no ?theme= query (it redirects)."
+}
