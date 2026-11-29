@@ -15,6 +15,7 @@ Collected while the lab was set up and its first projects ran. None of it is sch
 - A tester agent ran no session at all in a small two-agent project: check that roles other than builder get work.
 - Containers of finished or stopped projects stay up and idle (worker containers after `DONE.md`, a chat container after its project is stopped). Decide when they are removed, and show them in `./lab status`.
 - The phone app keeps listing sessions that no longer exist and does not say so: the lab should be the place that tells which sessions are really open. `./lab status` now gives the number of open sessions per chat agent, not yet which ones.
+- `./lab new <name> --from projects/<other>/upstream.git` gave an empty copy and still said it had launched, and started agents on it (seen on 2026-11-29, starting `agent-lab-team` from this project). git warned "remote HEAD refers to nonexistent ref": a project's `upstream.git` keeps its `HEAD` parked off `main`, so a clone of it checks out nothing. `--from projects/<other>/view` worked. Two things to fix, in `new` and in `chat`: copy `main` when the source's `HEAD` names no branch (or say which branch is taken), and refuse to go on, starting nothing, when the copy has no commit.
 
 ## Control room permissions
 - When the control room worked on the kit directly, every `git fetch`, `python3` and `docker` call became a phone prompt. With `./lab upgrade` it should never need those: check that its instructions leave no reason to.
