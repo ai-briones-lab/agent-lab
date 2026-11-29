@@ -8,3 +8,4 @@
 - 2026-11-29 22:17 UTC tester: no testing task open; fast run 10/12 (sessions, toolsfiles await builders). No change.
 - 2026-11-29 22:30 UTC tester: no testing task open; full run 20/22 (rotation: surplus image not removed; toolsfiles) await builders. No change.
 - 2026-11-29 22:23 UTC tester: no testing task open; fast 12/12, full: PASS 20/22. No change.
+- 2026-11-29 22:35 UTC tester: all tasks done, full 22/22; wrote DONE.md.
