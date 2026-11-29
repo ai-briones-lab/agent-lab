@@ -125,6 +125,7 @@ Setup
   lab control [--restart]           start the Remote Control "control room" in tmux; --restart closes
                                     every session open with it and starts it afresh
   lab doctor                        check that everything is set up
+  lab screenshots [OUTDIR]          render the dashboard on the test fixtures to PNGs (needs Chromium)
 
 Roles: builder (default), tester, reviewer, docs.
 EOF
@@ -1376,6 +1377,7 @@ case "$cmd" in
   upgrade) cmd_upgrade "$@" ;;
   link) cmd_link "$@" ;;
   control) cmd_control "$@" ;;
+  screenshots) exec "$LAB_ROOT/screenshots.sh" "$@" ;;
   doctor) cmd_doctor ;;
   help | -h | --help) usage ;;
   *) die "unknown command: $cmd (try ./lab help)" ;;
