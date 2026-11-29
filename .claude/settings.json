@@ -12,6 +12,8 @@
     "ask": [
       "Bash(./lab rm *)",
       "Bash(./lab publish *--public*)",
+      "Bash(./lab publish *--create*)",
+      "Bash(./lab chat-stop *--force*)",
       "Bash(./lab upgrade --*)",
       "Bash(./lab auth plan*)",
       "Bash(./lab auth api*)"

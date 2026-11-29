@@ -34,6 +34,9 @@ import json, sys
 s = json.load(open(sys.argv[1]))
 assert "UserPromptExpansion" not in s.get("hooks", {})
 assert s["permissions"]["deny"] and s["permissions"]["ask"] and s["permissions"]["allow"]
+# What throws work away or makes a repository is the human's to approve, on their phone.
+for rule in ("Bash(./lab chat-stop *--force*)", "Bash(./lab publish *--create*)", "Bash(./lab publish *--public*)", "Bash(./lab rm *)"):
+    assert rule in s["permissions"]["ask"], rule
 PY
 ok "no hook blocks the commands, and the permissions are still there"
 
