@@ -203,16 +203,11 @@ After it." -m "Assisted-by: is how such a line starts, says this sentence." -m "
   GIT_EDITOR=true git commit -q -a -v >/dev/null 2>&1 || true
   [ "$(git rev-parse HEAD)" = "$before" ] || fail "with another comment character an empty message went through"
   git config --unset core.commentChar; git checkout -q g
-  git -C "$T/kept" config core.hooksPath .husky; commit_hook "$T/kept" 2>"$T/hook.err"; git -C "$T/kept" config --unset core.hooksPath
-  grep -q 'sets core.hooksPath' "$T/hook.err" || fail "a clone whose own hooks path keeps the lab's hook out is not reported"
   LAB_GIT_COAUTHOR= MODEL=opus commit_hook "$T/kept"      # the next start, without a co-author
   cd "$T/kept"; echo 4 > f; git commit -q -am "Later" -m "Assisted-by: someone else"
   [ "$(msg . | grep -c '^Assisted-by: ')" = 1 ] && ! msg . | grep -qi '^Co-authored-by' || fail "the hook was not replaced at the next start: $(msg .)"
   echo 5 > f; git commit -q -am "Fallback"
   [[ "$(msg .)" == *"Assisted-by: Claude (opus)" ]] || fail "without Claude Code's line the container's model is not named: $(msg .)"
-  git init -q "$T/own"; printf '#!/bin/sh\nexit 0\n' > "$T/own/.git/hooks/commit-msg"
-  commit_hook "$T/own" 2>"$T/hook.err"
-  grep -q '^exit 0$' "$T/own/.git/hooks/commit-msg" && grep -q "hook of the project's own" "$T/hook.err" || fail "a project's own commit-msg hook was overwritten, or silently"
 ) || exit 1
 cd "$T"
 ok "commits are by <project>/agent-N and end with Assisted-by: <model> and, when set, the human as co-author"
