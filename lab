@@ -71,7 +71,7 @@ Projects
   lab scale <name> <N>              change the number of agents
   lab pause <name> | resume <name>  agents finish their current session, then wait
   lab stop <name>                   stop and remove the agent containers, clear task locks
-  lab prune [--dry-run]             remove stopped worker containers left by finished or stopped projects
+  lab prune [--dry-run] [--keep N]  remove stopped worker containers left by finished projects, and old worker images and session logs beyond the N newest (5)
   lab tools <name> [list | add <package...> | remove <package...>]
                                     Debian packages this project's agents get on top of the worker
                                     image; a change recreates its worker containers
@@ -399,8 +399,34 @@ cmd_stop() {
   say "stopped $name"
 }
 
-cmd_prune() { # remove the stopped worker containers that finished or stopped projects left behind
-  local dry=0; [ "${1:-}" != "--dry-run" ] || dry=1
+rotate_old() { # keep the $1 newest worker images and, per agent folder, session logs; remove the rest
+  local keep="$1" dry="$2" tag n=0 f
+  while read -r tag; do
+    case "$tag" in latest|previous|"") continue ;; esac
+    n=$((n + 1)); [ "$n" -gt "$keep" ] || continue
+    if [ "$dry" = 1 ]; then say "would remove image lab-worker:$tag"
+    else "$DOCKER" rmi "lab-worker:$tag" >/dev/null 2>&1 && say "removed image lab-worker:$tag" || true; fi
+  done < <("$DOCKER" images --format '{{.Repository}}:{{.Tag}}' lab-worker 2>/dev/null | sed -n 's/^lab-worker://p')
+  local d
+  for d in "$PROJECTS"/*/logs/*/; do
+    [ -d "$d" ] || continue
+    while IFS= read -r f; do
+      if [ "$dry" = 1 ]; then say "would remove log $f"; else rm -f "$f" "${f%.jsonl}.stderr"; fi
+    done < <(ls -1t "$d"*.jsonl 2>/dev/null | tail -n +$((keep + 1)))
+  done
+}
+
+cmd_prune() { # remove idle worker containers, and worker images and session logs beyond --keep N (default 5)
+  local dry=0 keep=5
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --dry-run) dry=1 ;;
+      --keep) shift; [[ "${1:-}" =~ ^[0-9]+$ ]] || die "usage: lab prune [--dry-run] [--keep N]"; keep="$1" ;;
+      *) die "usage: lab prune [--dry-run] [--keep N]" ;;
+    esac
+    shift
+  done
+  rotate_old "$keep" "$dry"
   local n=0 name proj agent state
   while IFS=$'\t' read -r name proj agent state _; do
     [[ "$agent" =~ ^[0-9]+$ && "$state" != running ]] || continue   # never a running one, never a chat agent
