@@ -57,3 +57,14 @@ Asked by the human on 2026-11-29. Recorded only: nothing is designed or built. T
 - Migration of an existing project: moving the agent files out of a repository that has history, with agents stopped. Whether the old history is left as it is (agent files stay in past commits) or rewritten before the first publish; what happens to a project already published with agent files in it.
 - Backup of the state repository: it is no longer carried by the project's clones or by GitHub. For a chat agent it sits in `chat-home` only, and `./lab rm` deletes it. Decide where a copy goes and when.
 - `--from <repo>`: starting from an existing repository becomes cleaner (nothing of the lab is added to it); check that this holds.
+
+## Commit identity and attribution: a proposal, not built
+Asked on 2026-11-29 after the chat agent of a public project could not tell which identity was meant. Today `worker/loop.sh` sets `agent-N <agent-N@lab.local>` in every container at each start (`agent-0` for a chat agent), the lab's own commits are `human <human@lab.local>`, and `./lab publish` pushes them as they are.
+
+**Proposed.**
+- One setting for the lab, `LAB_GIT_EMAIL` in `lab.conf.local`: the e-mail every agent commits with, for instance the human's GitHub noreply address, so that published commits are tied to their account. Names stay `agent-N`: the worker loop tells task locks apart by the author name (`all_claimed`), and the history keeps saying which agent did what.
+- One setting per project for chat agents, `./lab identity <name> "Name <email>"` kept in `project.env`: for a repository that came with `--from` and whose history carries a person's name. Not for workers, for the reason above.
+- Both reach containers as environment variables at creation, like `LAB_TOOLS`, and the text in `lab_notes` names the identity that is really set.
+- The trailer: Claude Code adds `Co-Authored-By` to commit messages unless told otherwise, which is how a commit that `LAB_UPGRADE_REFUSE` refuses got into the lab's own project. A lab-wide choice, `LAB_GIT_TRAILER=no`, written into the agents' Claude Code settings by the worker loop (the setting's name to be checked against the installed version), would settle it at the source instead of in each agent's instructions.
+
+**To decide first.** Whether agent commits should look like the human's at all, on GitHub: it hides which commits a person wrote. And whether `human@lab.local` for the lab's own commits gets the same e-mail.
