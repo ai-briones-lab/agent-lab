@@ -1,2 +1,3 @@
 - 2026-11-29 22:12 UTC item7: board time from git blame (labstat.py), tests/boardtime.sh. Done.
 - 2026-11-29 22:14 UTC item5: labstat idle_containers + ./lab prune [--dry-run], tests/idle.sh. Chat containers never pruned. Done.
+- 2026-11-29 22:17 UTC item4: session .title files written by chat_new; status lists them; ./lab chat-close <name> <id> (pkill in container). Done.

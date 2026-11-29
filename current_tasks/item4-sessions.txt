@@ -1,1 +1,0 @@
-2 2026-11-29T22:15:48Z make tests/sessions.sh pass: list sessions in status, close one

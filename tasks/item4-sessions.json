@@ -1,1 +1,12 @@
-{"id": "item4-sessions", "title": "Item 4: ./lab status lists each open chat session (incl. --new ones); add a command to close a single one", "priority": 2, "verify": ["tests/sessions.sh passes (stub-based, fails without the change)", "./test.sh shows no new failures", "Close one session, others remain"], "status": "todo", "notes": ""}
+{
+  "id": "item4-sessions",
+  "title": "Item 4: ./lab status lists each open chat session (incl. --new ones); add a command to close a single one",
+  "priority": 2,
+  "verify": [
+    "tests/sessions.sh passes (stub-based, fails without the change)",
+    "./test.sh shows no new failures",
+    "Close one session, others remain"
+  ],
+  "status": "done",
+  "notes": ""
+}
