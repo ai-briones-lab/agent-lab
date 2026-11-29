@@ -1,1 +1,12 @@
-{"id": "item7-board-timestamps", "title": "Item 7: time of a board entry comes from the lab or git, not agent-written text", "priority": 2, "verify": ["tests/boardtime.sh passes (stub-based, fails without the change)", "./test.sh shows no new failures", "Agent-written timestamp is ignored"], "status": "todo", "notes": ""}
+{
+  "id": "item7-board-timestamps",
+  "title": "Item 7: time of a board entry comes from the lab or git, not agent-written text",
+  "priority": 2,
+  "verify": [
+    "tests/boardtime.sh passes (stub-based, fails without the change)",
+    "./test.sh shows no new failures",
+    "Agent-written timestamp is ignored"
+  ],
+  "status": "done",
+  "notes": "labstat.notes_line_times (git blame) feeds human_messages; tests/boardtime.sh"
+}
