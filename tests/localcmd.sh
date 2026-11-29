@@ -9,6 +9,9 @@ set -euo pipefail
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
+# The repositories made here must not take on the caller's git settings (in an agent's
+# container: the lab's commit hook, which would rewrite the messages under test).
+printf '[init]\n\tdefaultBranch = main\n' > "$T/gitconfig"; export GIT_CONFIG_GLOBAL="$T/gitconfig" GIT_CONFIG_NOSYSTEM=1
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 passed=0

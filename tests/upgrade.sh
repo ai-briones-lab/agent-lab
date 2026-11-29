@@ -6,6 +6,9 @@ set -euo pipefail
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
+# The repositories made here must not take on the caller's git settings (in an agent's
+# container: the lab's commit hook, which would rewrite the messages under test).
+printf '[init]\n\tdefaultBranch = main\n' > "$T/gitconfig"; export GIT_CONFIG_GLOBAL="$T/gitconfig" GIT_CONFIG_NOSYSTEM=1
 TOKEN=test-token-123
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -137,6 +140,9 @@ echo 2 > "$T/work/VERSION"
 agent "$(printf 'Bump\n\nCo-Authored-By: Claude <noreply@anthropic.com>')"
 out="$(lab upgrade 2>&1)" && fail "accepted a commit message that LAB_UPGRADE_REFUSE forbids: $out"
 [[ "$out" == *BLOCKED*LAB_UPGRADE_REFUSE* ]] || fail "refused message not explained: $out"
+printf 'LAB_UPGRADE_REFUSE=co-authored-by\nLAB_GIT_COAUTHOR="Ana Example <ana@example.invalid>"\n' >> "$L/lab.conf.local"
+[[ "$(lab upgrade 2>&1)" == *"also matches the line that LAB_GIT_COAUTHOR puts on every commit"* ]] \
+  || fail "a refusal that catches the human's own line on every commit is not pointed out"
 mkdir "$T/work/.lab"; touch "$T/work/.lab/bootstrapped"
 agent "Worker team files"
 out="$(lab upgrade 2>&1)" && fail "accepted a project carrying worker team files: $out"

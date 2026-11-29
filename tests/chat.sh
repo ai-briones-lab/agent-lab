@@ -6,6 +6,9 @@ set -euo pipefail
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
+# The repositories made here must not take on the caller's git settings (in an agent's
+# container: the lab's commit hook, which would rewrite the messages under test).
+printf '[init]\n\tdefaultBranch = main\n' > "$T/gitconfig"; export GIT_CONFIG_GLOBAL="$T/gitconfig" GIT_CONFIG_NOSYSTEM=1
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 passed=0
@@ -137,7 +140,8 @@ told 'git push origin HEAD:main'                     # where to commit
 told 'refuses force-pushes and deletions'
 told 'demo/agent-0 <agent-0@lab.local>'              # the identity is meant
 told "Don't use the human's name or e-mail as the author on your own"
-told 'ends every commit message with `Assisted-by: <model>`, the record of which model did the work.'
+told 'ends the message of every `git commit` and merge with `Assisted-by: <model>`, the record of which model did the work.'
+told 'git commit --amend --no-edit'; told 'core.hooksPath'
 told 'the attribution lines Claude Code asks for'; told '--no-verify'
 told './lab publish demo'                            # GitHub only through the control room
 told 'no GitHub token and no `gh`'

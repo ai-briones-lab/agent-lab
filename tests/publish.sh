@@ -6,6 +6,9 @@ set -euo pipefail
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
+# The repositories made here must not take on the caller's git settings (in an agent's
+# container: the lab's commit hook, which would rewrite the messages under test).
+printf '[init]\n\tdefaultBranch = main\n' > "$T/gitconfig"; export GIT_CONFIG_GLOBAL="$T/gitconfig" GIT_CONFIG_NOSYSTEM=1
 FAKE="$T/github"
 TOKEN=test-token-123
 G=(git -c user.name=t -c user.email=t@example.invalid -c init.defaultBranch=main)
@@ -148,8 +151,8 @@ out="$(lab publish credit 2>&1)" || fail "publish with a co-author failed: $out"
 [[ "$out" == *"note: 1 commit(s) on main lack the line 'Co-authored-by: Ana Example <ana@example.invalid>'"* ]] \
   || fail "publishing does not say that a commit will not count: $out"
 echo 'LAB_GIT_COAUTHOR=nobody' >> "$T/lab/lab.conf"
-if out="$(lab publish credit 2>&1)"; then fail "a co-author without an address was accepted"; fi
-[[ "$out" == *"LAB_GIT_COAUTHOR must look like"* ]] || fail "a malformed co-author is not explained: $out"
+out="$(lab publish credit 2>&1)" || fail "a malformed co-author stopped the lab: $out"
+[[ "$out" == *"LAB_GIT_COAUTHOR is not used"* && "$out" != *"note: "* ]] || fail "a malformed co-author is not set aside with a warning: $out"
 ok "the lab's own commits name the co-author, and publishing counts the commits that don't"
 
 echo "PASS $passed/9"

@@ -6,6 +6,9 @@ set -euo pipefail
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
+# The repositories made here must not take on the caller's git settings (in an agent's
+# container: the lab's commit hook, which would rewrite the messages under test).
+printf '[init]\n\tdefaultBranch = main\n' > "$T/gitconfig"; export GIT_CONFIG_GLOBAL="$T/gitconfig" GIT_CONFIG_NOSYSTEM=1
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 passed=0
@@ -13,7 +16,7 @@ ok() { passed=$((passed + 1)); echo "ok   $*"; }
 
 mkdir -p "$T/lab/secrets"
 cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/templates" "$T/lab/"
-: > "$T/lab/lab.conf"
+echo 'LAB_GIT_COAUTHOR="Ana Example <ana@example.invalid>"' > "$T/lab/lab.conf"
 echo 'ANTHROPIC_API_KEY=test' > "$T/lab/secrets/worker.env"
 # Worker containers exist between "run" and "rm"; a chat container while $CALLS.chat does.
 cat > "$T/docker" <<'STUB'
@@ -59,6 +62,7 @@ ok "add builds a layer on the worker image and keeps the list with the project"
 grep '^run ' "$CALLS" | while read -r line; do [[ "$line" == *" lab-tools-demo:latest" ]] || fail "a recreated worker does not run the project's image: $line"; done
 [ "$(grep -n '^stop ' "$CALLS" | head -n 1 | cut -d: -f1)" -lt "$(grep -n '^run ' "$CALLS" | head -n 1 | cut -d: -f1)" ] || fail "workers were not stopped before being recreated"
 grep '^run ' "$CALLS" | while read -r line; do [[ "$line" == *"-e LAB_TOOLS=ffmpeg graphviz "* ]] || fail "a recreated worker is not told its tools: $line"; done
+grep '^run ' "$CALLS" | while read -r line; do [[ "$line" == *"-e LAB_GIT_COAUTHOR=Ana Example <ana@example.invalid> "* ]] || fail "a worker is not given the human to credit: $line"; done
 [[ "$out" == *"recreating the 2 worker container(s)"* ]] || fail "add does not say that workers are recreated: $out"
 ok "a change recreates the project's worker containers on the new image"
 
@@ -70,6 +74,7 @@ grep -q '^build -t lab-tools-demo:latest -$' "$CALLS" || fail "start does not br
 lab chat demo >/dev/null 2>&1 || fail "lab chat failed"
 [[ "$(grep '^run ' "$CALLS")" == *" lab-tools-demo:latest" ]] || fail "the chat agent does not get the project's tools"
 [[ "$(grep '^run ' "$CALLS")" == *"-e LAB_TOOLS=ffmpeg graphviz "* ]] || fail "the chat agent is not told its tools"
+[[ "$(grep '^run ' "$CALLS")" == *"-e LAB_GIT_COAUTHOR=Ana Example <ana@example.invalid> "* ]] || fail "the chat agent is not given the human to credit"
 ok "the tools survive container recreation, for workers and the chat agent"
 
 out="$(lab status demo 2>&1)" || fail "lab status failed: $out"

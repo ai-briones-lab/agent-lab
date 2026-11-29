@@ -33,8 +33,12 @@ fi
 : "${LAB_UPGRADE_PUSH:=}"
 : "${LAB_UPGRADE_REFUSE:=}"
 : "${LAB_GIT_COAUTHOR:=}"
-[ -z "$LAB_GIT_COAUTHOR" ] || [[ "$LAB_GIT_COAUTHOR" =~ ^[^\<\>]+\ \<[^\<\>\ ]+@[^\<\>\ ]+\>$ ]] \
-  || { echo "lab: LAB_GIT_COAUTHOR must look like: Your Name <address@example.com>" >&2; exit 1; }
+# A malformed value is set aside with a warning and never stops a command: the lab must
+# stay usable (status, stop) while the setting is wrong.
+if [ -n "$LAB_GIT_COAUTHOR" ] && { [[ "$LAB_GIT_COAUTHOR" == *$'\n'* ]] || ! [[ "$LAB_GIT_COAUTHOR" =~ ^[^\<\>]+\ \<[^\<\>\ ]+@[^\<\>\ ]+\>$ ]]; }; then
+  echo 'lab: LAB_GIT_COAUTHOR is not used: it must look like "Your Name <address@example.com>", on one line' >&2
+  LAB_GIT_COAUTHOR=""
+fi
 : "${LAB_UPGRADE_TEST_TIMEOUT:=900}"
 : "${LAB_ASK_TIMEOUT:=30m}"
 : "${LAB_NEW_WAIT:=45}"   # seconds "lab chat --new" waits for the new session's link
@@ -552,7 +556,7 @@ cmd_publish() {
   if [ -n "$LAB_GIT_COAUTHOR" ]; then
     local lacking
     lacking="$(git -C "$(pdir "$name")/view" rev-list --count -i -F --invert-grep --grep="Co-authored-by: $LAB_GIT_COAUTHOR" origin/main)"
-    [ "${lacking:-0}" = 0 ] || say "note: $lacking commit(s) on main lack the line 'Co-authored-by: $LAB_GIT_COAUTHOR': GitHub will not count those for that account"
+    [ "${lacking:-0}" = 0 ] || say "note: $lacking commit(s) on main lack the line 'Co-authored-by: $LAB_GIT_COAUTHOR' (made before the setting, or past the commit hook): GitHub counts those only for their authors"
   fi
   GITHUB_TOKEN="$GITHUB_TOKEN" git -C "$(pdir "$name")/view" \
     -c core.hooksPath=/dev/null -c credential.helper= \
@@ -1001,6 +1005,9 @@ upgrade_blockers() { # prints every reason why CAND can't be installed; fails if
     if [ -n "$out" ]; then
       echo "  BLOCKED  commit messages match LAB_UPGRADE_REFUSE ($LAB_UPGRADE_REFUSE):"
       echo "$out" | sed 's/^/             /'
+      if [ -n "$LAB_GIT_COAUTHOR" ] && echo "Co-authored-by: $LAB_GIT_COAUTHOR" | grep -qiE -- "$LAB_UPGRADE_REFUSE"; then
+        echo "             LAB_UPGRADE_REFUSE also matches the line that LAB_GIT_COAUTHOR puts on every commit: narrow it in lab.conf.local, e.g. to noreply@anthropic.com"
+      fi
       blocked=1
     fi
   fi

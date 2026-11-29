@@ -7,6 +7,9 @@ set -euo pipefail
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
+# The repositories made here must not take on the caller's git settings (in an agent's
+# container: the lab's commit hook, which would rewrite the messages under test).
+printf '[init]\n\tdefaultBranch = main\n' > "$T/gitconfig"; export GIT_CONFIG_GLOBAL="$T/gitconfig" GIT_CONFIG_NOSYSTEM=1
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 passed=0
@@ -132,14 +135,14 @@ facts="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^facts_lines() {$/,/^}$/p' "
 eval "$facts"
 grep -q '^\$(facts_lines)$' "$SRC/worker/loop.sh" || fail "the session header no longer carries the lines about git and tools"
 got="$(AGENT_ID=2 PROJECT=demo LAB_TOOLS="ffmpeg" facts_lines)"
-for want in 'your only remote' 'demo/agent-2 <agent-2@lab.local>' 'ends each commit message with `Assisted-by:` (the model):' '--no-verify' 'refuses force-pushes and branch deletions' 'no GitHub token and no `gh`' \
+for want in 'your only remote' 'demo/agent-2 <agent-2@lab.local>' 'ends each `git commit` with `Assisted-by:` (the model):' '--no-verify' 'git commit --amend --no-edit' 'refuses force-pushes and branch deletions' 'no GitHub token and no `gh`' \
             'Debian packages added for this project: ffmpeg.' 'no Chromium, no Playwright' './lab tools demo add <package>'; do
   [[ "$got" == *"$want"* ]] || fail "a worker session is not told: $want"
 done
 [[ "$(AGENT_ID=2 PROJECT=demo LAB_TOOLS= facts_lines)" == *"added for this project: none."* ]] || fail "a project without tools of its own"
 [[ "$(AGENT_ID=2 PROJECT=demo LAB_GIT_COAUTHOR="Ana Example <ana@example.invalid>" facts_lines)" == *'(the model) and the human as `Co-authored-by:`:'* ]] \
   || fail "a worker session is not told that the human is named as co-author"
-[ "$(printf '%s\n' "$got" | wc -l)" = 2 ] && [ "${#got}" -lt 1800 ] || fail "the lines about git and tools grew: every session pays for them (${#got} characters)"
+[ "$(printf '%s\n' "$got" | wc -l)" = 2 ] && [ "${#got}" -lt 2000 ] || fail "the lines about git and tools grew: every session pays for them (${#got} characters)"
 # The sentence about the image names what worker/Dockerfile installs, and nothing it doesn't.
 for pkg in git jq ripgrep python3-pip python3-venv build-essential curl unzip; do
   grep -Eq "^ +.*\b$pkg\b" "$SRC/worker/Dockerfile" || fail "the agents are told about $pkg, which worker/Dockerfile no longer installs"
@@ -157,7 +160,7 @@ hook="$(sed -n '/^commit_hook() {$/,/^}$/p' "$SRC/worker/loop.sh")"
 [ -n "$hook" ] || fail "commit_hook not found in worker/loop.sh"
 eval "$hook"
 (
-  unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
+  unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_CONFIG_GLOBAL
   export HOME="$T/hookhome" GIT_CONFIG_NOSYSTEM=1; mkdir -p "$HOME"
   git config --global user.name demo/agent-2; git config --global user.email agent-2@lab.local
   git config --global init.defaultBranch main
@@ -177,6 +180,20 @@ Claude-Session: https://claude.ai/code/session_x"
     || fail "a fresh clone has no hook, or a commit without Claude Code's line gets no Assisted-by: $(msg .)"
   git worktree add -q "$T/tree" -b side; cd "$T/tree"; echo 3 > f; git commit -q -am "In a worktree"
   [[ "$(msg .)" == *"Co-authored-by: Ana Example"* ]] || fail "a commit made in a worktree is not credited"
+  [ -e "$T/fresh/.git/info/exclude" ] || [ ! -d /usr/share/git-core/templates ] || fail "a clone lost what git's own template gives it (info/exclude)"
+  cd "$T/fresh"; git merge -q --no-ff --no-edit side      # a merge message comes without a last newline
+  [ "$(git log -1 --format=%s)" = "Merge branch 'side'" ] && [[ "$(msg .)" == *$'\n\nAssisted-by: Claude\nCo-authored-by: Ana Example'* ]] \
+    || fail "the lines were joined to a merge's subject: $(msg .)"
+  echo 9 > f; before="$(git rev-parse HEAD)"
+  GIT_EDITOR=true git commit -q -a -v >/dev/null 2>&1 || true   # an empty message, with the diff below the scissors
+  [ "$(git rev-parse HEAD)" = "$before" ] || fail "a commit with an empty message went through, with the lines as its message"
+  git checkout -q f
+  echo 8 > g; git add g; git commit -q -m "Line without a model" -m "Co-Authored-By: Claude <noreply@anthropic.com>"
+  LAB_GIT_COAUTHOR="Ana Example <1+ana@users.noreply.example.invalid>" MODEL=opus commit_hook "$T/fresh"
+  echo 7 > g; git commit -q -am "Body kept" -m "Generated with [Claude Code] is a phrase this line only quotes." -m "Co-Authored-By: Claude <noreply@anthropic.com>"
+  [[ "$(msg .)" == *"only quotes."*"Assisted-by: Claude (opus)"* ]] || fail "a body line was removed, or a line naming no model hides the container's model: $(msg .)"
+  git -C "$T/kept" config core.hooksPath .husky; commit_hook "$T/kept" 2>"$T/hook.err"; git -C "$T/kept" config --unset core.hooksPath
+  grep -q 'sets core.hooksPath' "$T/hook.err" || fail "a clone whose own hooks path keeps the lab's hook out is not reported"
   LAB_GIT_COAUTHOR= MODEL=opus commit_hook "$T/kept"      # the next start, without a co-author
   cd "$T/kept"; echo 4 > f; git commit -q -am "Later" -m "Assisted-by: someone else"
   [ "$(msg . | grep -c '^Assisted-by: ')" = 1 ] && ! msg . | grep -qi '^Co-authored-by' || fail "the hook was not replaced at the next start: $(msg .)"
