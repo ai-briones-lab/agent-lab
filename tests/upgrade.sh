@@ -47,7 +47,7 @@ git clone -q "$T/github.git" "$T/lab"
 L="$T/lab"
 mkdir -p "$L/secrets"
 (umask 077; echo "GITHUB_TOKEN=$TOKEN" > "$L/secrets/github.env")
-printf 'LAB_UPGRADE_PUSH=origin\nLAB_UPGRADE_REFUSE=co-authored-by\n' > "$L/lab.conf.local"
+printf 'LAB_UPGRADE_PUSH=origin\nLAB_UPGRADE_REFUSE=noreply@anthropic.com\n' > "$L/lab.conf.local"
 lab() { "$L/lab" "$@"; }
 head_of() { git -C "$1" rev-parse "${2:-HEAD}"; }
 
@@ -72,7 +72,8 @@ agent() { # agent <commit message>: commit everything in the work clone and push
 V0="$(head_of "$L")"
 
 echo 1 > "$T/work/VERSION"; echo '# control room, v2' > "$T/work/CLAUDE.md"
-agent "Add a version file"
+# The lines the lab's own hook writes are no reason to refuse: only Claude Code's own line is.
+agent "$(printf 'Add a version file\n\nAssisted-by: Claude Fable 5.2\nCo-authored-by: Ana Example <ana@example.invalid>')"
 V1="$(head_of "$T/work")"
 : > "$CALLS"
 out="$(lab upgrade 2>&1)" || fail "preview failed: $out"
@@ -133,7 +134,7 @@ if lab upgrade --rollback >/dev/null 2>&1; then fail "a second rollback found so
 ok "rollback brings back the earlier version and image, leaves the published history alone"
 
 echo 2 > "$T/work/VERSION"
-agent "$(printf 'Bump\n\nCo-Authored-By: someone <s@example.invalid>')"
+agent "$(printf 'Bump\n\nCo-Authored-By: Claude <noreply@anthropic.com>')"
 out="$(lab upgrade 2>&1)" && fail "accepted a commit message that LAB_UPGRADE_REFUSE forbids: $out"
 [[ "$out" == *BLOCKED*LAB_UPGRADE_REFUSE* ]] || fail "refused message not explained: $out"
 mkdir "$T/work/.lab"; touch "$T/work/.lab/bootstrapped"

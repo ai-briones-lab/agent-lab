@@ -519,7 +519,7 @@ def timeline(p, now):
 
     ticks = {}
     for c in p.get("activity") or []:
-        m = re.fullmatch(r"agent-(\d+)", c["author"])
+        m = re.fullmatch(r"(?:.*/)?agent-(\d+)", c["author"])
         ticks.setdefault(int(m.group(1)) if m else 0, []).append(c["time"])
     lanes = []
     for a in p["agents"]:

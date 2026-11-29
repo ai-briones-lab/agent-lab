@@ -48,6 +48,7 @@ run="$(grep '^run ' "$CALLS")"
 [[ "$run" == *"$P/chat-home:/home/chat"* ]] || fail "the login directory is not mounted"
 [ "$(stat -c %a "$P/chat-home")" = 700 ] || fail "the login directory must be private"
 [[ "$run" == *"-e LAB_TOOLS= "* ]] || fail "the container is not told that the project has no tools of its own: $run"
+[[ "$run" == *"-e LAB_GIT_COAUTHOR= "* ]] || fail "the container is not given the lab's co-author setting: $run"
 ok "starts one chat container with a private, persistent home"
 
 [[ "$run" != *"--env-file"* && "$run" != *"worker.env"* && "$run" != *"secrets:"* && "$run" != *"secrets/:"* ]] \
@@ -134,8 +135,10 @@ told 'gone when the container is recreated'          # the clone does not last, 
 told 'It is outside the container and stays'
 told 'git push origin HEAD:main'                     # where to commit
 told 'refuses force-pushes and deletions'
-told 'agent-0 <agent-0@lab.local>'                   # the identity is meant
-told "Don't use the human's name or e-mail on your own"
+told 'demo/agent-0 <agent-0@lab.local>'              # the identity is meant
+told "Don't use the human's name or e-mail as the author on your own"
+told 'ends every commit message with `Assisted-by: <model>`, the record of which model did the work.'
+told 'the attribution lines Claude Code asks for'; told '--no-verify'
 told './lab publish demo'                            # GitHub only through the control room
 told 'no GitHub token and no `gh`'
 told 'Nothing brings commits from GitHub into origin'
@@ -148,6 +151,8 @@ grep -q '^my own rule$' "$M" && grep -q '^last line$' "$M" || fail "the agent's 
 ! grep -q '^Documents the human gives this project' "$M" || fail "the note of earlier versions stayed next to the block"
 before="$(stat -c %Y%i "$M")"; notes_run "ffmpeg graphviz"
 [ "$(stat -c %Y%i "$M")" = "$before" ] || fail "an up-to-date memory file was rewritten"
+LAB_GIT_COAUTHOR="Ana Example <ana@example.invalid>" notes_run "ffmpeg graphviz"
+told 'with `Co-authored-by:` naming the human, which is how GitHub counts the commit for them'
 notes_run ""
 [ "$(grep -c '^<!-- lab:begin' "$M")" = 1 ] && grep -qF 'added for this project: none.' "$M" && ! grep -q 'ffmpeg graphviz' "$M" \
   || fail "the block was not replaced at the next start"

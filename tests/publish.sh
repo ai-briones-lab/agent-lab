@@ -138,4 +138,18 @@ if out="$(lab publish theirs 2>&1)"; then fail "published over commits the proje
   || fail "commits made on GitHub were overwritten or the refusal is not explained: $out"
 ok "publishes into a repository that already existed, and refuses when it holds commits the project lacks"
 
-echo "PASS $passed/8"
+# With a co-author set, the lab's own commits name them, and publishing says how many
+# commits GitHub will not count for them.
+echo 'LAB_GIT_COAUTHOR="Ana Example <ana@example.invalid>"' >> "$T/lab/lab.conf"
+new_project credit
+out="$(lab publish credit 2>&1)" || fail "publish with a co-author failed: $out"
+[[ "$(git -C "$FAKE/acme/credit.git" log -1 --format=%B main)" == *$'\n\nCo-authored-by: Ana Example <ana@example.invalid>' ]] \
+  || fail "the license commit the lab made does not name the co-author"
+[[ "$out" == *"note: 1 commit(s) on main lack the line 'Co-authored-by: Ana Example <ana@example.invalid>'"* ]] \
+  || fail "publishing does not say that a commit will not count: $out"
+echo 'LAB_GIT_COAUTHOR=nobody' >> "$T/lab/lab.conf"
+if out="$(lab publish credit 2>&1)"; then fail "a co-author without an address was accepted"; fi
+[[ "$out" == *"LAB_GIT_COAUTHOR must look like"* ]] || fail "a malformed co-author is not explained: $out"
+ok "the lab's own commits name the co-author, and publishing counts the commits that don't"
+
+echo "PASS $passed/9"

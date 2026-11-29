@@ -64,8 +64,11 @@ printf '# Notes\n\n## Messages from the human\n\n### 2026-01-01 10:00 UTC · fro
 ! all_claimed || fail "a new message from the human needs a session even when every task is claimed"
 printf '# Notes\n\n## Messages from the human\n\n### 2026-01-01 10:00 UTC · from the human\nUse SQLite.\n(handled by agent 2: done)\n\n## Decisions\n' > NOTES.md
 all_claimed || fail "a handled message is no reason for a session"
-AGENT_ID=3; GIT_AUTHOR_NAME=agent-3 git commit -q --amend --no-edit --reset-author
+AGENT_ID=3; GIT_AUTHOR_NAME=demo/agent-3 git commit -q --amend --no-edit --reset-author
 ! all_claimed || fail "an agent's own lock is its unfinished task: it must get a session"
+GIT_AUTHOR_NAME=agent-3 git commit -q --amend --no-edit --reset-author
+! all_claimed || fail "a lock the agent committed under its name of before the upgrade is still its own"
+GIT_AUTHOR_NAME=demo/agent-3 git commit -q --amend --no-edit --reset-author
 AGENT_ID=1
 all_claimed || fail "another agent's lock is still a reason to wait"
 GIT_COMMITTER_DATE="$(date -d '7 hours ago' -R)" git commit -q --amend --no-edit
@@ -129,12 +132,14 @@ facts="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^facts_lines() {$/,/^}$/p' "
 eval "$facts"
 grep -q '^\$(facts_lines)$' "$SRC/worker/loop.sh" || fail "the session header no longer carries the lines about git and tools"
 got="$(AGENT_ID=2 PROJECT=demo LAB_TOOLS="ffmpeg" facts_lines)"
-for want in 'your only remote' 'agent-2 <agent-2@lab.local>' 'refuses force-pushes and branch deletions' 'no GitHub token and no `gh`' \
+for want in 'your only remote' 'demo/agent-2 <agent-2@lab.local>' 'ends each commit message with `Assisted-by:` (the model):' '--no-verify' 'refuses force-pushes and branch deletions' 'no GitHub token and no `gh`' \
             'Debian packages added for this project: ffmpeg.' 'no Chromium, no Playwright' './lab tools demo add <package>'; do
   [[ "$got" == *"$want"* ]] || fail "a worker session is not told: $want"
 done
 [[ "$(AGENT_ID=2 PROJECT=demo LAB_TOOLS= facts_lines)" == *"added for this project: none."* ]] || fail "a project without tools of its own"
-[ "$(printf '%s\n' "$got" | wc -l)" = 2 ] && [ "${#got}" -lt 1500 ] || fail "the lines about git and tools grew: every session pays for them (${#got} characters)"
+[[ "$(AGENT_ID=2 PROJECT=demo LAB_GIT_COAUTHOR="Ana Example <ana@example.invalid>" facts_lines)" == *'(the model) and the human as `Co-authored-by:`:'* ]] \
+  || fail "a worker session is not told that the human is named as co-author"
+[ "$(printf '%s\n' "$got" | wc -l)" = 2 ] && [ "${#got}" -lt 1800 ] || fail "the lines about git and tools grew: every session pays for them (${#got} characters)"
 # The sentence about the image names what worker/Dockerfile installs, and nothing it doesn't.
 for pkg in git jq ripgrep python3-pip python3-venv build-essential curl unzip; do
   grep -Eq "^ +.*\b$pkg\b" "$SRC/worker/Dockerfile" || fail "the agents are told about $pkg, which worker/Dockerfile no longer installs"
@@ -143,6 +148,46 @@ grep -q '^FROM node:22-bookworm$' "$SRC/worker/Dockerfile" || fail "the base ima
 ! grep -Eiq '^[^#]*(chromium|playwright|docker|[^a-z]gh[^a-z])' "$SRC/worker/Dockerfile" || fail "the image gained a browser, docker or gh: bring tools_text in worker/loop.sh in step"
 grep -q "git config --global --replace-all safe.directory" "$SRC/worker/loop.sh" || fail "a chat home's .gitconfig grows at each start again"
 ok "every worker session is told what its remote is, that GitHub is out of reach, and which tools it has"
+
+# --- who a commit is by, and how its message ends
+grep -q '^git config --global user.name "\$PROJECT/agent-\$AGENT_ID"$' "$SRC/worker/loop.sh" || fail "agents no longer commit under <project>/agent-N"
+grep -q '^commit_hook 2>>' "$SRC/worker/loop.sh" && grep -q '^  commit_hook "\$WORK" 2>>' "$SRC/worker/loop.sh" \
+  || fail "the loop no longer installs the commit hook, or not into a chat agent's lasting clone"
+hook="$(sed -n '/^commit_hook() {$/,/^}$/p' "$SRC/worker/loop.sh")"
+[ -n "$hook" ] || fail "commit_hook not found in worker/loop.sh"
+eval "$hook"
+(
+  unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
+  export HOME="$T/hookhome" GIT_CONFIG_NOSYSTEM=1; mkdir -p "$HOME"
+  git config --global user.name demo/agent-2; git config --global user.email agent-2@lab.local
+  git config --global init.defaultBranch main
+  msg() { git -C "$1" log -1 --format=%B; }
+  git init -q "$T/kept"                                   # a clone from before the hook
+  LAB_GIT_COAUTHOR="Ana Example <1+ana@users.noreply.example.invalid>" MODEL= commit_hook "$T/kept"
+  cd "$T/kept"; echo 1 > f; git add f
+  git commit -q -m "Add f" -m "Why it is added." -m "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_x"
+  [ "$(msg .)" = $'Add f\n\nWhy it is added.\n\nAssisted-by: Claude Fable 5.2\nCo-authored-by: Ana Example <1+ana@users.noreply.example.invalid>' ] \
+    || fail "the model was not taken from Claude Code's own line, or that line and the session link stayed: $(msg .)"
+  git commit -q --amend --no-edit; git commit -q --amend --no-edit
+  [ "$(msg . | grep -c -e '^Assisted-by: ' -e '^Co-authored-by: ')" = 2 ] || fail "amending a commit repeats the lines: $(msg .)"
+  git clone -q "$T/kept" "$T/fresh" 2>/dev/null           # a new clone gets the hook by itself
+  cd "$T/fresh"; echo 2 > f; git commit -q -am "Change f"
+  [ "$(msg .)" = $'Change f\n\nAssisted-by: Claude\nCo-authored-by: Ana Example <1+ana@users.noreply.example.invalid>' ] \
+    || fail "a fresh clone has no hook, or a commit without Claude Code's line gets no Assisted-by: $(msg .)"
+  git worktree add -q "$T/tree" -b side; cd "$T/tree"; echo 3 > f; git commit -q -am "In a worktree"
+  [[ "$(msg .)" == *"Co-authored-by: Ana Example"* ]] || fail "a commit made in a worktree is not credited"
+  LAB_GIT_COAUTHOR= MODEL=opus commit_hook "$T/kept"      # the next start, without a co-author
+  cd "$T/kept"; echo 4 > f; git commit -q -am "Later" -m "Assisted-by: someone else"
+  [ "$(msg . | grep -c '^Assisted-by: ')" = 1 ] && ! msg . | grep -qi '^Co-authored-by' || fail "the hook was not replaced at the next start: $(msg .)"
+  echo 5 > f; git commit -q -am "Fallback"
+  [[ "$(msg .)" == *"Assisted-by: Claude (opus)" ]] || fail "without Claude Code's line the container's model is not named: $(msg .)"
+  git init -q "$T/own"; printf '#!/bin/sh\nexit 0\n' > "$T/own/.git/hooks/commit-msg"
+  commit_hook "$T/own" 2>"$T/hook.err"
+  grep -q '^exit 0$' "$T/own/.git/hooks/commit-msg" && grep -q "hook of the project's own" "$T/hook.err" || fail "a project's own commit-msg hook was overwritten, or silently"
+) || exit 1
+cd "$T"
+ok "commits are by <project>/agent-N and end with Assisted-by: <model> and, when set, the human as co-author"
 
 # --- an idle agent notices a pause quickly
 idle_fn="$(sed -n '/^idle() {$/,/^}$/p' "$SRC/worker/loop.sh")"

@@ -35,8 +35,52 @@ esac
 # Chat agents get a persistent one mounted at /home/chat (it holds their login).
 if [ "${MODE:-}" = chat ]; then export HOME=/home/chat; else export HOME=/tmp/home; fi
 mkdir -p "$HOME" "$LOGS"
-git config --global user.name "agent-$AGENT_ID"
+# Who a commit is by: the agent, named with its project so that a commit can be traced back
+# from any clone. The e-mail belongs to no account: the human is credited by the hook below.
+git config --global user.name "$PROJECT/agent-$AGENT_ID"
 git config --global user.email "agent-$AGENT_ID@lab.local"
+
+# The end of every commit message, written by a commit-msg hook and not left to the agents:
+#   Assisted-by: <model>          which model did the work. The name is taken from the
+#                                 attribution line Claude Code adds by itself, which is then
+#                                 removed with its session link: Claude is no co-author.
+#   Co-authored-by: <the human>   LAB_GIT_COAUTHOR, when the lab has one: GitHub counts the
+#                                 commit for the account that e-mail belongs to.
+# The hook reaches each new clone through git's template folder; "commit_hook <clone>" puts
+# it into one that exists already, unless that clone has a commit-msg hook of its own.
+commit_hook() {
+  local d="$HOME/.lab-git-template/hooks" h
+  mkdir -p "$d" || return 1
+  {
+    echo '#!/usr/bin/env bash'
+    echo '# Agent Lab commit hook, written again at each start of the container (worker/loop.sh).'
+    printf 'coauthor=%q\nfallback=%q\n' "${LAB_GIT_COAUTHOR:-}" "Claude${MODEL:+ ($MODEL)}"
+    cat <<'EOF'
+f="$1"
+[ -f "$f" ] || exit 0
+[ -n "$(git stripspace --strip-comments < "$f")" ] || exit 0   # an empty message: git refuses it
+claude='^[Cc][Oo]-[Aa]uthored-[Bb]y: *Claude.*<noreply@anthropic\.com> *$'
+model="$(sed -n "/$claude/{s/^[^:]*: *//;s/ *<.*//;p;q}" "$f")"
+sed -i -e "/$claude/d" -e '/^Claude-Session: /d' -e '/Generated with \[Claude Code\]/d' "$f"
+t=()
+grep -qi '^Assisted-by: ' "$f" || t+=(--trailer "Assisted-by: ${model:-$fallback}")
+[ -z "$coauthor" ] || t+=(--trailer "Co-authored-by: $coauthor")
+[ "${#t[@]}" -eq 0 ] || git interpret-trailers --in-place --if-exists addIfDifferent "${t[@]}" "$f"
+exit 0
+EOF
+  } > "$d/commit-msg.tmp" && chmod 755 "$d/commit-msg.tmp" && mv -f "$d/commit-msg.tmp" "$d/commit-msg" || return 1
+  git config --global init.templateDir "$HOME/.lab-git-template"
+  [ -n "${1:-}" ] || return 0
+  h="$(git -C "$1" rev-parse --git-common-dir 2>/dev/null)" || return 0
+  case "$h" in /*) ;; *) h="$1/$h" ;; esac
+  h="$h/hooks/commit-msg"
+  if [ ! -e "$h" ] || grep -qs '^# Agent Lab commit hook' "$h"; then
+    mkdir -p "${h%/*}" && cp -f "$d/commit-msg" "$h"
+  else
+    echo "commit_hook: $h is a hook of the project's own, left as it is: commits get no Assisted-by or Co-authored-by line" >&2
+  fi
+}
+commit_hook 2>>"$LOGS/loop.err"
 git config --global --replace-all safe.directory '*'   # a chat home lasts: --add would grow the file at each start
 git config --global pull.rebase true
 git config --global init.defaultBranch main
@@ -70,7 +114,7 @@ tools_text() {
 # lines agents ask, or assume GitHub.
 facts_lines() {
   cat <<EOF
-- Git: \`origin\` (/upstream) is the project's shared repository on the lab server and your only remote. Commit on \`main\` under the identity that is set (agent-$AGENT_ID <agent-$AGENT_ID@lab.local>: the lab tells the agents' task locks apart by that name) and push to \`origin\`. It refuses force-pushes and branch deletions, so a pushed commit or branch stays for good: push no branch but \`main\`. It is not GitHub: this container has no GitHub token and no \`gh\`, so there are no pull requests or issues. The human publishes \`main\` when they choose (\`./lab publish\`, on the server).
+- Git: \`origin\` (/upstream) is the project's shared repository on the lab server and your only remote. Commit on \`main\` under the identity that is set ($PROJECT/agent-$AGENT_ID <agent-$AGENT_ID@lab.local>: the lab tells the agents' task locks apart by that name) and push to \`origin\`. A hook ends each commit message with \`Assisted-by:\` (the model)${LAB_GIT_COAUTHOR:+ and the human as \`Co-authored-by:\`}: write neither yourself, keep the attribution lines Claude Code asks for (the hook reads the model from them and removes them), and never commit with \`--no-verify\`. It refuses force-pushes and branch deletions, so a pushed commit or branch stays for good: push no branch but \`main\`. It is not GitHub: this container has no GitHub token and no \`gh\`, so there are no pull requests or issues. The human publishes \`main\` when they choose (\`./lab publish\`, on the server).
 - Tools: $(tools_text) When a task needs a system tool that is missing, don't build a substitute: write under **Decisions** in \`NOTES.md\` which Debian package is needed and for what, and go on with what can be done. The human adds it with \`./lab tools $PROJECT add <package>\` on the server.
 EOF
 }
@@ -125,7 +169,7 @@ all_claimed() {
   while IFS= read -r id; do
     [ -f "current_tasks/$id.txt" ] || return 1
     read -r t who <<< "$(git log -1 --format='%ct %an' -- "current_tasks/$id.txt" 2>/dev/null)"
-    [ -n "${t:-}" ] && [ $((now - t)) -lt 21600 ] && [ "${who:-}" != "agent-${AGENT_ID:-}" ] || return 1
+    [ -n "${t:-}" ] && [ $((now - t)) -lt 21600 ] && [ "${who##*/}" != "agent-${AGENT_ID:-}" ] || return 1   # the name is <project>/agent-N, and agent-N in older commits
   done <<< "$open"
 }
 
@@ -167,6 +211,7 @@ if [ "${MODE:-}" = chat ]; then
     git clone -q -b main "$UPSTREAM" "$WORK" 2>>"$LOGS/loop.err" || { state error "git clone failed, see loop.err"; nap 60; exit 1; }
   fi
   cd "$WORK" || exit 1
+  commit_hook "$WORK" 2>>"$LOGS/loop.err"   # this clone outlives the start that made it
   # Nobody can answer the workspace trust dialog or the "Enable Remote Control?" prompt
   # in here: accept both up front.
   trust_repo() {
@@ -249,7 +294,8 @@ $( [ ! -d "${FILES:-/files}" ] || echo "- \`${FILES:-/files}\`: documents the hu
 - Commit on \`main\` and push with \`git push origin HEAD:main\`, unless the human asks for something else. The human, the control room (\`./lab view\`), \`./lab publish\` and \`./lab upgrade\` read \`main\` of origin and nothing else. Nobody pushes for you.
 - origin refuses force-pushes and deletions, on every branch. A pushed commit cannot be rewritten and a pushed branch cannot be removed: don't amend or rebase what is pushed, and push no other branch unless the human asks for it. A local branch costs nothing.
 - When a push is rejected, someone else pushed (another session, a worker team, the lab itself with \`./lab steer\` or a license at publishing): \`git pull --rebase\`, then push again.
-- Your commits carry \`agent-0 <agent-0@lab.local>\`. The lab sets that in \`~/.gitconfig\` at each start of the container and it is what is meant, also in a repository whose earlier commits carry the human's name, and it stays in the commits when the project is published. Don't use the human's name or e-mail on your own. If they ask for another identity, set it in the clone (\`git config user.name ...\`, \`git config user.email ...\` in \`/work/repo\`); it holds until the container is recreated.
+- Your commits carry \`$PROJECT/agent-0 <agent-0@lab.local>\`: agent work is committed as agent work, also in a repository whose earlier commits carry the human's name, and it stays so when the project is published. The lab sets that in \`~/.gitconfig\` at each start of the container. Don't use the human's name or e-mail as the author on your own. If they ask for another identity, set it in the clone (\`git config user.name ...\`, \`git config user.email ...\` in \`/work/repo\`); it holds until the container is recreated.
+- A hook from the lab (\`.git/hooks/commit-msg\`) ends every commit message with \`Assisted-by: <model>\`, the record of which model did the work$( [ -z "${LAB_GIT_COAUTHOR:-}" ] || echo ", and with \`Co-authored-by:\` naming the human, which is how GitHub counts the commit for them" ). End your commit messages with the attribution lines Claude Code asks for: the hook takes the model's name from them, then removes them and the session link. Write no \`Assisted-by\` or \`Co-authored-by\` line of your own, and never commit with \`--no-verify\`. Check the first commit of a session with \`git log -1\`.
 
 ### GitHub
 - origin is not GitHub, and nothing keeps the two in step. The only way out is \`./lab publish $PROJECT\`, which the control room runs on the server when the human asks. It pushes \`main\` of origin, and no other branch and no tag, to the repository named \`$PROJECT\` under the lab's GitHub account (\`LAB_GITHUB_OWNER\`), creating it private if it does not exist. It is a plain push: it fails if that repository has commits origin lacks. If the project has no license file, publishing first commits the lab's default license to \`main\`.

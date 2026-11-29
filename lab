@@ -32,6 +32,9 @@ fi
 : "${LAB_UPGRADE_PROJECT:=agent-lab}"
 : "${LAB_UPGRADE_PUSH:=}"
 : "${LAB_UPGRADE_REFUSE:=}"
+: "${LAB_GIT_COAUTHOR:=}"
+[ -z "$LAB_GIT_COAUTHOR" ] || [[ "$LAB_GIT_COAUTHOR" =~ ^[^\<\>]+\ \<[^\<\>\ ]+@[^\<\>\ ]+\>$ ]] \
+  || { echo "lab: LAB_GIT_COAUTHOR must look like: Your Name <address@example.com>" >&2; exit 1; }
 : "${LAB_UPGRADE_TEST_TIMEOUT:=900}"
 : "${LAB_ASK_TIMEOUT:=30m}"
 : "${LAB_NEW_WAIT:=45}"   # seconds "lab chat --new" waits for the new session's link
@@ -45,6 +48,8 @@ CHAT_LOGIN="$LAB_ROOT/secrets/chat-login"   # the chat agents' shared claude.ai 
 GH_SECRETS="$LAB_ROOT/secrets/github.env"
 STAT=(python3 "$LAB_ROOT/labstat.py")
 HUMAN=(-c user.name=human -c user.email=human@lab.local)
+# The message of a commit the lab makes for the human, credited like the agents' commits.
+human_msg() { printf '%s\n' "$1"; [ -z "$LAB_GIT_COAUTHOR" ] || printf '\nCo-authored-by: %s\n' "$LAB_GIT_COAUTHOR"; }
 
 die() { echo "lab: $*" >&2; exit 1; }
 say() { echo "lab: $*"; }
@@ -182,7 +187,7 @@ with_view() {
     "$fn" "$v" "$@"
     git -C "$v" add -A
     if git -C "$v" diff --cached --quiet; then say "nothing to change"; return 0; fi
-    git -C "$v" "${HUMAN[@]}" commit -q -m "$msg"
+    git -C "$v" "${HUMAN[@]}" commit -q -m "$(human_msg "$msg")"
     if git -C "$v" push -q origin HEAD:main 2>/dev/null; then return 0; fi
     sleep $((i * 2))
   done
@@ -250,7 +255,7 @@ cmd_new() {
   mkdir -p "$r/notes"
   touch "$r/current_tasks/.gitkeep" "$r/notes/.gitkeep"
   git -C "$r" add -A
-  git -C "$r" "${HUMAN[@]}" commit -q -m "new project $name"
+  git -C "$r" "${HUMAN[@]}" commit -q -m "$(human_msg "new project $name")"
   git -C "$r" push -q "$p/upstream.git" HEAD:refs/heads/main
   rm -rf "$seed"
   git clone -q -b main -c core.symlinks=false "$p/upstream.git" "$p/view"
@@ -304,6 +309,7 @@ cmd_start() {
       -e "MODEL=$MODEL" -e "SESSION_TIMEOUT=$LAB_SESSION_TIMEOUT" \
       -e "MAX_BUDGET_USD=$LAB_MAX_BUDGET_USD" -e "KEEP_LOGS=$LAB_KEEP_LOGS" \
       -e "LAB_TOOLS=$(tools_list "$name" | tr '\n' ' ' | sed 's/ $//')" \
+      -e "LAB_GIT_COAUTHOR=$LAB_GIT_COAUTHOR" \
       "${UPSTREAM_MOUNTS[@]}" \
       -v "$p/logs/agent-$i:/logs" \
       -v "$p/control:/control:ro" \
@@ -543,6 +549,11 @@ cmd_publish() {
   # Push from the view, never from upstream.git: agents can write to that repo's config and
   # hooks, and this push carries the token.
   view_sync "$name"
+  if [ -n "$LAB_GIT_COAUTHOR" ]; then
+    local lacking
+    lacking="$(git -C "$(pdir "$name")/view" rev-list --count -i -F --invert-grep --grep="Co-authored-by: $LAB_GIT_COAUTHOR" origin/main)"
+    [ "${lacking:-0}" = 0 ] || say "note: $lacking commit(s) on main lack the line 'Co-authored-by: $LAB_GIT_COAUTHOR': GitHub will not count those for that account"
+  fi
   GITHUB_TOKEN="$GITHUB_TOKEN" git -C "$(pdir "$name")/view" \
     -c core.hooksPath=/dev/null -c credential.helper= \
     -c credential.helper='!f() { echo username=x-access-token; echo "password=$GITHUB_TOKEN"; }; f' \
@@ -583,6 +594,7 @@ start_chat() { # start_chat <name> <model>
     --cpus "$LAB_CPUS" --memory "$LAB_MEMORY" \
     -e MODE=chat -e AGENT_ID=0 -e ROLE=chat -e "PROJECT=$name" -e "MODEL=$model" \
     -e "LAB_TOOLS=$(tools_list "$name" | tr '\n' ' ' | sed 's/ $//')" \
+    -e "LAB_GIT_COAUTHOR=$LAB_GIT_COAUTHOR" \
     "${UPSTREAM_MOUNTS[@]}" \
     -v "$p/logs/chat:/logs" \
     -v "$p/control:/control:ro" \
