@@ -355,6 +355,17 @@ def project_tools(pdir):
     return sorted({l for l in lines if re.fullmatch(r"[a-z0-9][a-z0-9+.-]{0,63}", l)})
 
 
+def project_files(pdir):
+    """Names of the documents in the project's /files folder (./lab files), at most 50."""
+    d = pdir / "files"
+    try:
+        if d.is_symlink():
+            return []
+        return sorted(f.name for f in d.iterdir() if not f.name.startswith(".") and not f.is_symlink())[:50]
+    except OSError:
+        return []
+
+
 def chat_info(pdir, env, dock, now):
     """The project's chat agent (./lab chat), or None when it has none."""
     d = (dock or {}).get("chat")
@@ -647,6 +658,7 @@ def project_info(pdir, now=None, rich=False):
         "workers": n_agents,
         "chat": chat,
         "tools": project_tools(pdir),
+        "files": project_files(pdir),
         "docker_ok": dock is not None,
         # Claude Code's estimates at API prices. The plan part is usage of the subscription, not a bill.
         "cost": sum(a["cost"] for a in agents),
@@ -779,6 +791,8 @@ def render_text(projects, now):
                            f" {p['name']}:repo); the control room's are titled \"Control room\" or \"control-room-...\"")
         if p["tools"]:
             out.append("  tools: " + ", ".join(p["tools"]))
+        if p["files"]:
+            out.append("  files: " + short(", ".join(p["files"]), 100))
         if p["locks"]:
             out.append("  working on: " + ", ".join(l["task"] for l in p["locks"]))
         for c in p["commits"][:3]:
