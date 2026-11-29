@@ -1,1 +1,12 @@
-{"id": "item6-hook-chaining", "title": "Item 6: commit gets both attribution lines and the repo's own commit-msg hook / core.hooksPath (husky) still runs", "priority": 1, "verify": ["tests/hooks.sh passes (stub-based, fails without the change)", "./test.sh shows no new failures", "Test builds temp repo with husky-style hook, checks message and hook effect"], "status": "todo", "notes": ""}
+{
+  "id": "item6-hook-chaining",
+  "title": "Item 6: commit gets both attribution lines and the repo's own commit-msg hook / core.hooksPath (husky) still runs",
+  "priority": 1,
+  "verify": [
+    "tests/hooks.sh passes (stub-based, fails without the change)",
+    "./test.sh shows no new failures",
+    "Test builds temp repo with husky-style hook, checks message and hook effect"
+  ],
+  "status": "done",
+  "notes": ""
+}

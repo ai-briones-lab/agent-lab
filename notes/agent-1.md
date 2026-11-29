@@ -1,0 +1,1 @@
+2026-11-29T22:11:42Z item6-hook-chaining: done. commit_hook moves own .git/hooks/commit-msg to commit-msg.project and chains; hooksPath is replaced by .git/lab-hooks (lab.hookspath keeps the original). tests/hooks.sh.
