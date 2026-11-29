@@ -1,0 +1,1 @@
+{"id": "item5-idle-containers", "title": "Item 5: ./lab status shows containers left by finished/stopped projects; add a command to remove them", "priority": 2, "verify": ["tests/idle.sh passes (stub-based, fails without the change)", "./test.sh shows no new failures", "Removal only touches idle ones"], "status": "todo", "notes": ""}

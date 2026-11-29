@@ -1,0 +1,1 @@
+{"id": "item3-tools-files-status", "title": "Item 3a: ./lab status shows each project's extra tools and /files contents", "priority": 2, "verify": ["tests/toolsfiles.sh passes (stub-based, fails without the change)", "./test.sh shows no new failures", "./lab status against stubs shows both"], "status": "todo", "notes": ""}

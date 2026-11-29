@@ -1,0 +1,1 @@
+{"id": "item8-rotation", "title": "Item 8: command (or upgrade) removes old worker images and session logs beyond a set number", "priority": 3, "verify": ["tests/rotation.sh passes (stub-based, fails without the change)", "./test.sh shows no new failures", "Stub docker shows only surplus removed"], "status": "todo", "notes": ""}
