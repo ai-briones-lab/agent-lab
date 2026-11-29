@@ -56,6 +56,7 @@ head_of() { git -C "$1" rev-parse "${2:-HEAD}"; }
 
 lab chat agent-lab --from "$T/github.git" >/dev/null 2>&1 || fail "lab chat --from failed"
 U="$L/projects/agent-lab/upstream.git"
+grep -qx "SOURCE=$T/github.git" "$L/projects/agent-lab/project.env" || fail "the lab does not keep where a project was copied from"
 [ "$(head_of "$U" main)" = "$(head_of "$T/github.git" main)" ] || fail "chat --from changed the history it copied"
 grep -q '^AGENTS=0' "$L/projects/agent-lab/project.env" || fail "chat --from must not start worker agents"
 if lab chat agent-lab --from "$T/github.git" >/dev/null 2>&1; then fail "--from accepted for a project that exists"; fi

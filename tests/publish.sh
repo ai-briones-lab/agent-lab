@@ -141,6 +141,21 @@ if out="$(lab publish theirs 2>&1)"; then fail "published over commits the proje
   || fail "commits made on GitHub were overwritten or the refusal is not explained: $out"
 ok "publishes into a repository that already existed, and refuses when it holds commits the project lacks"
 
+# The lab remembers where a copy came from: it makes no new repository for it unasked, and
+# never puts its own license into it.
+new_project copied
+echo "SOURCE=$FAKE/someone/original.git" >> "$T/lab/projects/copied/project.env"
+if out="$(lab publish copied 2>&1)"; then fail "a copy of another repository became a new repository unasked: $out"; fi
+[[ "$out" == *"copied from $FAKE/someone/original.git"*"./lab publish copied --create"* ]] && [ ! -e "$FAKE/acme/copied.body" ] \
+  || fail "the refusal does not name the source and the way on, or the repository was created: $out"
+out="$(lab publish copied --create 2>&1)" || fail "publish --create failed: $out"
+grep -q '"private":true' "$FAKE/acme/copied.body" || fail "--create did not create a private repository"
+git -C "$FAKE/acme/copied.git" cat-file -e main:LICENSE 2>/dev/null && fail "the lab's license was added to a copied project"
+new_project back
+echo "SOURCE=$FAKE/Acme/Back.git/" >> "$T/lab/projects/back/project.env"
+out="$(lab publish back 2>&1)" || fail "publishing back to where the copy came from needs no --create: $out"
+ok "a copied project gets no new repository unasked and no license from the lab"
+
 # With a co-author set, the lab's own commits name them, and publishing says how many
 # commits GitHub will not count for them.
 echo 'LAB_GIT_COAUTHOR="Ana Example <ana@example.invalid>"' >> "$T/lab/lab.conf"
@@ -155,4 +170,4 @@ out="$(lab publish credit 2>&1)" || fail "a malformed co-author stopped the lab:
 [[ "$out" == *"LAB_GIT_COAUTHOR is not used"* && "$out" != *"note: "* ]] || fail "a malformed co-author is not set aside with a warning: $out"
 ok "the lab's own commits name the co-author, and publishing counts the commits that don't"
 
-echo "PASS $passed/9"
+echo "PASS $passed/10"

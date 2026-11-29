@@ -74,6 +74,7 @@ Projects
   lab files <name>                  where to put documents for the agents that are not in git, and
                                     which ones are there (the agents read them in /files)
   lab publish <name> [--public]     push the project to GitHub (private unless --public), see lab.conf
+                                    --create: for a copy of another repository, make the new one
   lab rm <name> --yes               delete a project and all its history
   lab list
 
@@ -166,6 +167,21 @@ auth_run_env() { # auth_run_env <mode>: write the env file for new containers, w
 }
 container_auth() { "$DOCKER" inspect -f '{{index .Config.Labels "lab.auth"}}' "$1" 2>/dev/null || true; }
 
+# Where a project was copied from ("--from"), kept so that publish can tell a way back from
+# a new repository. project.env is read as shell: only a plain address is kept, and never
+# one that carries a password.
+record_source() { # record_source <project dir> <url or path>
+  [[ "$2" =~ ^[A-Za-z0-9@:/._~+-]+$ ]] && [[ ! "$2" =~ ://[^/@]*:[^/@]*@ ]] || return 0
+  set_env "$1" SOURCE "$2"
+}
+# source_repo <address>: "owner/name" when the address is a repository on the lab's GitHub.
+source_repo() {
+  local u="${1%/}"; u="${u%.git}"
+  case "$u" in
+    "$LAB_GITHUB_URL"/*) echo "${u#"$LAB_GITHUB_URL"/}" ;;
+    *github.com[:/]*) echo "${u##*github.com[:/]}" ;;
+  esac
+}
 set_env() { # set_env <project dir> <key> <value>
   local f="$1/project.env"
   { grep -v "^$2=" "$f" 2>/dev/null || true; echo "$2=$3"; } > "$f.tmp"
@@ -264,6 +280,7 @@ cmd_new() {
   rm -rf "$seed"
   git clone -q -b main -c core.symlinks=false "$p/upstream.git" "$p/view"
   { echo "AGENTS=$agents"; echo "ROLES=$roles"; echo "MODEL=$model"; echo "CREATED=$(date +%s)"; } > "$p/project.env"
+  [ -z "$from" ] || record_source "$p" "$from"
   say "created $name ($agents agents). Agent 1 bootstraps first: test harness + task list."
   if [ "$start" = 1 ]; then cmd_start "$name"; fi
 }
@@ -508,13 +525,14 @@ apply_license() {
 }
 
 cmd_publish() {
-  local name="${1:-}" private=true
-  [ -n "$name" ] || die "usage: lab publish <name> [--public]"
+  local name="${1:-}" private=true create=0
+  [ -n "$name" ] || die "usage: lab publish <name> [--public] [--create]"
   shift
   while [ $# -gt 0 ]; do
     case "$1" in
       --public) private=false ;;
-      *) die "usage: lab publish <name> [--public]" ;;
+      --create) create=1 ;;
+      *) die "usage: lab publish <name> [--public] [--create]" ;;
     esac
     shift
   done
@@ -527,11 +545,16 @@ cmd_publish() {
   GITHUB_TOKEN="$(sed -n 's/^GITHUB_TOKEN=//p' "$GH_SECRETS" | head -n 1)"
   [ -n "$GITHUB_TOKEN" ] || die "no GITHUB_TOKEN=... line in secrets/github.env"
 
-  local repo="$LAB_GITHUB_OWNER/$name" code
+  local repo="$LAB_GITHUB_OWNER/$name" code src
+  src="$(sed -n 's/^SOURCE=//p' "$(pdir "$name")/project.env" 2>/dev/null | tail -n 1)"
   code="$(gh_api GET "/repos/$repo")" || die "couldn't reach GitHub"
   case "$code" in
     200) say "$repo exists on GitHub; its visibility is left as it is" ;;
     404)
+      # A copy of someone's repository must not become a new repository unasked.
+      if [ -n "$src" ] && [ "$create" = 0 ] && [ "$(source_repo "$src" | tr '[:upper:]' '[:lower:]')" != "$(echo "$repo" | tr '[:upper:]' '[:lower:]')" ]; then
+        die "$name was copied from $src, and publishing does not go back there: it would create the new repository $repo. If that is what you want, run: ./lab publish $name --create (with --public for a public one). Publishing goes back to the source only when the project is named like that repository and LAB_GITHUB_OWNER is its owner."
+      fi
       local body="{\"name\":\"$name\",\"private\":$private}"
       code="$(gh_api POST "/orgs/$LAB_GITHUB_OWNER/repos" "$body")" || die "couldn't reach GitHub"
       # 404 here means the owner is a user account, not an organization.
@@ -543,7 +566,8 @@ cmd_publish() {
     *) die "GitHub answered HTTP $code for $repo" ;;
   esac
 
-  if [ -n "$LAB_PUBLISH_LICENSE" ]; then
+  # A copied repository keeps its own terms: the lab's license goes into its own projects only.
+  if [ -n "$LAB_PUBLISH_LICENSE" ] && [ -z "$src" ]; then
     local lic="$LAB_PUBLISH_LICENSE"
     [[ "$lic" = /* ]] || lic="$LAB_ROOT/$lic"
     [ -f "$lic" ] || die "LAB_PUBLISH_LICENSE points to a missing file: $lic"
@@ -638,6 +662,7 @@ cmd_chat() {
     rm -rf "$seed"
     git clone -q -b main -c core.symlinks=false "$p/upstream.git" "$p/view"
     { echo "AGENTS=0"; echo "ROLES="; echo "MODEL="; echo "CREATED=$(date +%s)"; } > "$p/project.env"
+    record_source "$p" "$from"
     say "created $name (chat only) from $from"
   elif [ ! -d "$p/upstream.git" ]; then
     local spec; spec="$(mktemp)"
