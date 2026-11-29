@@ -3,3 +3,4 @@
 - 2026-11-29 22:17 UTC item4: session .title files written by chat_new; status lists them; ./lab chat-close <name> <id> (pkill in container). Done.
 - 2026-11-29 22:18 UTC item3a: labstat project_files, status prints 'files:' line. Dashboard half of tests/toolsfiles.sh is item3b.
 - 2026-11-29 22:21 UTC item3b: labdash resources_card on project page; tests/toolsfiles.sh passes. Done.
+- 2026-11-29 22:25 UTC verified all tests pass; DONE.md already pushed by another agent.
