@@ -6,3 +6,4 @@
 - 2026-11-29 22:20 UTC tester: real tests/screenshots.sh (items 1+2 PNG side). Contract for agent 1: './lab screenshots <outdir>' writes {main,project}-{desktop,phone}-mono-{light,dark}.png (desktop 1240px, phone exactly 390px wide); test skips if no chromium. Fails now (no command). No placeholders left except idle (agent 2).
 - 2026-11-29 22:25 UTC tester: all 8 items have real tests; fast run 10/12 (sessions, toolsfiles await builders). No new test needed; ended.
 - 2026-11-29 22:17 UTC tester: no testing task open; fast run 10/12 (sessions, toolsfiles await builders). No change.
+- 2026-11-29 22:30 UTC tester: no testing task open; full run 20/22 (rotation: surplus image not removed; toolsfiles) await builders. No change.
