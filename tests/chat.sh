@@ -9,6 +9,8 @@ trap 'rm -rf "$T"' EXIT
 # The repositories made here must not take on the caller's git settings (in an agent's
 # container: the lab's commit hook, which would rewrite the messages under test).
 printf '[init]\n\tdefaultBranch = main\n' > "$T/gitconfig"; export GIT_CONFIG_GLOBAL="$T/gitconfig" GIT_CONFIG_NOSYSTEM=1
+# Nor the setting an agent's container carries for its own commits: the lab under test has none.
+unset LAB_GIT_COAUTHOR
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 passed=0
