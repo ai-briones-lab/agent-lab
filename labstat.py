@@ -374,6 +374,21 @@ def chat_info(pdir, env, dock, now):
         # Remote Control keeps redrawing "Capacity: 1/4": the sessions open in the Claude app.
         found = re.findall(r"Capacity: (\d+)/\d+", "\n".join(tail_lines(cdir / "remote-control.log", 16 * 1024)))
         info["sessions"] = int(found[-1]) if found else None
+    info["open_sessions"] = []
+    sdir = cdir / "sessions"
+    try:
+        if not sdir.is_symlink():
+            for f in sorted(sdir.glob("*.title")):
+                if f.is_symlink():
+                    continue
+                sid = f.name[:-6]
+                url = ""
+                u = sdir / (sid + ".url")
+                if u.is_file() and not u.is_symlink():
+                    url = u.read_text(errors="replace").strip()[:200]
+                info["open_sessions"].append({"id": sid, "title": f.read_text(errors="replace").strip()[:100], "url": url})
+    except OSError:
+        pass
     # Every session writes its transcript in the agent's home as it goes.
     tdir = pdir / "chat-home" / ".claude" / "projects"
     try:
@@ -752,6 +767,9 @@ def render_text(projects, now):
                        f" ./lab stop {p['name']} and ./lab start {p['name']}")
         if p["chat"]:
             out.append(f"  chat agent {chat_text(p['chat'], now)}")
+            for s in p["chat"].get("open_sessions") or []:
+                out.append(f"    session {s['id']} \"{s['title']}\" {s['url']}".rstrip()
+                           + f"  (close: ./lab chat-close {p['name']} {s['id']})")
             if before_upgrade(p["chat"].get("container")):
                 out.append(f"      started before the last upgrade: it gets the current image and instructions when"
                            f" recreated (./lab chat-stop {p['name']}, then ./lab chat {p['name']})")

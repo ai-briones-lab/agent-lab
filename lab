@@ -105,6 +105,7 @@ Chat
   lab chat <name> --new [--title T] [--prompt P]
                                     open one more session with that agent, beside the ones already
                                     open; it starts on the prompt if there is one, and prints its link
+  lab chat-close <name> <id>        close one session opened with --new (ids are in ./lab status)
   lab chat-stop <name> [--force]    end the chat agent and the sessions open with it; "lab chat" starts
                                     it again, on the current worker image. It stops at work that is
                                     not pushed, which --force throws away
@@ -885,6 +886,7 @@ chat_new() { # chat_new <name> <title> <prompt>: open one more session with the 
     sleep 1; waited=$((waited + 1))
   done
   id="$(date +%Y%m%d-%H%M%S)-$$"
+  mkdir -p "$d/sessions"; printf '%s\n' "$title" > "$d/sessions/$id.title"   # "lab status" lists the session from this
   "$DOCKER" exec -d -e "LAB_TITLE=$title" -e "LAB_PROMPT=$prompt" "$c" bash -c "$NEW_SCRIPT" lab-new "$id" \
     || die "couldn't reach the chat container of $name"
   waited=0
@@ -899,6 +901,18 @@ chat_new() { # chat_new <name> <title> <prompt>: open one more session with the 
     say "started \"$title\" with the chat agent of $name, but it gave no link within ${LAB_NEW_WAIT}s: look for it in the Claude app (Code tab)"
   fi
   [ -z "$prompt" ] || say "it is working on the opening prompt; it acts without asking, like the chat agent"
+}
+
+# chat-close <name> <id>: end one session opened with "chat --new"; the others stay.
+cmd_chat_close() {
+  [ $# -eq 2 ] || die "usage: lab chat-close <name> <session id> (the id is on the session's line in ./lab status)"
+  local name="$1" id="$2" d; need_project "$name"
+  [[ "$id" =~ ^[0-9]{8}-[0-9]{6}-[0-9]+$ ]] || die "not a session id: $id"
+  d="$(pdir "$name")/logs/chat/sessions"
+  [ ! -L "$d" ] && [ -f "$d/$id.title" ] && [ ! -L "$d/$id.title" ] || die "$name has no open session $id (./lab status $name)"
+  "$DOCKER" exec "$(cname "$name" chat)" pkill -f "lab-new $id" 2>/dev/null || true
+  rm -f "$d/$id.title" "$d/$id.url"
+  say "closed session $id of $name"
 }
 
 # chat-stop <name>: end the chat agent and every session open with it. The container is
@@ -1347,6 +1361,7 @@ case "$cmd" in
   view) cmd_view "$@" ;;
   files) cmd_files "$@" ;;
   tools) cmd_tools "$@" ;;
+  chat-close) cmd_chat_close "$@" ;;
   chat-stop) cmd_chat_stop "$@" ;;
   chat-login) cmd_chat_login "$@" ;;
   rm) cmd_rm "$@" ;;
