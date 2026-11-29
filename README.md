@@ -19,6 +19,34 @@ It copies the setup Anthropic described in [Building a C compiler with a team of
                             └─────────────────────────────────────────────┘
 ```
 
+## What it looks like
+
+The pictures show a lab with made-up projects (`tests/fixtures.py`), not a real one.
+
+**The dashboard.** What needs your attention comes first, then every project with its progress, its agents and what each one is doing right now.
+
+![The dashboard's overview: four figures, the list of what needs attention, and one block per project](docs/img/overview.png)
+
+**One project.** Progress and pace, tasks done over time, each agent's last 24 hours of sessions and commits, the task list, your messages and the latest commits.
+
+![A project's page with its progress, a chart of tasks done over time, a timeline per agent, tasks, agents and commits](docs/img/project.png)
+
+**An agent's log**, following along while it works, with filters for messages, tools and errors.
+
+![An agent's log: what it said and the tools it called, line by line](docs/img/log.png)
+
+**On a phone**, the same pages in one column.
+
+<img src="docs/img/phones.png" width="640" alt="The overview and a project's page at phone width">
+
+**In the terminal**, and through the control room from the Claude app, `./lab status` tells the same story.
+
+![Output of ./lab status: per project its state, tasks, commits and cost, and per agent what it is doing](docs/img/status.png)
+
+**Themes.** The dashboard looks like a terminal. `mono` is the default and follows your system's light or dark setting; the links at the foot of every page switch to `paper`, `tokyo`, `ember`, `sand` or `phosphor`, and your browser remembers the choice.
+
+![The same project page in the six themes](docs/img/themes.png)
+
 ## What you need
 
 - A Linux machine that stays on, with Docker, git, Python 3.8+ and tmux.
@@ -56,7 +84,7 @@ It copies the setup Anthropic described in [Building a C compiler with a team of
    ./lab dashboard            # listens on 127.0.0.1:8787
    tailscale serve --bg 8787  # private HTTPS URL, only reachable from your tailnet
    ```
-   Put the URL in `LAB_DASHBOARD_URL` in `lab.conf` so the control room can hand it to you. The dashboard is read-only and updates live: what needs your attention, progress and pace per project, each agent's last day of sessions and commits, the task list, and a log that follows along. To try it without agents: `python3 tests/fixtures.py /tmp/fakelab && LAB_ROOT=/tmp/fakelab LAB_DOCKER=/tmp/fakelab/docker python3 labstat.py serve`.
+   Put the URL in `LAB_DASHBOARD_URL` in `lab.conf` so the control room can hand it to you. The dashboard is read-only and updates live: what needs your attention, progress and pace per project, each agent's last day of sessions and commits, the task list, and a log that follows along. It comes in six themes, chosen at the foot of each page and kept in a cookie of your browser. To try it without agents: `python3 tests/fixtures.py /tmp/fakelab && LAB_ROOT=/tmp/fakelab LAB_DOCKER=/tmp/fakelab/docker python3 labstat.py serve`.
 
 7. **Optional: start at boot.** `./setup.sh --systemd` installs user services for the control room and the dashboard. Then run `sudo loginctl enable-linger $USER` so they keep running when you're logged out. Agent containers restart by themselves (`--restart unless-stopped`).
 
@@ -103,6 +131,7 @@ agent-lab/
   lab, labstat.py, lab.conf     CLI, status, settings
   lab.conf.local                optional: settings of this machine, not tracked by git
   labdash.py                    the web dashboard (./lab dashboard)
+  docs/img/                     the pictures in this README
   CLAUDE.md, .claude/           instructions and permissions for the control room
   .claude/lab-local/            plugin: slash commands that run without a model call (/lab-status, /lab-logs)
   worker/                       Dockerfile and loop.sh for agent containers

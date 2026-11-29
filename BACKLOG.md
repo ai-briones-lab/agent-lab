@@ -28,7 +28,6 @@ Today agents talk only through files in git. The idea of direct messages (one co
 ## Dashboard
 - It is read-only today. Wanted later, in this order: actions (pause, resume, steer, stop) and, with them, a login.
 - It must work well on a phone: a main view, a project view, and their phone versions.
-- Screenshots of the real dashboard in the README.
 - It listens on the loopback address only. How the human reaches it (tunnel, VPN) is a matter of their machine, not of this repository.
 
 ## Upgrade, things not yet proven
