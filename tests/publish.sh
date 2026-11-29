@@ -108,4 +108,34 @@ grep -q '"private":false' "$FAKE/acme/open.body" || fail "--public did not creat
 git -C "$FAKE/acme/open.git" cat-file -e main:LICENSE 2>/dev/null && fail "license added over the project's own"
 ok "--public creates a public repository and keeps the project's own license"
 
-echo "PASS $passed/7"
+# A project that came from a repository the lab did not create ("--from"): publishing goes
+# to the repository named like the project, as it is, and never overwrites what it holds.
+new_project theirs
+echo "their terms" > "$T/seed-theirs/LICENSE"
+"${G[@]}" -C "$T/seed-theirs" add -A
+"${G[@]}" -C "$T/seed-theirs" commit -q -m "their license"
+"${G[@]}" -C "$T/seed-theirs" push -q origin HEAD:main
+mkdir -p "$FAKE/acme"; git clone -q --bare "$T/lab/projects/theirs/upstream.git" "$FAKE/acme/theirs.git"
+echo "from an agent" > "$T/seed-theirs/work.txt"
+"${G[@]}" -C "$T/seed-theirs" add -A
+"${G[@]}" -C "$T/seed-theirs" commit -q -m "agent work"
+"${G[@]}" -C "$T/seed-theirs" push -q origin HEAD:main
+out="$(lab publish theirs 2>&1)" || fail "publishing to a repository that was already there failed: $out"
+[[ "$out" == *"acme/theirs exists on GitHub"* ]] && [ ! -e "$FAKE/acme/theirs.body" ] || fail "an existing repository was created again: $out"
+[ "$(git -C "$FAKE/acme/theirs.git" rev-parse main)" = "$(git -C "$T/lab/projects/theirs/upstream.git" rev-parse main)" ] \
+  || fail "the new commits did not reach the existing repository"
+"${G[@]}" clone -q "$FAKE/acme/theirs.git" "$T/elsewhere" 2>/dev/null
+echo "pushed from a laptop" > "$T/elsewhere/laptop.txt"
+"${G[@]}" -C "$T/elsewhere" add -A
+"${G[@]}" -C "$T/elsewhere" commit -q -m "laptop work"
+"${G[@]}" -C "$T/elsewhere" push -q origin HEAD:main
+there="$(git -C "$FAKE/acme/theirs.git" rev-parse main)"
+echo "more" >> "$T/seed-theirs/work.txt"
+"${G[@]}" -C "$T/seed-theirs" commit -q -am "more agent work"
+"${G[@]}" -C "$T/seed-theirs" push -q origin HEAD:main
+if out="$(lab publish theirs 2>&1)"; then fail "published over commits the project does not have: $out"; fi
+[[ "$out" == *"push to acme/theirs failed"* ]] && [ "$(git -C "$FAKE/acme/theirs.git" rev-parse main)" = "$there" ] \
+  || fail "commits made on GitHub were overwritten or the refusal is not explained: $out"
+ok "publishes into a repository that already existed, and refuses when it holds commits the project lacks"
+
+echo "PASS $passed/8"
