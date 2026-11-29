@@ -200,7 +200,7 @@ def log_lines(adir, limit):
 
 def docker_agents(name):
     rc, out = run([DOCKER, "ps", "-a", "--filter", f"label=lab.project={name}",
-                   "--format", '{{.Label "lab.agent"}}\t{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Label "lab.auth"}}'])
+                   "--format", '{{.Label "lab.agent"}}\t{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Label "lab.auth"}}\t{{.Label "lab.version"}}'])
     if rc != 0:
         return None  # docker unavailable: don't guess
     agents = {}  # worker agents by number, and the chat agent under "chat"
@@ -208,8 +208,29 @@ def docker_agents(name):
         parts = line.split("\t")
         if len(parts) >= 4 and (parts[0].isdigit() or parts[0] == "chat"):
             agents[int(parts[0]) if parts[0].isdigit() else "chat"] = {
-                "container": parts[1], "state": parts[2], "status": parts[3], "auth": parts[4] if len(parts) > 4 else ""}
+                "container": parts[1], "state": parts[2], "status": parts[3], "auth": parts[4] if len(parts) > 4 else "",
+                "version": parts[5] if len(parts) > 5 else ""}
     return agents
+
+
+_lab_version = None
+
+
+def lab_version():
+    """The installed lab's commit, as ./lab marks it on the containers it creates ("" when the
+    lab is not a git checkout)."""
+    global _lab_version
+    if _lab_version is None:
+        rc, out = run(["git", "-C", str(LAB_ROOT), "rev-parse", "--short", "HEAD"])
+        _lab_version = out.strip() if rc == 0 else ""
+    return _lab_version
+
+
+def before_upgrade(container):
+    """True when this running container was created by another version of the lab than the one
+    installed now: it has the worker image, tools and instructions of back then."""
+    c = container or {}
+    return bool(c.get("state") == "running" and lab_version() and c.get("version", "") != lab_version())
 
 
 def session_stats(adir, now):
@@ -668,6 +689,7 @@ def render_text(projects, now):
             out.append("  (docker not reachable: agent states may be out of date)")
         if p["pending_messages"]:
             out.append(f"  {plural(p['pending_messages'], 'message')} from you not handled yet")
+        old_workers = 0
         for a in p["agents"]:
             line = f"  agent {a['id']} {a['role']:<8} {agent_state_text(a, now)} · {plural(a['sessions'], 'session')}"
             if a["errors"]:
@@ -680,11 +702,19 @@ def render_text(projects, now):
                 line += f" · last: {session_text(a['last_session'])}"
             if other_credential(a, p):
                 line += f" · still on {a['auth'] or 'its earlier credential'} until restarted"
+            if before_upgrade(a.get("container")):
+                old_workers += 1
             out.append(line)
             if a["state"] == "running" and a["last_actions"]:
                 out.append(f"      now: {a['last_actions'][-1][1]}")
+        if old_workers:
+            out.append(f"  {plural(old_workers, 'agent')} started before the last upgrade: on the current version after"
+                       f" ./lab stop {p['name']} and ./lab start {p['name']}")
         if p["chat"]:
             out.append(f"  chat agent {chat_text(p['chat'], now)}")
+            if before_upgrade(p["chat"].get("container")):
+                out.append(f"      started before the last upgrade: it gets the current image and instructions when"
+                           f" recreated (./lab chat-stop {p['name']}, then ./lab chat {p['name']})")
             if p["name"] == LAB_ROOT.name:
                 # The Claude app files the control room under its folder's name, which is this project's.
                 out.append(f"      in the Claude app: this agent's sessions are titled \"{p['name']}...\" (environment"

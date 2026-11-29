@@ -48,7 +48,7 @@ case "$1" in
         *"label=lab.project="*) [[ "$*" == *"label=lab.project=$project "* ]] || continue ;;
       esac
       case "$*" in
-        *'{{.Names}}'*) printf '%s\t%s\trunning\tUp 1 hour\t%s\n' "$agent" "$(basename "$f")" "$auth" ;;
+        *'{{.Names}}'*) printf '%s\t%s\trunning\tUp 1 hour\t%s\t%s\n' "$agent" "$(basename "$f")" "$auth" "${STUB_VERSION:-}" ;;
         *'{{.Label "lab.project"}}'*) echo "$project $agent $auth" ;;
         *-aq*) basename "$f" ;;
         *) echo "$agent" ;;
@@ -128,6 +128,15 @@ assert p["auth"] == {"mode": "plan", "plan": True, "api": True}, p["auth"]
 assert [a["auth"] for a in p["agents"]] == ["api", "api"], p["agents"]
 ' || fail "status --json does not carry the mode"
   ok "status shows the mode, what is stored, and agents still on the other credential"
+  # Containers carry the version of the lab that created them: status names those from before an upgrade.
+  [[ "$out" != *"before the last upgrade"* ]] || fail "a lab that is no git checkout cannot tell versions apart: $out"
+  git -C "$T/lab" init -q; git -C "$T/lab" commit -q --allow-empty -m "installed version"
+  out="$(lab status 2>&1)"
+  [[ "$out" == *"2 agents started before the last upgrade"*"./lab stop demo and ./lab start demo"* ]] || fail "status does not name agents created by an earlier version: $out"
+  out="$(STUB_VERSION="$(git -C "$T/lab" rev-parse --short HEAD)" lab status 2>&1)"
+  [[ "$out" != *"before the last upgrade"* ]] || fail "agents created by the installed version are marked as old: $out"
+  rm -rf "$T/lab/.git"
+  ok "status names the agents that were started before the last upgrade"
 else
   echo "skip status shows the mode (no python3 here)"
 fi

@@ -56,6 +56,9 @@ HUMAN=(-c user.name=human -c user.email=human@lab.local)
 human_msg() { printf '%s\n' "$1"; [ -z "$LAB_GIT_COAUTHOR" ] || printf '\nCo-authored-by: %s\n' "$LAB_GIT_COAUTHOR"; }
 
 die() { echo "lab: $*" >&2; exit 1; }
+# The installed lab's commit, marked on each container it creates: status tells from it
+# which agents were started before the last upgrade.
+lab_version() { git -C "$LAB_ROOT" rev-parse --short HEAD 2>/dev/null || true; }
 say() { echo "lab: $*"; }
 
 usage() {
@@ -100,8 +103,9 @@ Chat
   lab chat <name> --new [--title T] [--prompt P]
                                     open one more session with that agent, beside the ones already
                                     open; it starts on the prompt if there is one, and prints its link
-  lab chat-stop <name>              end the chat agent and the sessions open with it; "lab chat" starts
-                                    it again, on the current worker image
+  lab chat-stop <name> [--force]    end the chat agent and the sessions open with it; "lab chat" starts
+                                    it again, on the current worker image. It stops at work that is
+                                    not pushed, which --force throws away
   lab chat-login <name> [--code C]  sign the chat agent in to claude.ai (once)
 
 Billing of the worker agents
@@ -323,7 +327,7 @@ cmd_start() {
     "$DOCKER" run -d --init --name "$c" \
       --restart unless-stopped --stop-timeout 60 \
       --user "$(id -u):$(id -g)" \
-      --label "lab.project=$name" --label "lab.agent=$i" --label "lab.auth=$mode" \
+      --label "lab.project=$name" --label "lab.agent=$i" --label "lab.auth=$mode" --label "lab.version=$(lab_version)" \
       --cpus "$LAB_CPUS" --memory "$LAB_MEMORY" \
       --env-file "$AUTH_RUN_ENV" -e "LAB_AUTH=$mode" \
       -e "AGENT_ID=$i" -e "AGENT_COUNT=$AGENTS" -e "ROLE=$role" -e "PROJECT=$name" \
@@ -618,7 +622,7 @@ start_chat() { # start_chat <name> <model>
   "$DOCKER" run -d -t --init --name "$c" --hostname "$name" \
     --restart unless-stopped --stop-timeout 30 \
     --user "$(id -u):$(id -g)" \
-    --label "lab.project=$name" --label "lab.agent=chat" \
+    --label "lab.project=$name" --label "lab.agent=chat" --label "lab.version=$(lab_version)" \
     --cpus "$LAB_CPUS" --memory "$LAB_MEMORY" \
     -e MODE=chat -e AGENT_ID=0 -e ROLE=chat -e "PROJECT=$name" -e "MODEL=$model" \
     -e "LAB_TOOLS=$(tools_list "$name" | tr '\n' ' ' | sed 's/ $//')" \
@@ -861,11 +865,23 @@ chat_new() { # chat_new <name> <title> <prompt>: open one more session with the 
 # agent keeps (its clone is rebuilt from the shared repository, its home holds login,
 # settings and memory) stays in the project.
 cmd_chat_stop() {
-  local name="${1:-}"; [ -n "$name" ] && [ $# -eq 1 ] || die "usage: lab chat-stop <name>"
+  local name="${1:-}" force=0
+  [ "${2:-}" != --force ] || force=1
+  [ -n "$name" ] && { [ $# -eq 1 ] || { [ $# -eq 2 ] && [ "$force" = 1 ]; }; } || die "usage: lab chat-stop <name> [--force]"
   need_project "$name"
-  local c st; c="$(cname "$name" chat)"
+  local c st left; c="$(cname "$name" chat)"
   st="$("$DOCKER" inspect -f '{{.State.Status}}' "$c" 2>/dev/null || true)"
   if [ -z "$st" ]; then say "$name has no chat agent running"; return 0; fi
+  # The clone goes with the container: say what would be lost, as far as it can be seen.
+  if [ "$st" = running ] && [ "$force" = 0 ]; then
+    left="$("$DOCKER" exec "$c" sh -c 'cd /work/repo 2>/dev/null || exit 0
+      git status --porcelain 2>/dev/null | head -n 5 | sed "s/^/changed, not committed: /"
+      git log --oneline --branches --not --remotes 2>/dev/null | head -n 5 | sed "s/^/committed, not pushed: /"' 2>/dev/null || true)"
+    if [ -n "$left" ]; then
+      echo "$left" | cut -c1-160 | sed 's/^/  /' >&2
+      die "the chat agent of $name has work that is not pushed, and it would be lost. Have it commit and push first (./lab ask $name \"commit and push your work\"), or run: ./lab chat-stop $name --force"
+    fi
+  fi
   "$DOCKER" stop -t 30 "$c" >/dev/null 2>&1 || true
   "$DOCKER" rm -f "$c" >/dev/null || die "couldn't remove the chat container of $name"
   say "stopped the chat agent of $name: its sessions are closed. Work that was not pushed is lost with the container; its login and memory are kept."
@@ -1120,7 +1136,12 @@ upgrade_apply() {
   fi
   say "installed $(kit log -1 --format='%h %s' HEAD) (before: $(short refs/lab/previous))"
   restart_dashboard
-  say "agents already running keep the previous worker image until their project is stopped and started again (a chat agent: ./lab chat-stop <name>, then ./lab chat <name>)"
+  local old
+  old="$("$DOCKER" ps --filter label=lab.project --format '{{.Names}}' 2>/dev/null | sort | tr '\n' ' ' | sed 's/ $//')"
+  if [ -n "$old" ]; then
+    say "still running as before the upgrade: $old"
+    say "they get the new worker image, tools and instructions when recreated: ./lab stop <name> and ./lab start <name> for a worker team, ./lab chat-stop <name> and ./lab chat <name> for a chat agent (it closes that agent's sessions). ./lab status marks them until then."
+  fi
   upgrade_push || die "the new version is installed, but the push to $LAB_UPGRADE_PUSH failed. Retry with: ./lab upgrade --apply $(short "$CAND")"
 }
 

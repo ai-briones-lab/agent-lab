@@ -24,6 +24,7 @@ cat > "$T/docker" <<'STUB'
 echo "$*" >> "$CALLS"
 case "$1" in
   run) touch "$CALLS.created" ;;
+  ps) [ -z "${STUB_PS:-}" ] || printf '%s\n' $STUB_PS ;;
   inspect) [ "$2" = -f ] && { [ -e "$CALLS.created" ] || exit 1; case "$3" in *Mounts*) echo /login ;; *) echo running ;; esac; } ;;
 esac
 exit 0
@@ -112,7 +113,9 @@ out="$(lab upgrade --apply "${V3:0:12}" 2>&1)" && fail "installed over files cha
 git -C "$L" checkout -q -- lab.conf
 ok "refuses when the lab's files were changed by hand"
 
-out="$(lab upgrade --apply "${V3:0:12}" 2>&1)" || fail "upgrade failed: $out"
+out="$(STUB_PS="lab-demo-2 lab-agent-lab-chat" lab upgrade --apply "${V3:0:12}" 2>&1)" || fail "upgrade failed: $out"
+[[ "$out" == *"still running as before the upgrade: lab-agent-lab-chat lab-demo-2"*"./lab chat-stop <name>"* ]] \
+  || fail "the upgrade does not name the containers that keep the earlier version: $out"
 [ "$(head_of "$L")" = "$V3" ] && [ -f "$L/VERSION" ] || fail "the new version is not installed"
 [[ "$out" == *"smoke.sh: PASS 1/1"* ]] || fail "test results not shown: $out"
 [ -f "$L/lab.conf.local" ] || fail "this machine's settings were lost"

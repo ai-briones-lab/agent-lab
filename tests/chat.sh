@@ -24,7 +24,9 @@ cat > "$T/docker" <<'STUB'
 echo "$*" >> "$CALLS"
 case "$1" in
   run) touch "$CALLS.created" ;;
-  exec) # "lab chat --new": the session script would write its link; the stub does it in its place
+  exec) # "lab chat-stop" asks the clone what is not pushed
+    if [[ "$*" == *"git status --porcelain"* ]]; then printf '%s' "${STUB_LEFT:-}"; fi
+    # "lab chat --new": the session script would write its link; the stub does it in its place
     if [[ "$*" == *" lab-new "* ]] && [ -n "${STUB_URL:-}" ]; then
       all="$*"; mkdir -p "$STUB_LOGS/sessions"; echo "$STUB_URL" > "$STUB_LOGS/sessions/${all##* lab-new }.url"
     fi ;;
@@ -206,6 +208,16 @@ if out="$(lab chat demo --new 2>&1)"; then fail "--new passed without a login: $
 mv "$L/cred.away" "$L/.credentials.json"
 ok "--new names the session itself, passes on nothing but a session link, and needs the login"
 
+# chat-stop: the clone goes with the container, so it stops at work that is not pushed.
+: > "$CALLS"
+if out="$(STUB_LEFT=$'changed, not committed:  M notes.md\ncommitted, not pushed: 1a2b3c4 half a feature\n' lab chat-stop demo 2>&1)"; then fail "chat-stop threw away work that was not pushed: $out"; fi
+[[ "$out" == *"1a2b3c4 half a feature"* && "$out" == *"M notes.md"* && "$out" == *"./lab chat-stop demo --force"* ]] && ! grep -q '^stop \|^rm ' "$CALLS" \
+  || fail "chat-stop does not show what would be lost and how to go on, or it stopped the container: $out"
+STUB_LEFT=$'committed, not pushed: 1a2b3c4 half a feature\n' lab chat-stop demo --force >/dev/null 2>&1 || fail "chat-stop --force refused"
+grep -q '^rm .*lab-demo-chat' "$CALLS" || fail "chat-stop --force did not remove the container"
+lab chat demo >/dev/null 2>&1 || fail "lab chat after chat-stop --force failed"
+ok "chat-stop refuses to lose work that is not pushed, unless forced"
+
 # chat-stop: the container goes away, the project and the agent's home stay.
 : > "$CALLS"
 out="$(lab chat-stop demo 2>&1)" || fail "lab chat-stop failed: $out"
@@ -220,4 +232,4 @@ lab chat demo >/dev/null 2>&1 || fail "lab chat after chat-stop failed"
 grep -q '^run .*--name lab-demo-chat' "$CALLS" || fail "lab chat after chat-stop did not create a new container"
 ok "chat-stop removes the container only, and lab chat creates it again"
 
-echo "PASS $passed/13"
+echo "PASS $passed/14"
