@@ -379,13 +379,38 @@ def pending_messages(notes):
     return max(0, len(re.findall(r"^### ", body, re.M)) - handled)
 
 
-def human_messages(notes):
-    """The human's messages in NOTES.md, oldest first: [{"when", "text", "handled"}]."""
+def notes_line_times(pdir):
+    """{line number: commit time} of NOTES.md on REF, from git blame: the time git recorded,
+    not text an agent wrote."""
+    out = git(pdir, "blame", "--line-porcelain", REF, "--", "NOTES.md")
+    times, n, cur = {}, 0, None
+    for line in out.splitlines():
+        if line.startswith("\t"):
+            n += 1
+            times[n] = cur
+        elif line.startswith("committer-time "):
+            try:
+                cur = int(line.split()[1])
+            except ValueError:
+                cur = None
+    return times
+
+
+def human_messages(notes, times=None):
+    """The human's messages in NOTES.md, oldest first: [{"when", "text", "handled"}].
+    "when" is the git commit time of the heading line when `times` (notes_line_times) is
+    given; the heading's own text is never shown as a time."""
     m = re.search(r"^## Messages from the human\s*$(.*?)(?=^## |\Z)", notes, re.M | re.S)
     out = []
-    for block in re.split(r"^### ", m.group(1) if m else "", flags=re.M)[1:]:
-        head, _, text = block.partition("\n")
-        out.append({"when": short(head.split("·")[0], 40), "text": short(text, 600),
+    pos = m.start(1) if m else 0
+    for block in re.split(r"^(?=### )", m.group(1) if m else "", flags=re.M):
+        start, pos = pos, pos + len(block)
+        if not block.startswith("### "):
+            continue
+        head, _, text = block[4:].partition("\n")
+        ts = (times or {}).get(notes.count("\n", 0, start) + 1)
+        when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(ts)) if ts else ""
+        out.append({"when": when, "text": short(text, 600),
                     "handled": bool(re.search(r"handled by agent\s*\d+", block, re.I))})
     return out[-20:]
 
@@ -558,7 +583,7 @@ def project_info(pdir, now=None, rich=False):
             if ct.isdigit():
                 activity.append({"time": int(ct), "author": author})
         extra = {"history": history, "tasks_per_hour": rate, "eta_seconds": eta, "activity": activity,
-                 "messages": human_messages(notes)}
+                 "messages": human_messages(notes, notes_line_times(pdir))}
 
     finished = exists("DONE.md")
     paused = (pdir / "control" / "PAUSE").exists()
