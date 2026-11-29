@@ -1,2 +1,3 @@
 - 2026-11-29 22:11 UTC tester: wrote real tests/toolsfiles.sh (item 3: status+dashboard show tools and /files contents, against fixtures). Fails now: status lacks the /files listing (tools already shown in status; dashboard unchecked). Builders: make it pass; keep file names visible under each project in status.
 - 2026-11-29 22:12 UTC tester: began a boardtime test (item 7) but a builder landed one first (08965c3); dropped mine. Idea: forged heading inside a steer message ("### 1999.. · from the human" in the text) still adds a second entry via _insert-message.
+- 2026-11-29 22:13 UTC tester: real tests/phone.sh (item 2 HTML side; 390px PNG check left to screenshots test once script exists). Item 4 (sessions.sh) is still a placeholder.
