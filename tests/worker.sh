@@ -123,6 +123,27 @@ got="$(jq -r 'select(.status != "done") | "\(.priority) \(.id): \(.title)"' task
 cd "$T"
 ok "the task listing of the prompt shows open tasks by priority"
 
+# --- what every session is told about git and tools, whatever the project's prompts say
+facts="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^facts_lines() {$/,/^}$/p' "$SRC/worker/loop.sh")"
+[[ "$facts" == *"tools_text()"* && "$facts" == *"facts_lines()"* ]] || fail "tools_text or facts_lines not found in worker/loop.sh"
+eval "$facts"
+grep -q '^\$(facts_lines)$' "$SRC/worker/loop.sh" || fail "the session header no longer carries the lines about git and tools"
+got="$(AGENT_ID=2 PROJECT=demo LAB_TOOLS="ffmpeg" facts_lines)"
+for want in 'your only remote' 'agent-2 <agent-2@lab.local>' 'refuses force-pushes and branch deletions' 'no GitHub token and no `gh`' \
+            'Debian packages added for this project: ffmpeg.' 'no Chromium, no Playwright' './lab tools demo add <package>'; do
+  [[ "$got" == *"$want"* ]] || fail "a worker session is not told: $want"
+done
+[[ "$(AGENT_ID=2 PROJECT=demo LAB_TOOLS= facts_lines)" == *"added for this project: none."* ]] || fail "a project without tools of its own"
+[ "$(printf '%s\n' "$got" | wc -l)" = 2 ] && [ "${#got}" -lt 1500 ] || fail "the lines about git and tools grew: every session pays for them (${#got} characters)"
+# The sentence about the image names what worker/Dockerfile installs, and nothing it doesn't.
+for pkg in git jq ripgrep python3-pip python3-venv build-essential curl unzip; do
+  grep -Eq "^ +.*\b$pkg\b" "$SRC/worker/Dockerfile" || fail "the agents are told about $pkg, which worker/Dockerfile no longer installs"
+done
+grep -q '^FROM node:22-bookworm$' "$SRC/worker/Dockerfile" || fail "the base image changed: bring tools_text in worker/loop.sh in step"
+! grep -Eiq '^[^#]*(chromium|playwright|docker|[^a-z]gh[^a-z])' "$SRC/worker/Dockerfile" || fail "the image gained a browser, docker or gh: bring tools_text in worker/loop.sh in step"
+grep -q "git config --global --replace-all safe.directory" "$SRC/worker/loop.sh" || fail "a chat home's .gitconfig grows at each start again"
+ok "every worker session is told what its remote is, that GitHub is out of reach, and which tools it has"
+
 # --- an idle agent notices a pause quickly
 idle_fn="$(sed -n '/^idle() {$/,/^}$/p' "$SRC/worker/loop.sh")"
 [ -n "$idle_fn" ] || fail "idle not found in worker/loop.sh"

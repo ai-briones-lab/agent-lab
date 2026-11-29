@@ -47,6 +47,7 @@ run="$(grep '^run ' "$CALLS")"
   || fail "chat container not started as expected: $run"
 [[ "$run" == *"$P/chat-home:/home/chat"* ]] || fail "the login directory is not mounted"
 [ "$(stat -c %a "$P/chat-home")" = 700 ] || fail "the login directory must be private"
+[[ "$run" == *"-e LAB_TOOLS= "* ]] || fail "the container is not told that the project has no tools of its own: $run"
 ok "starts one chat container with a private, persistent home"
 
 [[ "$run" != *"--env-file"* && "$run" != *"worker.env"* && "$run" != *"secrets:"* && "$run" != *"secrets/:"* ]] \
@@ -117,6 +118,45 @@ err="$(HOME="$H4" free_hand 2>&1)"
 [ "$(cat "$S")" = 'not json' ] && [[ "$err" == *"not valid JSON"* ]] || fail "a broken settings file was overwritten or passed silently"
 ok "every session in a chat container gets a free hand from the user settings, other settings kept"
 
+# What a chat agent is told about its surroundings: a block in its memory file, written by
+# worker/loop.sh at each start. These are the questions an agent had to ask before.
+notes="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^  lab_notes() {$/,/^  }$/p' -e '/^  chat_notes() {$/,/^  }$/p' "$SRC/worker/loop.sh")"
+[[ "$notes" == *"tools_text()"* && "$notes" == *"lab_notes()"* && "$notes" == *"chat_notes()"* ]] || fail "tools_text, lab_notes or chat_notes not found in worker/loop.sh"
+eval "$notes"
+grep -q '^  chat_notes 2>>' "$SRC/worker/loop.sh" || fail "the chat loop never calls chat_notes"
+H5="$T/home5"; M="$H5/.claude/CLAUDE.md"; mkdir -p "$H5/.claude"
+printf 'my own rule\n\nDocuments the human gives this project without putting them in git are in /files (read-only, filled with "lab files" on the server). Look there when they mention a document.\nlast line\n' > "$M"
+notes_run() { HOME="$H5" PROJECT=demo FILES="$T/nofiles-here" LAB_TOOLS="${1-}" chat_notes; }
+notes_run "ffmpeg graphviz"
+told() { grep -qF -- "$1" "$M" || fail "a chat agent is not told: $1"; }
+told 'projects/demo/upstream.git'                    # what origin is
+told 'gone when the container is recreated'          # the clone does not last, origin and the home do
+told 'It is outside the container and stays'
+told 'git push origin HEAD:main'                     # where to commit
+told 'refuses force-pushes and deletions'
+told 'agent-0 <agent-0@lab.local>'                   # the identity is meant
+told "Don't use the human's name or e-mail on your own"
+told './lab publish demo'                            # GitHub only through the control room
+told 'no GitHub token and no `gh`'
+told 'Nothing brings commits from GitHub into origin'
+told 'one working tree, one index and one checked-out branch'
+told 'ListAgents'; told 'SendMessage'; told 'git worktree add'
+told 'Debian packages added for this project: ffmpeg graphviz.'
+told 'no Chromium, no Playwright'
+told './lab tools demo add <debian package...>'
+grep -q '^my own rule$' "$M" && grep -q '^last line$' "$M" || fail "the agent's own lines were lost: $(cat "$M")"
+! grep -q '^Documents the human gives this project' "$M" || fail "the note of earlier versions stayed next to the block"
+before="$(stat -c %Y%i "$M")"; notes_run "ffmpeg graphviz"
+[ "$(stat -c %Y%i "$M")" = "$before" ] || fail "an up-to-date memory file was rewritten"
+notes_run ""
+[ "$(grep -c '^<!-- lab:begin' "$M")" = 1 ] && grep -qF 'added for this project: none.' "$M" && ! grep -q 'ffmpeg graphviz' "$M" \
+  || fail "the block was not replaced at the next start"
+[ "$(tail -n 3 "$M")" = $'my own rule\n\nlast line' ] || fail "the agent's own lines moved or changed: $(tail -n 5 "$M")"
+sed -i '/^<!-- lab:end -->$/d' "$M"; echo "written after a broken block" >> "$M"
+notes_run ""
+grep -q '^written after a broken block$' "$M" && grep -q '^my own rule$' "$M" || fail "a block without its end marker took the agent's lines with it"
+ok "a chat agent finds in its memory file what lasts, how to use git, what GitHub is to it, the other sessions and its tools"
+
 rm -f "$CALLS" "$CALLS.created"; touch "$CALLS.created"
 
 : > "$CALLS"
@@ -171,4 +211,4 @@ lab chat demo >/dev/null 2>&1 || fail "lab chat after chat-stop failed"
 grep -q '^run .*--name lab-demo-chat' "$CALLS" || fail "lab chat after chat-stop did not create a new container"
 ok "chat-stop removes the container only, and lab chat creates it again"
 
-echo "PASS $passed/12"
+echo "PASS $passed/13"

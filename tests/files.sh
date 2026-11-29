@@ -61,8 +61,8 @@ git -C "$T/lab/projects/demo/view" pull -q 2>/dev/null || true
 ok "documents stay out of the project's repository"
 
 # What agents are told, with the functions of worker/loop.sh run on their own.
-fns="$(sed -n -e '/^files_line() {$/,/^}$/p' -e '/^  files_note() {$/,/^  }$/p' "$SRC/worker/loop.sh")"
-[[ "$fns" == *"files_line()"* && "$fns" == *"files_note()"* ]] || fail "files_line or files_note not found in worker/loop.sh"
+fns="$(sed -n -e '/^files_line() {$/,/^}$/p' -e '/^tools_text() {$/,/^}$/p' -e '/^  lab_notes() {$/,/^  }$/p' -e '/^  chat_notes() {$/,/^  }$/p' "$SRC/worker/loop.sh")"
+[[ "$fns" == *"files_line()"* && "$fns" == *"chat_notes()"* ]] || fail "files_line or chat_notes not found in worker/loop.sh"
 eval "$fns"
 grep -q '^\$(files_line)$' "$SRC/worker/loop.sh" || fail "the session header no longer carries the documents line"
 mkdir "$T/nofiles"
@@ -72,10 +72,10 @@ line="$(FILES="$F" files_line)"
 ok "a worker session is told about documents only when there are some"
 
 H="$T/home"; mkdir -p "$H/.claude"; echo "my own note" > "$H/.claude/CLAUDE.md"
-HOME="$H" FILES="$F" files_note; HOME="$H" FILES="$F" files_note
+HOME="$H" PROJECT=demo FILES="$F" chat_notes; HOME="$H" PROJECT=demo FILES="$F" chat_notes
 [ "$(grep -c -- "$F" "$H/.claude/CLAUDE.md")" = 1 ] && grep -q "my own note" "$H/.claude/CLAUDE.md" || fail "the chat agent's memory file: $(cat "$H/.claude/CLAUDE.md")"
-HOME="$T/home2" FILES="$T/missing" files_note
-[ ! -e "$T/home2/.claude/CLAUDE.md" ] || fail "a note about documents without the folder"
+HOME="$T/home2" PROJECT=demo FILES="$T/missing" chat_notes
+! grep -q -- "$T/missing" "$T/home2/.claude/CLAUDE.md" || fail "a note about documents without the folder"
 ok "a chat agent is told once, in its own memory file, next to what is there"
 
 echo "PASS $passed/6"

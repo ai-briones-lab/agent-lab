@@ -303,6 +303,7 @@ cmd_start() {
       -e "AGENT_ID=$i" -e "AGENT_COUNT=$AGENTS" -e "ROLE=$role" -e "PROJECT=$name" \
       -e "MODEL=$MODEL" -e "SESSION_TIMEOUT=$LAB_SESSION_TIMEOUT" \
       -e "MAX_BUDGET_USD=$LAB_MAX_BUDGET_USD" -e "KEEP_LOGS=$LAB_KEEP_LOGS" \
+      -e "LAB_TOOLS=$(tools_list "$name" | tr '\n' ' ' | sed 's/ $//')" \
       "${UPSTREAM_MOUNTS[@]}" \
       -v "$p/logs/agent-$i:/logs" \
       -v "$p/control:/control:ro" \
@@ -581,6 +582,7 @@ start_chat() { # start_chat <name> <model>
     --label "lab.project=$name" --label "lab.agent=chat" \
     --cpus "$LAB_CPUS" --memory "$LAB_MEMORY" \
     -e MODE=chat -e AGENT_ID=0 -e ROLE=chat -e "PROJECT=$name" -e "MODEL=$model" \
+    -e "LAB_TOOLS=$(tools_list "$name" | tr '\n' ' ' | sed 's/ $//')" \
     "${UPSTREAM_MOUNTS[@]}" \
     -v "$p/logs/chat:/logs" \
     -v "$p/control:/control:ro" \

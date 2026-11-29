@@ -37,7 +37,7 @@ if [ "${MODE:-}" = chat ]; then export HOME=/home/chat; else export HOME=/tmp/ho
 mkdir -p "$HOME" "$LOGS"
 git config --global user.name "agent-$AGENT_ID"
 git config --global user.email "agent-$AGENT_ID@lab.local"
-git config --global --add safe.directory '*'
+git config --global --replace-all safe.directory '*'   # a chat home lasts: --add would grow the file at each start
 git config --global pull.rebase true
 git config --global init.defaultBranch main
 
@@ -56,6 +56,25 @@ files_line() {
   echo "- The human gave this project $n document(s) that are not in git: ${FILES:-/files} (read-only). Look there when a task refers to a document or needs reference material; don't copy large files into the repo."
 }
 
+# What the image holds, for the agents: they guess otherwise, and have noted browsers that
+# are not there. Keep the first sentence in step with worker/Dockerfile (tests/worker.sh
+# compares them). LAB_TOOLS is the project's own package list ("lab tools"), given to the
+# container when it is created, which is also when its image is built.
+tools_text() {
+  local own="none"
+  [ -z "${LAB_TOOLS:-}" ] || own="$LAB_TOOLS"
+  echo "Debian 12 with Node 22 (npm), Python 3 (pip, venv), git, jq, ripgrep, curl, unzip, build-essential and Claude Code. Debian packages added for this project: $own. There is no browser (no Chromium, no Playwright), no Docker and no \`gh\`, and you are not root: \`apt-get\` and \`sudo\` don't work. Check with \`command -v <tool>\` before you rely on a tool or write down that it exists."
+}
+
+# Git and tools as they are in a worker container, for the session header: without these
+# lines agents ask, or assume GitHub.
+facts_lines() {
+  cat <<EOF
+- Git: \`origin\` (/upstream) is the project's shared repository on the lab server and your only remote. Commit on \`main\` under the identity that is set (agent-$AGENT_ID <agent-$AGENT_ID@lab.local>: the lab tells the agents' task locks apart by that name) and push to \`origin\`. It refuses force-pushes and branch deletions, so a pushed commit or branch stays for good: push no branch but \`main\`. It is not GitHub: this container has no GitHub token and no \`gh\`, so there are no pull requests or issues. The human publishes \`main\` when they choose (\`./lab publish\`, on the server).
+- Tools: $(tools_text) When a task needs a system tool that is missing, don't build a substitute: write under **Decisions** in \`NOTES.md\` which Debian package is needed and for what, and go on with what can be done. The human adds it with \`./lab tools $PROJECT add <package>\` on the server.
+EOF
+}
+
 header() {
   cat <<EOF
 # Session context (written by the lab loop)
@@ -63,6 +82,7 @@ header() {
 - Session started $(date -u '+%Y-%m-%d %H:%M UTC'). Hard time limit: $SESSION_TIMEOUT, then you are stopped mid-work. Commit and push early and often.
 - No human is watching this session and nobody will answer questions. Make reasonable decisions and record them in the project's notes.
 - The environment variable AGENT_ID=$AGENT_ID is set; use it to seed anything random (like test sampling).
+$(facts_lines)
 $(files_line)
 
 ---
@@ -210,15 +230,63 @@ if [ "${MODE:-}" = chat ]; then
       echo "free_hand: $f is not valid JSON, left as it is: side sessions will ask before they act" >&2
     fi
   }
-  # A chat agent has no session header: its own memory file tells it about the documents.
-  files_note() {
-    local f="$HOME/.claude/CLAUDE.md"
-    [ -d "${FILES:-/files}" ] || return 0
-    grep -qs -- "${FILES:-/files}" "$f" && return 0
-    mkdir -p "$HOME/.claude"
-    printf '%s\n' "Documents the human gives this project without putting them in git are in ${FILES:-/files} (read-only, filled with \"lab files\" on the server). Look there when they mention a document." >> "$f"
+  # A chat agent has no session header: what it must know about its surroundings (what
+  # lasts, git, GitHub, the other sessions, tools) goes into its own memory file, which
+  # every session in this container reads, "lab ask" and "lab chat --new" included.
+  lab_notes() {
+    cat <<EOF
+<!-- lab:begin (the lab writes this block again at each start of the container: what you change between the two markers is lost, the rest of the file is yours) -->
+## Where you are: the chat agent of project "$PROJECT" in Agent Lab
+You run in a container on the human's lab server. The human talks to you from the Claude app. The lab's control room, another Claude session on that server, runs the \`./lab\` commands for the human and may hand you a message with \`./lab ask\`. You cannot run \`./lab\`: when something below needs it, ask the human to tell the control room.
+
+### What lasts and what does not
+- \`/work/repo\`: your clone and working tree. It lives in the container: a restart keeps it, but it is gone when the container is recreated (\`./lab chat-stop\`, new tools, a new worker image). The same holds for \`/tmp\` and for whatever you install. What is not pushed is lost then.
+- \`origin\` = \`/upstream\`: the project's repository, \`projects/$PROJECT/upstream.git\` on the server. It is outside the container and stays. It is your only remote.
+- \`/home/chat\`: your home (memory, settings, the login). It is on the server and stays, but it is not versioned, and it is deleted with the project.
+$( [ ! -d "${FILES:-/files}" ] || echo "- \`${FILES:-/files}\`: documents the human gives this project without putting them in git (read-only, filled on the server, see \`./lab files\`). Look there when they mention a document." )
+
+### Git
+- Commit on \`main\` and push with \`git push origin HEAD:main\`, unless the human asks for something else. The human, the control room (\`./lab view\`), \`./lab publish\` and \`./lab upgrade\` read \`main\` of origin and nothing else. Nobody pushes for you.
+- origin refuses force-pushes and deletions, on every branch. A pushed commit cannot be rewritten and a pushed branch cannot be removed: don't amend or rebase what is pushed, and push no other branch unless the human asks for it. A local branch costs nothing.
+- When a push is rejected, someone else pushed (another session, a worker team, the lab itself with \`./lab steer\` or a license at publishing): \`git pull --rebase\`, then push again.
+- Your commits carry \`agent-0 <agent-0@lab.local>\`. The lab sets that in \`~/.gitconfig\` at each start of the container and it is what is meant, also in a repository whose earlier commits carry the human's name, and it stays in the commits when the project is published. Don't use the human's name or e-mail on your own. If they ask for another identity, set it in the clone (\`git config user.name ...\`, \`git config user.email ...\` in \`/work/repo\`); it holds until the container is recreated.
+
+### GitHub
+- origin is not GitHub, and nothing keeps the two in step. The only way out is \`./lab publish $PROJECT\`, which the control room runs on the server when the human asks. It pushes \`main\` of origin, and no other branch and no tag, to the repository named \`$PROJECT\` under the lab's GitHub account (\`LAB_GITHUB_OWNER\`), creating it private if it does not exist. It is a plain push: it fails if that repository has commits origin lacks. If the project has no license file, publishing first commits the lab's default license to \`main\`.
+- So commits that are ahead of GitHub wait until the human asks for a publish. Say so when it matters; don't look for another way.
+- Nothing brings commits from GitHub into origin. A project started from a GitHub repository (\`--from\`) is a copy of that repository's default branch as it was that day; where it came from is not recorded. To take newer commits from a public repository, fetch its URL yourself, merge (pushed commits can't be rebased) and push to origin.
+- This container has no GitHub token and no \`gh\`: no pull requests, issues, releases, Actions or private repositories. Public pages and repositories can be read without one. Never ask for a token in the chat. What needs an account on GitHub, the human does there.
+
+### Other sessions in this clone
+- Every session with you works in \`/work/repo\`: up to four from the Claude app, each \`./lab ask\`, each \`./lab chat --new\`. They share one working tree, one index and one checked-out branch.
+- Run \`git status\` before you edit. Uncommitted changes that are not yours belong to another session: leave them, and commit your own files by name (\`git add <paths>\`, not \`git add -A\`).
+- Switching branch, \`git stash\`, \`git reset --hard\` and a rebase change the files under every other session. Stay on \`main\` there. For work on another branch, use a tree of your own: \`git worktree add /work/<branch> -b <branch>\`. If it has to happen in \`/work/repo\`, find the other sessions with ListAgents, ask them with SendMessage, and wait for their answer.
+
+### Tools
+- $(tools_text)
+- What installs without root (\`python3 -m venv\`, \`pip\`, \`npm\`) works, and is gone with the container unless it is under \`/home/chat\`. A browser does not install that way: it needs system packages.
+- For a system package, ask the human to tell the control room: \`./lab tools $PROJECT add <debian package...>\` (\`chromium\`, \`ffmpeg\`, ...). Your container is then recreated (\`./lab chat-stop $PROJECT\`, \`./lab chat $PROJECT\`): every session with you closes and the clone is made anew, so push first. What no Debian package provides has to go into the worker image, in the lab's own project.
+<!-- lab:end -->
+EOF
   }
-  files_note 2>>"$LOGS/loop.err"
+  # The block goes at the top of the memory file, in place of the one from the last start;
+  # the agent's and the human's own lines are kept. A block whose end marker is gone is
+  # left alone, so that nothing of theirs is cut away with it.
+  chat_notes() {
+    local f="$HOME/.claude/CLAUDE.md" t; t="$f.tmp.$$"
+    mkdir -p "$HOME/.claude"
+    {
+      lab_notes
+      [ ! -f "$f" ] || awk -v whole="$(grep -c '^<!-- lab:end -->$' "$f")" '
+        whole > 0 && index($0, "<!-- lab:begin") == 1 { skip = 1; next }
+        skip { if ($0 == "<!-- lab:end -->") { skip = 0; whole-- } next }
+        index($0, "Documents the human gives this project without putting them in git are in ") == 1 { next }   # the note of earlier versions
+        !seen && $0 == "" { next }
+        { if (!seen) print ""; seen = 1; print }' "$f"
+    } > "$t" || { rm -f "$t"; return 1; }
+    if cmp -s "$t" "$f"; then rm -f "$t"; else mv -f "$t" "$f"; fi
+  }
+  chat_notes 2>>"$LOGS/loop.err"
   share_login
   # Remote Control redraws its screen into the log all day (over a megabyte an hour): start
   # it over when it gets large. ./lab status only reads its last lines.

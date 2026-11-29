@@ -58,6 +58,7 @@ ok "add builds a layer on the worker image and keeps the list with the project"
 [ "$(grep -c '^run ' "$CALLS")" = 2 ] || fail "the worker containers were not recreated: $(cat "$CALLS")"
 grep '^run ' "$CALLS" | while read -r line; do [[ "$line" == *" lab-tools-demo:latest" ]] || fail "a recreated worker does not run the project's image: $line"; done
 [ "$(grep -n '^stop ' "$CALLS" | head -n 1 | cut -d: -f1)" -lt "$(grep -n '^run ' "$CALLS" | head -n 1 | cut -d: -f1)" ] || fail "workers were not stopped before being recreated"
+grep '^run ' "$CALLS" | while read -r line; do [[ "$line" == *"-e LAB_TOOLS=ffmpeg graphviz "* ]] || fail "a recreated worker is not told its tools: $line"; done
 [[ "$out" == *"recreating the 2 worker container(s)"* ]] || fail "add does not say that workers are recreated: $out"
 ok "a change recreates the project's worker containers on the new image"
 
@@ -68,6 +69,7 @@ grep -q '^build -t lab-tools-demo:latest -$' "$CALLS" || fail "start does not br
 : > "$CALLS"
 lab chat demo >/dev/null 2>&1 || fail "lab chat failed"
 [[ "$(grep '^run ' "$CALLS")" == *" lab-tools-demo:latest" ]] || fail "the chat agent does not get the project's tools"
+[[ "$(grep '^run ' "$CALLS")" == *"-e LAB_TOOLS=ffmpeg graphviz "* ]] || fail "the chat agent is not told its tools"
 ok "the tools survive container recreation, for workers and the chat agent"
 
 out="$(lab status demo 2>&1)" || fail "lab status failed: $out"
