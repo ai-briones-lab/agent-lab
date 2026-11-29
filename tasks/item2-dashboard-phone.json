@@ -1,1 +1,12 @@
-{"id": "item2-dashboard-phone", "title": "Item 2: tests/dashboard.sh checks viewport tag and phone layout of both views; 390px screenshots show no sideways scroll (depends on item 1)", "priority": 3, "verify": ["tests/phone.sh passes (stub-based, fails without the change)", "./test.sh shows no new failures", "Open the 390px PNGs"], "status": "todo", "notes": ""}
+{
+  "id": "item2-dashboard-phone",
+  "title": "Item 2: tests/dashboard.sh checks viewport tag and phone layout of both views; 390px screenshots show no sideways scroll (depends on item 1)",
+  "priority": 3,
+  "verify": [
+    "tests/phone.sh passes (stub-based, fails without the change)",
+    "./test.sh shows no new failures",
+    "Open the 390px PNGs"
+  ],
+  "status": "done",
+  "notes": "tests/phone.sh and tests/screenshots.sh pass (390px PNG exactly 390 wide); no code change needed"
+}
