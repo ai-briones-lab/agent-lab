@@ -120,6 +120,27 @@ for want in 'Tasks done over time' 'Last 24 hours' 'In progress Â· 3' 'Up next Â
 done
 ok "project page has the chart, timeline, tasks and messages"
 
+# --- themes: the look is the viewer's choice, kept in a cookie
+get / > "$T/page"
+grep -q '<html lang=en data-theme=mono class=t-mono>' "$T/page" || fail "themes: mono should be the default look"
+for t in mono paper tokyo ember sand phosphor; do
+  grep -q "href='?theme=$t'" "$T/page" || fail "themes: no link to choose $t"
+  grep -q ":root\[data-theme=$t\]{" "$T/page" || fail "themes: no palette for $t"
+done
+hdr="$(curl -s -D - -o /dev/null "localhost:$PORT/p/pixel-quest?theme=tokyo" | tr -d '\r')"
+grep -q '^HTTP/1.[01] 303' <<<"$hdr" && grep -q '^Location: /p/pixel-quest$' <<<"$hdr" \
+  || fail "themes: choosing one should lead back to the same page"
+grep -q '^Set-Cookie: theme=tokyo; Path=/; ' <<<"$hdr" || fail "themes: the choice is not kept in a cookie"
+curl -sf -H 'Cookie: other=1; theme=sand' "localhost:$PORT/p/pixel-quest" > "$T/page"
+grep -q '<html lang=en data-theme=sand class=t-ember>' "$T/page" || fail "themes: the cookie's theme is not used"
+grep -q "href='?theme=sand' class=on" "$T/page" || fail "themes: the theme in use is not marked"
+# A name the dashboard does not know changes nothing, in the address or in the cookie.
+[ "$(curl -s -o /dev/null -w '%{http_code}' "localhost:$PORT/?theme=nope")" = 200 ] || fail "themes: an unknown name should be ignored"
+curl -s -D - -o /dev/null "localhost:$PORT/?theme=%3Cscript%3E" | grep -qi '^Set-Cookie' && fail "themes: a cookie for an unknown name"
+curl -sf -H 'Cookie: theme=nope' "localhost:$PORT/" | grep >/dev/null 'data-theme=mono class=t-mono' \
+  || fail "themes: an unknown cookie should give the default look"
+ok "themes: mono by default, a cookie keeps the viewer's choice, unknown names are ignored"
+
 get /p/markdown-lsp | grep >/dev/null 'bootstrapping' || fail "bootstrapping project page"
 get /api/status | python3 -c '
 import json, sys

@@ -5,6 +5,10 @@ Standard library only. The pages are plain server-rendered HTML that work withou
 JavaScript (they reload themselves). With JavaScript, /app.js swaps in fresh content
 every few seconds and adds tooltips. Nothing here changes a project, and every string
 that comes from an agent (commits, tasks, notes, logs, state) is escaped.
+
+The look is a terminal's: one monospace font, hairlines, no decoration. It comes in a few
+themes (THEMES); the viewer picks one with the links at the foot of a page, and the choice
+is kept in a cookie of their browser.
 """
 import html
 import json
@@ -31,12 +35,6 @@ STATES = {
 }
 
 CSS = """
-:root{color-scheme:light;--bg:#f6f6f4;--card:#fff;--ink:#191919;--mute:#666;--line:#e7e7e7;--axis:#c2c2c2;
---series:#257de0;--good:#0aac23;--warn:#fbb315;--bad:#dc3c3d;--idle:#8a8a84;
---good-ink:#006c10;--warn-ink:#8f5f00;--bad-ink:#b3262a;--shadow:0 1px 2px rgba(0,0,0,.04),0 4px 16px rgba(0,0,0,.04)}
-@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#0b0b0b;--card:#191919;--ink:#efefef;--mute:#9c9c9c;
---line:#303030;--axis:#474747;--series:#338ced;--idle:#777;--good-ink:#53c556;--warn-ink:#fbb315;--bad-ink:#f0787a;
---shadow:none}}
 *{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
 body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 a{color:inherit;text-decoration:none}a:hover{text-decoration:underline}
@@ -103,7 +101,7 @@ border-bottom:1px solid var(--line);font-size:13px}
 .facts div{min-width:0}.facts .k{font-size:12px;color:var(--mute)}.facts .v{font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .legend{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12px;color:var(--mute);margin-bottom:10px}
 .legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px;vertical-align:-1px;background:var(--c)}
-.legend .lg-line{height:2px;vertical-align:3px;border-radius:0}.legend .tick{width:2px;border-radius:0;margin-left:4px}
+.legend .lg-seg{--c:var(--series)}.legend .lg-line{height:2px;vertical-align:3px;border-radius:0}.legend .tick{width:2px;border-radius:0;margin-left:4px}
 .chart{position:relative;height:170px;margin:6px 34px 0 30px}
 .plot{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
 .plot .total{stroke:var(--axis);stroke-width:1.5}
@@ -154,7 +152,147 @@ body[data-f=error] .ln:not(.k-error):not(.k-retry){display:none}
 #tip{position:fixed;z-index:9;pointer-events:none;max-width:260px;padding:6px 9px;border-radius:8px;font-size:12px;line-height:1.4;
 background:var(--ink);color:var(--bg);white-space:pre-line;box-shadow:0 4px 14px rgba(0,0,0,.25);display:none}
 [data-tip]{cursor:default}
+body,code,.mono,pre,.ln,.filters button{font-family:var(--mono)}
+body{font-size:13px;line-height:1.55}code,.mono,pre{font-size:12px}
+.card{border-radius:0;box-shadow:none}
+.crumbs{font-size:14px}.logo{width:auto;height:auto;background:none;border-radius:0;color:var(--series)}
+.logo:before{content:">_"}
+h2{font-size:15px}h3{font-size:12px;letter-spacing:.08em}
+.tile .v{font-size:24px}.pct{font-size:28px}
+.pill{border-radius:0;background:none;padding:0;gap:0;color:var(--ci);font-weight:500}
+.pill i{margin-right:6px;font-size:10px}
+.bar{height:10px;gap:0}.bar span{border-radius:0}
+.chip{border-radius:0;background:none;border:1px solid var(--line);font-weight:500}
+.seg{border-radius:0;box-shadow:none;height:12px}.legend i{border-radius:0}
+.ring .fg{stroke-linecap:butt}.ring circle{stroke-width:7}
+.agent,.task,.commit,.msg,.alert,.ln{font-size:13px}
+.filters button{border-radius:0}#tip{border-radius:0}
+.spark path,.plot path{stroke-width:1.5}
+.themes{padding:0 0 28px;font-size:12px;color:var(--mute);display:flex;flex-wrap:wrap;gap:2px 12px}
+.themes a.on{color:var(--ink)}.themes a.on:before{content:"["}.themes a.on:after{content:"]"}
 """
+
+# The looks. A theme is a palette and a family of rules; "mono" follows the system's light or dark
+# setting, the others are fixed. The choice is a cookie, set by the links at the foot of each page.
+THEMES = {"mono": "mono", "paper": "mono", "tokyo": "tokyo", "ember": "ember", "sand": "ember", "phosphor": "phosphor"}
+DEFAULT_THEME = "mono"
+PALETTES = {
+    "mono": "color-scheme:dark;--bg:#0a0a0a;--card:#0a0a0a;--ink:#ededed;--mute:#8a8a8a;--line:#242424;--axis:#3d3d3d;"
+            "--series:#ededed;--good:#ff6a1a;--warn:#f5c518;--bad:#ff4d4d;--idle:#666;"
+            "--good-ink:#ff7a33;--warn-ink:#f5c518;--bad-ink:#ff6b6b",
+    "paper": "color-scheme:light;--bg:#fafaf7;--card:#fafaf7;--ink:#141414;--mute:#6a6a66;--line:#e3e3de;--axis:#bdbdb7;"
+             "--series:#141414;--good:#e8590c;--warn:#d99a00;--bad:#d32f2f;--idle:#8a8a84;"
+             "--good-ink:#c2410c;--warn-ink:#8f5f00;--bad-ink:#b3262a",
+    "tokyo": "color-scheme:dark;--bg:#16161e;--card:#1a1b26;--ink:#c0caf5;--mute:#7f88b3;--line:#292e42;--axis:#414868;"
+             "--series:#7aa2f7;--good:#9ece6a;--warn:#e0af68;--bad:#f7768e;--idle:#565f89;"
+             "--good-ink:#9ece6a;--warn-ink:#e0af68;--bad-ink:#f7768e;--accent:#bb9af7;--strip:#1f2335",
+    "ember": "color-scheme:dark;--bg:#1d2021;--card:#282828;--ink:#ebdbb2;--mute:#a89984;--line:#3c3836;--axis:#665c54;"
+             "--series:#fabd2f;--good:#b8bb26;--warn:#fe8019;--bad:#fb4934;--idle:#928374;"
+             "--good-ink:#b8bb26;--warn-ink:#fe8019;--bad-ink:#fb4934;--aqua:#8ec07c",
+    "sand": "color-scheme:light;--bg:#fbf1c7;--card:#f6e9b9;--ink:#3c3836;--mute:#7c6f64;--line:#dfcfa4;--axis:#bdae93;"
+            "--series:#b57614;--good:#79740e;--warn:#af3a03;--bad:#cc241d;--idle:#928374;"
+            "--good-ink:#79740e;--warn-ink:#af3a03;--bad-ink:#9d0006;--aqua:#427b58",
+    "phosphor": "color-scheme:dark;--bg:#030603;--card:#060b06;--ink:#b9f6c1;--mute:#5f9368;--line:#17361c;--axis:#2a5c33;"
+                "--series:#3dff7f;--good:#3dff7f;--warn:#ffc53d;--bad:#ff5f56;--idle:#4f7a56;"
+                "--good-ink:#3dff7f;--warn-ink:#ffc53d;--bad-ink:#ff6e66",
+}
+FAMILIES = {
+    "mono": """
+.card{border:0;border-top:1px solid var(--axis);padding:14px 0 6px;background:none}
+.grid,.stack{gap:26px}.projects{gap:30px 40px}.cols{gap:26px 48px}
+.tiles{gap:0;border-bottom:1px solid var(--line);margin-bottom:26px}.tile{border:0;padding:4px 14px 14px 0}
+.tile .v,.pct{font-weight:300;font-size:34px;letter-spacing:-.03em}
+h3{text-transform:lowercase;letter-spacing:0;font-size:13px;font-weight:500;color:var(--ink)}
+h3:before{content:"$ ";color:var(--good)}
+h2:before{content:"~/";color:var(--mute);font-weight:400}
+.logo{color:var(--good)}
+.top{background:var(--bg);backdrop-filter:none;-webkit-backdrop-filter:none}
+.pill{font-weight:400}
+.p-done{--c:var(--ink);--ci:var(--ink)}
+.bar{height:3px}.b-doing{background:var(--good)}
+.seg{background:color-mix(in srgb,var(--ink) 72%,var(--bg));height:8px;top:3px}.seg.live{background:var(--good)}
+.legend i.lg-seg{--c:color-mix(in srgb,var(--ink) 72%,var(--bg))}
+.ring circle{stroke-width:3}
+.t-doing .g,.k-tool:before{color:var(--good)}.t-done .g{color:var(--mute)}
+.alerts{border-top-color:var(--warn);padding:6px 0;margin-bottom:26px}
+.spark .area,.plot .area{opacity:.07}
+.chip{border:0;color:var(--mute);padding:0}
+.themes{border-top:1px solid var(--line);padding-top:12px}
+""",
+    "tokyo": """
+.card{border-radius:8px;border:1px solid var(--line);overflow:hidden}
+.card>h3:first-child{margin:-16px -16px 14px;padding:7px 16px;background:var(--strip);border-bottom:1px solid var(--line);color:var(--accent)}
+.card>h3:first-child:before{content:"● ● ●  ";letter-spacing:0;color:var(--axis)}
+.sec>h3{color:var(--accent)}
+.top{background:var(--strip);border-bottom:0;backdrop-filter:none;-webkit-backdrop-filter:none}
+.top .wrap{height:34px;max-width:none;padding:0}
+.crumbs{background:var(--series);color:var(--bg);height:34px;line-height:34px;padding:0 14px;font-weight:700}
+.crumbs a{color:var(--bg);opacity:.75}.crumbs .sep{color:var(--bg);opacity:.5}.logo{color:var(--bg)}
+#live{background:var(--line);height:34px;line-height:34px;padding:0 14px;color:var(--ink)}
+.pill{background:color-mix(in srgb,var(--c) 14%,transparent);padding:1px 8px;border-radius:4px}
+.p-done{--c:var(--accent);--ci:var(--accent)}
+.bar{height:6px;gap:2px}.bar span{border-radius:3px}
+.chip{border-radius:4px;border:0;background:var(--line)}
+.seg{border-radius:3px}
+.tile .k,h2 a{color:var(--series)}
+.commit code{color:var(--warn)}.task code{color:var(--idle)}
+.k-tool:before{color:var(--accent)}
+""",
+    "ember": """
+.card{border:1px solid var(--line);border-left:3px solid var(--axis)}
+h3{display:inline-block;background:var(--series);color:var(--bg);padding:1px 8px;letter-spacing:.06em}
+.sec>h3{background:var(--aqua)}
+.top{background:var(--card);border-bottom:2px solid var(--series);backdrop-filter:none;-webkit-backdrop-filter:none}
+.tile{border-left-color:var(--series)}.tile .k{text-transform:uppercase;letter-spacing:.06em;font-size:11px}
+.pill{background:var(--c);color:var(--bg);padding:0 7px;font-weight:700}
+.pill i{color:var(--bg)}
+.p-idle{--c:var(--axis)}
+.p-done{--c:var(--aqua);--ci:var(--aqua)}
+.bar{-webkit-mask:repeating-linear-gradient(90deg,#000 0 6px,transparent 6px 8px);mask:repeating-linear-gradient(90deg,#000 0 6px,transparent 6px 8px)}
+.b-doing{background:var(--warn)}
+.seg{background:var(--aqua)}.seg.live{background:var(--good)}
+.legend i.lg-seg{--c:var(--aqua)}
+.commit code{color:var(--series)}.task code{color:var(--idle)}
+h2 a,h2{color:var(--series)}
+.k-tool:before{color:var(--aqua)}
+""",
+    "phosphor": """
+body{background:radial-gradient(ellipse at 50% 0,#07130a 0,#030603 70%) fixed}
+.card{border:1px solid var(--axis);position:relative}
+.card>h3:first-child,.sec>h3{color:var(--series);text-shadow:0 0 8px color-mix(in srgb,var(--series) 60%,transparent)}
+.card>h3:first-child{position:absolute;top:-9px;left:10px;background:var(--bg);padding:0 8px;margin:0}
+.card>h3:first-child:before{content:"┤ ";color:var(--axis)}
+.card>h3:first-child:after{content:" ├";color:var(--axis)}
+.card:has(>h3:first-child){padding-top:20px}
+h2,.tile .v,.pct,.ring div{color:var(--series);text-shadow:0 0 10px color-mix(in srgb,var(--series) 45%,transparent)}
+.tile .v small,.pct small,.ring div small{text-shadow:none}
+.top{background:var(--bg);border-bottom:1px solid var(--axis);backdrop-filter:none;-webkit-backdrop-filter:none}
+.pill:before{content:"[";color:var(--mute);margin-right:1px}
+.pill:after{content:"]";color:var(--mute);margin-left:1px}
+.p-done{--c:var(--good);--ci:var(--mute)}
+.bar{-webkit-mask:repeating-linear-gradient(90deg,#000 0 6px,transparent 6px 8px);mask:repeating-linear-gradient(90deg,#000 0 6px,transparent 6px 8px)}
+.b-doing{background:color-mix(in srgb,var(--series) 40%,var(--card))}
+.seg{background:color-mix(in srgb,var(--series) 55%,var(--card))}
+.legend i.lg-seg{--c:color-mix(in srgb,var(--series) 55%,var(--card))}
+""",
+}
+
+
+def theme_css():
+    """The palettes, then each family's rules under its class on <html> (.t-mono, ...)."""
+    out = [":root{--mono:ui-monospace,\"JetBrains Mono\",\"SF Mono\",SFMono-Regular,Menlo,Consolas,\"DejaVu Sans Mono\",monospace;"
+           + PALETTES[DEFAULT_THEME] + "}"]
+    out += [f":root[data-theme={name}]{{{vars_}}}" for name, vars_ in PALETTES.items()]
+    out.append(f"@media (prefers-color-scheme:light){{:root[data-theme=mono]{{{PALETTES['paper']}}}}}")
+    for family, rules in FAMILIES.items():
+        for rule in rules.split("}"):
+            sel, _, body = rule.partition("{")
+            if body.strip():
+                out.append(",".join(f".t-{family} {x.strip()}" for x in sel.split(",")) + "{" + body.strip() + "}")
+    return "\n".join(out)
+
+
+CSS = theme_css() + CSS
 
 JS = r"""(() => {
   const main = document.querySelector('main'), live = document.getElementById('live');
@@ -548,7 +686,7 @@ def timeline(p, now):
     axis = "".join(f"<span>{'now' if i == 4 else e(clock(t0 + span * i / 4))}</span>" for i in range(5))
     title = "Last 24 hours" if span >= DAY - 1 else f"Since the start ({dur(span)})"
     return (f"<section class=card><h3>{title}</h3><div class=legend>"
-            "<span><i style='--c:var(--series)'></i>Session</span><span><i style='--c:var(--good)'></i>Running now</span>"
+            "<span><i class=lg-seg></i>Session</span><span><i style='--c:var(--good)'></i>Running now</span>"
             "<span><i style='--c:var(--bad)'></i>Failed</span><span><i class=tick style='--c:var(--ink)'></i>Commit</span></div>"
             f"{''.join(lanes)}<div class='xax tl-ax'>{axis}</div></section>")
 
@@ -673,22 +811,34 @@ def html_log(pdir, agent):
 
 # ---------------------------------------------------------------- page shell and server
 
+_request = threading.local()   # the theme of the request being answered (each request has its thread)
+
+
+def theme_bg(theme):
+    return re.search(r"--bg:(#\w+)", PALETTES[theme]).group(1)
+
+
 def page(title, crumbs, body, refresh, notes=()):
     colour = "#dc3c3d" if any(n[0] == "bad" for n in notes) else "#fbb315" if notes else "#0aac23"
     icon = quote(f"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='4' "
                  f"fill='#191919'/><circle cx='8' cy='8' r='4' fill='{colour}'/></svg>")
     if notes:
         title = f"({len(notes)}) {title}"
-    return (f"<!doctype html><html lang=en><head><meta charset=utf-8>"
-            f"<meta name=viewport content='width=device-width,initial-scale=1,viewport-fit=cover'>"
-            f"<meta name=theme-color content='#f6f6f4' media='(prefers-color-scheme:light)'>"
-            f"<meta name=theme-color content='#0b0b0b' media='(prefers-color-scheme:dark)'>"
+    theme = getattr(_request, "theme", DEFAULT_THEME)
+    if theme == "mono":   # the one theme that follows the system's light or dark setting
+        bar = (f"<meta name=theme-color content='{theme_bg('paper')}' media='(prefers-color-scheme:light)'>"
+               f"<meta name=theme-color content='{theme_bg('mono')}' media='(prefers-color-scheme:dark)'>")
+    else:
+        bar = f"<meta name=theme-color content='{theme_bg(theme)}'>"
+    picker = "".join(f"<a href='?theme={t}'{' class=on aria-current=true' if t == theme else ''}>{t}</a>" for t in THEMES)
+    return (f"<!doctype html><html lang=en data-theme={theme} class=t-{THEMES[theme]}><head><meta charset=utf-8>"
+            f"<meta name=viewport content='width=device-width,initial-scale=1,viewport-fit=cover'>{bar}"
             f"<meta name=apple-mobile-web-app-capable content=yes><meta name=mobile-web-app-capable content=yes>"
             f"<noscript><meta http-equiv=refresh content={int(refresh)}></noscript>"
             f"<link rel=icon href=\"data:image/svg+xml,{icon}\"><title>{e(title)}</title><style>{CSS}</style></head>"
             f"<body><div class=top><div class=wrap><div class=crumbs>{crumbs}</div>"
             f"<span id=live>updated {time.strftime('%H:%M:%S')}</span></div></div>"
-            f"<div class=wrap><main>{body}</main></div><script src='/app.js'></script></body></html>")
+            f"<div class=wrap><main>{body}</main><nav class=themes aria-label=Theme><span>theme</span>{picker}</nav></div><script src='/app.js'></script></body></html>")
 
 
 _cache, _cache_lock = {}, threading.Lock()
@@ -721,8 +871,21 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
-        path = urlparse(self.path).path.rstrip("/") or "/"
+        url = urlparse(self.path)
+        path = url.path.rstrip("/") or "/"
         now = time.time()
+        # The look is the viewer's choice, kept in a cookie: "?theme=<name>" on any page sets it.
+        m = re.fullmatch(r"theme=([a-z]+)", url.query)
+        if m and m.group(1) in THEMES:
+            self.send_response(303)
+            self.send_header("Location", quote(path))
+            self.send_header("Set-Cookie", f"theme={m.group(1)}; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly")
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        m = re.search(r"(?:^|;\s*)theme=([a-z]+)(?:;|$)", self.headers.get("Cookie", ""))
+        _request.theme = m.group(1) if m and m.group(1) in THEMES else DEFAULT_THEME
         try:
             if path == "/":
                 return self.send(200, html_overview([info(d, now) for d in labstat.project_dirs()], now))
