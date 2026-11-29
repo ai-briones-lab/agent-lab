@@ -685,6 +685,10 @@ def render_text(projects, now):
                 out.append(f"      now: {a['last_actions'][-1][1]}")
         if p["chat"]:
             out.append(f"  chat agent {chat_text(p['chat'], now)}")
+            if p["name"] == LAB_ROOT.name:
+                # The Claude app files the control room under its folder's name, which is this project's.
+                out.append(f"      in the Claude app: this agent's sessions are titled \"{p['name']}...\" (environment"
+                           f" {p['name']}:repo); the control room's are titled \"Control room\" or \"control-room-...\"")
         if p["tools"]:
             out.append("  tools: " + ", ".join(p["tools"]))
         if p["locks"]:

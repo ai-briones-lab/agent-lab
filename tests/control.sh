@@ -54,7 +54,19 @@ out="$(lab control --restart 2>&1)" || fail "--restart without a control room fa
 grep -q '^new-session' "$CALLS" && ! grep -q '^kill-session' "$CALLS" || fail "--restart without a control room did not just start one"
 ok "--restart starts the control room when none runs"
 
+# What the Claude app shows: a fake claude records how Remote Control is started.
+printf '#!/bin/sh\nprintf "%%s\\n" "$@" > "%s"\nsleep 30\n' "$T/claude-args" > "$T/bin/claude"
+chmod +x "$T/bin/claude"
+mkdir -p "$T/home"
+(HOME="$T/home" timeout 5 "$T/lab/lab" control --foreground >/dev/null 2>&1) || true
+args="$(cat "$T/claude-args" 2>/dev/null)" || fail "Remote Control was not started"
+grep -A1 -x -- '--name' <<<"$args" | grep -x 'Control room' >/dev/null || fail "sessions are not named \"Control room\": $args"
+grep -A1 -x -- '--remote-control-session-name-prefix' <<<"$args" | grep -x 'control-room' >/dev/null || fail "new sessions do not start with control-room: $args"
+# The project in which the lab is developed is named like the lab's folder: neither name may title a session.
+! grep -i -x -e 'agent[ -]lab' -e 'lab' -e "$(basename "$T/lab")" <<<"$args" >/dev/null || fail "a session title can be mistaken for a project's chat agent: $args"
+ok "its sessions show in the Claude app as \"Control room\", not under a project's name"
+
 if lab control --bogus >/dev/null 2>&1; then fail "unknown option accepted"; fi
 ok "refuses unknown options"
 
-echo "PASS $passed/5"
+echo "PASS $passed/6"

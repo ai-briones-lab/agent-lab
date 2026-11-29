@@ -1149,8 +1149,11 @@ cmd_control() {
     # /lab-status and /lab-logs: a plugin whose commands run without a model call. Sessions
     # take it from the environment; a project's settings cannot name a plugin folder.
     export CLAUDE_CODE_PLUGIN_DIRS="$LAB_ROOT/.claude/lab-local${CLAUDE_CODE_PLUGIN_DIRS:+:$CLAUDE_CODE_PLUGIN_DIRS}"
+    # The name and the prefix title the control room's sessions in the Claude app. They must
+    # not be the lab's or the folder's name: the project in which the lab is developed is
+    # called like the folder, and its chat agent's sessions carry that name.
     while true; do
-      claude remote-control --name "Agent Lab" --remote-control-session-name-prefix lab \
+      claude remote-control --name "Control room" --remote-control-session-name-prefix control-room \
         --spawn same-dir --capacity "$LAB_RC_CAPACITY" --permission-mode default || true
       echo "remote-control exited; restarting in 15s (Ctrl+C now to quit)"
       sleep 15
@@ -1174,7 +1177,7 @@ cmd_control() {
     say "control room already running (attach: tmux attach -t lab-control)"; return 0
   fi
   tmux new-session -d -s lab-control "$LAB_ROOT/lab control --foreground"
-  say "control room started in tmux session 'lab-control'."
+  say "control room started in tmux session 'lab-control'. In the Claude app its sessions are titled \"Control room\" or \"control-room-...\"."
   say "First time: run 'tmux attach -t lab-control', answer the one-time prompts, press space for the QR code, then Ctrl+B D to detach."
 }
 

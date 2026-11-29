@@ -62,7 +62,7 @@ It copies the setup Anthropic described in [Building a C compiler with a team of
 
 ## Using it from your phone
 
-Open the Claude app, tap **Code**, and open the **Agent Lab** session or start a new session on your server. Then just talk to it:
+Open the Claude app, tap **Code**, and open the **Control room** session or start a new session on your server (the app lists the server under the name of the lab's folder; sessions started there are titled `control-room-...`). Then just talk to it:
 
 - *"New project: a CLI that converts my bank's CSV exports into a monthly budget report. 3 agents."* It asks a couple of questions, writes a spec, shows you a summary, and launches after you say go.
 - *"How are my projects doing?"*

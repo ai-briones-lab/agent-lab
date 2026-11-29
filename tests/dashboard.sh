@@ -31,6 +31,14 @@ grep -q '■ house-docs \[chat\] chat only, no worker team' <<<"$out" || fail "s
 grep -q 'chat agent running · 1 session open in the Claude app · last active 2m ago' <<<"$out" || fail "status: open chat sessions missing"
 ok "status lists the chat agent and its open sessions"
 
+# A project named like the lab's folder (the one the lab is developed in): say which sessions are whose.
+! grep -q 'control room' <<<"$out" || fail "status: a note about the control room where no name clashes"
+ln -s "$T/lab" "$T/house-docs"
+same="$(LAB_ROOT="$T/house-docs" stat status house-docs)"
+grep -A1 'chat agent running' <<<"$same" | grep >/dev/null 'this agent.s sessions are titled "house-docs\.\.\." (environment house-docs:repo); the control room.s are titled "Control room"' \
+  || fail "status: nothing tells the control room from the chat agent of a project named like the lab's folder: $same"
+ok "status tells the control room's sessions from those of a project named like the lab's folder"
+
 head -n 1 <<<"$out" | grep >/dev/null 'workers use your Claude plan.*not a bill.*plan token stored · API key stored' || fail "status: billing mode missing"
 grep -q '■ tiny-db .*all plan usage at API prices, not a bill' <<<"$out" || fail "status: plan usage should not read as a bill"
 grep -q '■ invoice-parser .*est. \$[0-9.]* (24h \$[0-9.]*)$' <<<"$out" || fail "status: API spend should stay a plain estimate"
