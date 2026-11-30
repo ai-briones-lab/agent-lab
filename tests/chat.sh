@@ -29,7 +29,7 @@ case "$1" in
   exec) # "lab chat-stop" asks the clone what is not pushed: its own commands, run on a clone here
     if [[ "$*" == *"git worktree list"* ]]; then
       [ -z "${STUB_EXEC_FAILS:-}" ] || exit 1
-      [ -z "${STUB_CLONE:-}" ] || sh -c "$(printf '%s' "${@: -1}" | sed "s|/work/repo|$STUB_CLONE|")"
+      [ -z "${STUB_CLONE:-}" ] || sh -c "$(printf '%s' "${@: -1}" | sed "s|/work/repo /work;|$STUB_CLONE ${STUB_WS:-/nonexistent};|")"
       exit 0
     fi
     # "lab chat --new": the session script would write its link; the stub does it in its place
@@ -155,7 +155,7 @@ told './lab publish demo'                            # GitHub only through the c
 told 'no GitHub token and no `gh`'
 told 'Nothing brings commits from GitHub into origin'
 told 'one working tree, one index and one checked-out branch'
-told 'ListAgents'; told 'SendMessage'; told 'git worktree add'
+told 'ListAgents'; told 'SendMessage'; told 'worktree add /work/<branch> -b <branch>'
 told 'Debian packages added for this project: ffmpeg graphviz.'
 told 'no Chromium, no Playwright'
 told './lab tools demo add <debian package...>'
@@ -224,14 +224,20 @@ keeps() { # keeps <what>: chat-stop must refuse, name <what>, and leave the cont
     || fail "chat-stop does not show what would be lost ($1) and how to go on, or it stopped the container: $out"
 }
 echo draft > "$C/draft.md";                                    keeps "changed, not committed, in $C: ?? draft.md"
-git -C "$C" add -A; git -C "$C" commit -q -m "half a feature"; keeps "committed, not pushed: $(git -C "$C" rev-parse --short HEAD) half a feature"
+git -C "$C" add -A; git -C "$C" commit -q -m "half a feature"; keeps "committed, not pushed, in $C: $(git -C "$C" rev-parse --short HEAD) half a feature"
 git -C "$C" pull -q --rebase origin main; git -C "$C" push -q origin HEAD:main
 git -C "$C" worktree add -q "$T/agent-tree" -b side; echo x > "$T/agent-tree/side.txt"; keeps "in $T/agent-tree: ?? side.txt"
 rm "$T/agent-tree/side.txt"; git -C "$C" worktree remove "$T/agent-tree"; git -C "$C" branch -q -D side
 git -C "$C" checkout -q --detach; git -C "$C" commit -q --allow-empty -m "on no branch"; keeps "on no branch"
 git -C "$C" checkout -q main
-echo y >> "$C/draft.md"; git -C "$C" stash -q;                 keeps "stashed: stash@{0}"
+echo y >> "$C/draft.md"; git -C "$C" stash -q;                 keeps "stashed, in $C: stash@{0}"
 git -C "$C" stash drop -q
+# The workspace is a clone in the container too: a plan that was not pushed is work.
+W="$T/agent-ws"; git clone -q -b main "$P/workspace.git" "$W" 2>/dev/null || fail "the project has no workspace to clone"
+export STUB_WS="$W"
+echo next > "$W/.planning/STATE.md";                           keeps "changed, not committed, in $W: ?? .planning/STATE.md"
+git -C "$W" add -A; git -C "$W" commit -q -m "state";          keeps "committed, not pushed, in $W: $(git -C "$W" rev-parse --short HEAD) state"
+git -C "$W" push -q origin HEAD:main
 : > "$CALLS"
 if out="$(STUB_CLONE="$C" STUB_EXEC_FAILS=1 lab chat-stop demo 2>&1)"; then fail "a clone that could not be looked into was thrown away: $out"; fi
 [[ "$out" == *"did not answer"* ]] || fail "chat-stop does not say that it could not check: $out"

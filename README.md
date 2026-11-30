@@ -105,12 +105,22 @@ From your computer, use the same session at https://claude.ai/code, the dashboar
 
 ## How a project runs
 
-1. `lab new` creates `projects/<name>/upstream.git` with your `SPEC.md`, the agent prompts in `.lab/`, `NOTES.md`, `notes/` and `current_tasks/`, then starts the containers.
-2. **Agent 1 bootstraps** (`.lab/INIT_PROMPT.md`): a skeleton, `test.sh` (with a `--fast` sample mode), and the task list, one file per task in `tasks/`. The other agents wait for `.lab/bootstrapped`.
-3. **Every session after that** (`.lab/AGENT_PROMPT.md`), each agent clones the repo fresh, reads the spec, notes and git log, claims one task with a lock file, works on it, tests, updates its task file and its own notes, pushes, and releases the lock. Then the session ends and the loop starts a new one.
+A project is two git repositories. The **code** (`projects/<name>/upstream.git`) is what you asked for and the only thing that is ever published. The **workspace** (`projects/<name>/workspace.git`) is where the agents stand and keep what is theirs: their `CLAUDE.md`, `.claude/`, plans in `.planning/`, and a worker team's spec, task list, locks and notes. In a container the workspace is `/work` and the code is the repository inside it, `/work/repo`. Nothing of the lab is added to the code.
+
+1. `lab new` creates both, puts your `SPEC.md`, the agent prompts in `.lab/`, `NOTES.md`, `notes/` and `current_tasks/` into the workspace, then starts the containers.
+2. **Agent 1 bootstraps** (`.lab/INIT_PROMPT.md`): in the code, a skeleton and `test.sh` (with a `--fast` sample mode); in the workspace, the task list, one file per task in `tasks/`. The other agents wait for `.lab/bootstrapped`.
+3. **Every session after that** (`.lab/AGENT_PROMPT.md`), each agent clones both afresh, reads the spec, notes and git log, claims one task with a lock file (the push to the workspace decides who has it), works on it in the code, tests, pushes the code, updates its task file and its own notes, and releases the lock. Then the session ends and the loop starts a new one.
 4. When everything in the definition of done is verified, an agent writes `DONE.md` and all agents go idle.
 
-You can edit `.lab/AGENT_PROMPT.md` in a project's repo to change how its agents behave, or `templates/` to change it for future projects. A project keeps the prompts it was created with: a change to `templates/` (also one that comes with an upgrade) only reaches new projects.
+### A worker team in a project you already have
+
+`./lab team <name> --spec FILE` gives an existing project a worker team, beside its chat agent if it has one (this is how a team works on the lab itself). The team's board goes into the workspace and its code to a branch of its own, `team` (`--branch` names another), so `main` stays what you publish and upgrade from. The project's chat agent leads the team from its own clones, with nothing to carry: it fetches the branch and merges what is good into `main`, and it gives directions by committing a message or a task to the workspace. The code repository refuses a `main` that carries a team's files (`.lab/`, `current_tasks/`). A later `lab team` starts on a fresh board and keeps the earlier one under `.planning/teams/`.
+
+`./lab import <name> <other>` brings the `main` of another project of the lab into this one as the branch `from-<other>`, for its chat agent to look at and merge.
+
+Projects created before workspaces keep their layout (a team's files in the code) and go on working; nothing migrates them yet. A chat-only one whose code is clean gets its workspace when its chat container is next created.
+
+You can edit `.lab/AGENT_PROMPT.md` in a project's workspace to change how its agents behave, or `templates/` to change it for future projects. A project keeps the prompts it was created with: a change to `templates/` (also one that comes with an upgrade) only reaches new projects.
 
 ### Keeping sessions cheap
 
@@ -135,17 +145,19 @@ agent-lab/
   CLAUDE.md, .claude/           instructions and permissions for the control room
   .claude/lab-local/            plugin: slash commands that run without a model call (/lab-status, /lab-logs)
   worker/                       Dockerfile and loop.sh for agent containers
-  templates/                    prompts, NOTES.md and SPEC template copied into new projects
+  templates/                    prompts, NOTES.md, the workspace's CLAUDE.md and the SPEC template for new projects
   drafts/                       specs the control room writes before launching
   secrets/worker.env            worker credentials: plan token and/or API key (chmod 600)
   secrets/worker.mode           which of the two workers get: plan or api (./lab auth)
   secrets/github.env            optional GitHub token for ./lab publish (chmod 600)
   secrets/chat-login/           claude.ai login shared by all chat agents (./lab chat-login, once)
   projects/<name>/
-    upstream.git                the shared repo: the real project
+    upstream.git                the code: the real project, all that is published
+    workspace.git               the agents' workspace: their CLAUDE.md, plans, a team's board and locks
     tools                       Debian packages its agents get on top of the worker image (./lab tools)
     files/                      documents you give the agents outside git (./lab files), read-only in /files
-    view/                       a clone for you to read; ./lab steer pushes from here
+    view/                       a clone of the code for you to read (./lab view)
+    workspace/                  a clone of the workspace to read; ./lab steer pushes from here
     logs/agent-N/               session logs (stream-json), sessions.tsv, state.json
     logs/chat/                  the chat agent's state and log; asks/ holds ./lab ask messages and answers
     chat-home/                  the chat agent's home: its settings, memory and session transcripts

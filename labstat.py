@@ -36,8 +36,27 @@ def run(cmd, timeout=10, stdin=None):
 
 
 def git(pdir, *args, stdin=None):
+    """Git in the project's code repository."""
     rc, out = run(["git", "--git-dir", str(pdir / "upstream.git"), *args], stdin=stdin)
     return out if rc == 0 else ""
+
+
+def state_repo(pdir):
+    """The repository that holds a worker team's bookkeeping (board, locks, notes): the
+    project's workspace, or, in a project from before workspaces, the code itself."""
+    ws = pdir / "workspace.git"
+    return ws if ws.is_dir() else pdir / "upstream.git"
+
+
+def sgit(pdir, *args):
+    rc, out = run(["git", "--git-dir", str(state_repo(pdir)), *args])
+    return out if rc == 0 else ""
+
+
+def code_ref(env):
+    """The branch a worker team's code goes to: main, or the one "lab team" was given."""
+    b = env.get("BRANCH", "")
+    return f"refs/heads/{b}" if re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,39}", b) else REF
 
 
 def read_kv(path):
@@ -408,7 +427,7 @@ def is_done(task):
 def cat_blobs(pdir, shas):
     """The contents of blobs, in order, read with a single git process."""
     try:
-        out = subprocess.run(["git", "--git-dir", str(pdir / "upstream.git"), "cat-file", "--batch"],
+        out = subprocess.run(["git", "--git-dir", str(state_repo(pdir)), "cat-file", "--batch"],
                              input=("\n".join(shas) + "\n").encode(), capture_output=True, timeout=20).stdout
     except (OSError, subprocess.TimeoutExpired):
         return []
@@ -432,13 +451,13 @@ def tasks_at(pdir, rev):
     """The tasks at a revision: one file per task in tasks/, or the tasks.json of older projects.
     None when there is no task list. Raises ValueError when tasks.json isn't JSON."""
     files = {}
-    for line in git(pdir, "ls-tree", "-l", rev, "tasks/").splitlines():
+    for line in sgit(pdir, "ls-tree", "-l", rev, "tasks/").splitlines():
         meta, _, path = line.partition("\t")
         m = meta.split()
         if len(m) == 4 and m[1] == "blob" and path.endswith(".json") and m[3].isdigit() and int(m[3]) <= TASK_FILE_MAX:
             files[path] = m[2]
     if not files:
-        raw = git(pdir, "show", f"{rev}:tasks.json")
+        raw = sgit(pdir, "show", f"{rev}:tasks.json")
         return task_items(raw) if raw else None
     files = dict(sorted(files.items())[:500])
     missing = sorted({sha for sha in files.values() if sha not in _BLOBS})
@@ -466,7 +485,7 @@ _HISTORY = {}  # (project dir, commit sha) -> (done, total): a commit never chan
 def task_history(pdir, limit=120):
     """Tasks done and total after each commit that touched the task list, oldest first."""
     out = []
-    for line in git(pdir, "log", "-n", str(limit), "--format=%H%x09%ct", REF, "--", "tasks.json", "tasks").splitlines():
+    for line in sgit(pdir, "log", "-n", str(limit), "--format=%H%x09%ct", REF, "--", "tasks.json", "tasks").splitlines():
         sha, _, ct = line.partition("\t")
         if not ct.isdigit():
             continue
@@ -508,20 +527,21 @@ def project_info(pdir, now=None, rich=False):
     roles = [r.strip() for r in env.get("ROLES", "").split(",")]
 
     commits = []
-    for line in git(pdir, "log", "-n", "10", "--format=%h%x09%ct%x09%an%x09%s", REF).splitlines():
+    code = code_ref(env)
+    for line in git(pdir, "log", "-n", "10", "--format=%h%x09%ct%x09%an%x09%s", code).splitlines():
         p = line.split("\t", 3)
         if len(p) == 4 and p[1].isdigit():
             commits.append({"sha": p[0], "time": int(p[1]), "author": p[2], "subject": p[3]})
-    count = git(pdir, "rev-list", "--count", REF).strip()
+    count = git(pdir, "rev-list", "--count", code).strip()
 
     def exists(path):
-        return bool(git(pdir, "ls-tree", "--name-only", REF, path).strip())
+        return bool(sgit(pdir, "ls-tree", "--name-only", REF, path).strip())
 
     locks = []
-    for path in git(pdir, "ls-tree", "--name-only", REF, "current_tasks/").splitlines():
+    for path in sgit(pdir, "ls-tree", "--name-only", REF, "current_tasks/").splitlines():
         if path.endswith(".gitkeep"):
             continue
-        first = git(pdir, "show", f"{REF}:{path}").strip().splitlines()
+        first = sgit(pdir, "show", f"{REF}:{path}").strip().splitlines()
         locks.append({"task": Path(path).stem, "info": short(first[0] if first else "", 100)})
 
     tasks = None
@@ -538,7 +558,7 @@ def project_info(pdir, now=None, rich=False):
              "lock": held.get(str(t.get("id")), ""), "notes": short(t.get("notes", ""), 300)}
             for t in items[:500]]}
 
-    notes = git(pdir, "show", f"{REF}:NOTES.md")
+    notes = sgit(pdir, "show", f"{REF}:NOTES.md")
     dock = docker_agents(name)
     try:
         n_agents = int(env.get("AGENTS", "0") or 0)
@@ -553,7 +573,7 @@ def project_info(pdir, now=None, rich=False):
         history = task_history(pdir)
         rate, eta = pace(history, now) if tasks and tasks.get("total") else (None, None)
         activity = []
-        for line in git(pdir, "log", "-n", "2000", f"--since={int(now - 86400)}", "--format=%ct%x09%an", REF).splitlines():
+        for line in git(pdir, "log", "-n", "2000", f"--since={int(now - 86400)}", "--format=%ct%x09%an", code).splitlines():
             ct, _, author = line.partition("\t")
             if ct.isdigit():
                 activity.append({"time": int(ct), "author": author})
@@ -600,6 +620,8 @@ def project_info(pdir, now=None, rich=False):
         "cost_plan_24h": sum(a["cost_plan_24h"] for a in agents),
         "auth": auth_info(),
         "model": env.get("MODEL", ""),
+        "branch": code[len("refs/heads/"):],
+        "workspace": (pdir / "workspace.git").is_dir(),
         "created": int(env["CREATED"]) if env.get("CREATED", "").isdigit() else None,
         **extra,
     }
@@ -683,7 +705,7 @@ def render_text(projects, now):
     out = [auth_text(projects[0]["auth"]), ""]
     for p in projects:
         last = f"last commit {ago(p['commits'][0]['time'], now)} ago" if p["commits"] else "no commits"
-        out.append(f"■ {p['name']} [{p['state']}] {progress_text(p)} · {p['commit_count']} commits · {last}"
+        out.append(f"■ {p['name']} [{p['state']}] {progress_text(p)} · {p['commit_count']} commits{'' if p['branch'] == 'main' else ' on ' + p['branch']} · {last}"
                    f" · {cost_text(p)}")
         if not p["docker_ok"]:
             out.append("  (docker not reachable: agent states may be out of date)")

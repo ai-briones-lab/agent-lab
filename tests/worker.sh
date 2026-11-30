@@ -91,14 +91,16 @@ cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/templates" "$T/lab/"
 : > "$T/lab/lab.conf"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$T/docker"; chmod +x "$T/docker"
 LAB_DOCKER="$T/docker" "$T/lab/lab" new demo --spec "$SRC/templates/SPEC.example.md" --no-start >/dev/null 2>&1 || fail "lab new failed"
-V="$T/lab/projects/demo/view"
+# The team's files are in the project's workspace; its code holds nothing of the lab.
+V="$T/lab/projects/demo/workspace"
+[ -z "$(git -C "$T/lab/projects/demo/view" ls-files)" ] || fail "lab new put files into the code: $(git -C "$T/lab/projects/demo/view" ls-files | head -n 3)"
 [ -e "$V/notes/.gitkeep" ] || fail "a new project has no notes/ folder for the agents' own logs"
 grep -qx 'NOTES.md merge=union' "$V/.gitattributes" || fail "NOTES.md is not merged by union"
 ! grep -q '^## Log' "$V/NOTES.md" || fail "the shared NOTES.md still has a log every agent appends to"
 
 # Two agents add a line to the same section of NOTES.md, and each writes its own notes file.
-git clone -q "$T/lab/projects/demo/upstream.git" -b main "$T/a1"
-git clone -q "$T/lab/projects/demo/upstream.git" -b main "$T/a2"
+git clone -q "$T/lab/projects/demo/workspace.git" -b main "$T/a1"
+git clone -q "$T/lab/projects/demo/workspace.git" -b main "$T/a2"
 for n in 1 2; do
   ( cd "$T/a$n"
     sed -i "s/^## Decisions\$/## Decisions\n- agent $n decided something/" NOTES.md

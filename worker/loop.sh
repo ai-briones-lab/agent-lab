@@ -3,7 +3,13 @@
 # One iteration = a fresh clone of the shared repo + one headless Claude Code session.
 #
 # Mounts (set up by ./lab start):
-#   /upstream  shared bare git repo (only objects/ and refs/ are writable)
+#   /upstream  shared bare git repo of the code (only objects/ and refs/ are writable)
+#   /outer     shared bare git repo of the agents' workspace, in a project that has one
+#
+# In a project with a workspace, sessions start in /work, a clone of /outer: the agents'
+# own files (CLAUDE.md, .claude/, plans, a worker team's board, locks and notes). The code is
+# a repository of its own inside it, /work/repo, a clone of /upstream. In a project from
+# before workspaces there is only /work/repo, and a team's files are in the code.
 #   /logs      this agent's log folder on the host (read-write)
 #   /control   project control folder on the host (read-only; PAUSE file lives here)
 #   /files     documents the human gave the project outside git (read-only)
@@ -16,9 +22,13 @@ PROJECT="${PROJECT:-project}"
 SESSION_TIMEOUT="${SESSION_TIMEOUT:-3h}"
 KEEP_LOGS="${KEEP_LOGS:-200}"
 UPSTREAM=/upstream
+OUTER=/outer
 LOGS=/logs
 CONTROL=/control
 WORK=/work/repo
+BRANCH="${BRANCH:-main}"   # where a worker team's code goes
+# Where sessions start: the workspace if the project has one, else the code.
+if [ -d "$OUTER" ]; then ROOT=/work; else ROOT="$WORK"; fi
 
 # Empty lines in secrets/worker.env arrive as empty variables: drop them so they can't shadow the real credential.
 [ -n "${ANTHROPIC_API_KEY:-}" ] || unset ANTHROPIC_API_KEY
@@ -94,6 +104,50 @@ git config --global --replace-all safe.directory '*'   # a chat home lasts: --ad
 git config --global pull.rebase true
 git config --global init.defaultBranch main
 
+# Claude Code reads a folder's CLAUDE.md and settings only when the folder is trusted, and
+# nobody can answer the trust dialog or the "Enable Remote Control?" prompt in here: accept
+# both up front. Only while Claude Code is not running: it rewrites ~/.claude.json all the time.
+trust_dir() { # trust_dir <folder>
+  local cfg="$HOME/.claude.json"
+  [ -s "$cfg" ] || echo '{}' > "$cfg"
+  jq --arg d "$1" '.hasCompletedOnboarding = true | .remoteDialogSeen = true
+    | .projects[$d] = ((.projects[$d] // {}) + {hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true})' \
+    "$cfg" > "$cfg.tmp" && mv -f "$cfg.tmp" "$cfg"
+}
+
+# fresh_clones: what a worker session starts from. Fails when a clone does.
+fresh_clones() {
+  cd /
+  if [ "$ROOT" = "$WORK" ]; then
+    rm -rf "$WORK"
+    git clone -q -b main "$UPSTREAM" "$WORK"
+  else
+    find "$ROOT" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null
+    git clone -q -b main "$OUTER" "$ROOT" && git clone -q -b "$BRANCH" "$UPSTREAM" "$WORK"
+  fi
+}
+
+# kept_clones: a chat agent's clones outlive the start that made them. The workspace is
+# fetched into the folder as it is, because the code's clone may be in it already.
+kept_clones() {
+  if [ "$ROOT" != "$WORK" ] && [ ! -d "$ROOT/.git" ]; then
+    git init -q "$ROOT" && git -C "$ROOT" remote add origin "$OUTER" && git -C "$ROOT" fetch -q origin \
+      && git -C "$ROOT" checkout -q -f -B main --track origin/main || { rm -rf "$ROOT/.git"; return 1; }
+  fi
+  if [ ! -d "$WORK/.git" ]; then
+    rm -rf "$WORK"
+    git clone -q -b main "$UPSTREAM" "$WORK" || return 1
+  fi
+}
+
+# Claude Code keeps a project's memory under the folder its sessions start in. A chat agent
+# that moves from /work/repo to the workspace takes its memory along, once.
+move_memory() {
+  local old="$HOME/.claude/projects/-work-repo/memory" new="$HOME/.claude/projects/-work/memory"
+  [ "$ROOT" != "$WORK" ] && [ -d "$old" ] && [ ! -e "$new" ] || return 0
+  mkdir -p "${new%/*}" && cp -a "$old" "$new"
+}
+
 state() { # state <state> [detail]  -> /logs/state.json, read by the dashboard
   local detail="${2:-}"
   detail="${detail//\\/}"; detail="${detail//\"/}"
@@ -122,8 +176,13 @@ tools_text() {
 # Git and tools as they are in a worker container, for the session header: without these
 # lines agents ask, or assume GitHub.
 facts_lines() {
+  local where="\`origin\` (/upstream) is the project's shared repository on the lab server and your only remote. Commit on \`main\`" only="\`main\`"
+  if [ "${ROOT:-}" = /work ]; then
+    where="two repositories, each with its own \`origin\` on the lab server and no other remote: the workspace you stand in (\`/work\`, branch \`main\`: the team's board, locks and notes, never published) and the code in \`/work/repo\` (branch \`$BRANCH\`). Commit workspace files in the first and code in the second, never one in the other"
+    only="\`main\` in the workspace and \`$BRANCH\` in the code"
+  fi
   cat <<EOF
-- Git: \`origin\` (/upstream) is the project's shared repository on the lab server and your only remote. Commit on \`main\` under the identity that is set ($PROJECT/agent-$AGENT_ID <agent-$AGENT_ID@lab.local>: the lab tells the agents' task locks apart by that name) and push to \`origin\`. It refuses force-pushes and branch deletions, so a pushed commit or branch stays for good: push no branch but \`main\`. It is not GitHub: this container has no GitHub token and no \`gh\`, so there are no pull requests or issues. The human publishes \`main\` when they choose (\`./lab publish\`, on the server). Commit messages: a hook ends each \`git commit\` with \`Assisted-by:\` (the model)${LAB_GIT_COAUTHOR:+ and the human as \`Co-authored-by:\`}: write neither yourself, keep the attribution lines Claude Code asks for (the hook reads the model from them and removes them), never use \`--no-verify\`, and after a revert or cherry-pick run \`git commit --amend --no-edit\`, which the hook does not see otherwise.
+- Git: $where under the identity that is set ($PROJECT/agent-$AGENT_ID <agent-$AGENT_ID@lab.local>: the lab tells the agents' task locks apart by that name) and push to \`origin\`. It refuses force-pushes and branch deletions, so a pushed commit or branch stays for good: push no branch but $only. It is not GitHub: this container has no GitHub token and no \`gh\`, so there are no pull requests or issues. The human publishes \`main\` of the code when they choose (\`./lab publish\`, on the server). Commit messages: a hook ends each \`git commit\` with \`Assisted-by:\` (the model)${LAB_GIT_COAUTHOR:+ and the human as \`Co-authored-by:\`}: write neither yourself, keep the attribution lines Claude Code asks for (the hook reads the model from them and removes them), never use \`--no-verify\`, and after a revert or cherry-pick run \`git commit --amend --no-edit\`, which the hook does not see otherwise.
 - Tools: $(tools_text) When a task needs a system tool that is missing, don't build a substitute: write under **Decisions** in \`NOTES.md\` which Debian package is needed and for what, and go on with what can be done. The human adds it with \`./lab tools $PROJECT add <package>\` on the server.
 EOF
 }
@@ -135,6 +194,7 @@ header() {
 - Session started $(date -u '+%Y-%m-%d %H:%M UTC'). Hard time limit: $SESSION_TIMEOUT, then you are stopped mid-work. Commit and push early and often.
 - No human is watching this session and nobody will answer questions. Make reasonable decisions and record them in the project's notes.
 - The environment variable AGENT_ID=$AGENT_ID is set; use it to seed anything random (like test sampling).
+$( [ "$ROOT" != /work ] || echo "- The code branch of this team is \`$BRANCH\`: \`/work/repo\` has it checked out, and code is pushed with \`git -C /work/repo push origin HEAD:$BRANCH\`." )
 $(facts_lines)
 $(files_line)
 
@@ -215,21 +275,11 @@ trap on_signal TERM INT
 if [ "${MODE:-}" = chat ]; then
   unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN   # would take priority over the login
   [ -n "${MODEL:-}" ] && export ANTHROPIC_MODEL="$MODEL"
-  if [ ! -d "$WORK/.git" ]; then
-    rm -rf "$WORK"
-    git clone -q -b main "$UPSTREAM" "$WORK" 2>>"$LOGS/loop.err" || { state error "git clone failed, see loop.err"; nap 60; exit 1; }
-  fi
-  cd "$WORK" || exit 1
+  kept_clones 2>>"$LOGS/loop.err" || { state error "git clone failed, see loop.err"; nap 60; exit 1; }
+  cd "$ROOT" || exit 1
   commit_hook "$WORK" 2>>"$LOGS/loop.err"   # this clone outlives the start that made it
-  # Nobody can answer the workspace trust dialog or the "Enable Remote Control?" prompt
-  # in here: accept both up front.
-  trust_repo() {
-    local cfg="$HOME/.claude.json"
-    [ -s "$cfg" ] || echo '{}' > "$cfg"
-    jq --arg d "$WORK" '.hasCompletedOnboarding = true | .remoteDialogSeen = true
-      | .projects[$d] = ((.projects[$d] // {}) + {hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true})' \
-      "$cfg" > "$cfg.tmp" && mv -f "$cfg.tmp" "$cfg"
-  }
+  [ "$ROOT" = "$WORK" ] || commit_hook "$ROOT" 2>>"$LOGS/loop.err"
+  move_memory 2>>"$LOGS/loop.err"
   # One login for all chat agents: the credentials file in $HOME is a link to the copy in
   # /login (secrets/chat-login on the host), so a sign-in or token refresh by one agent
   # reaches the others. Claude Code may replace the link with a regular file when it
@@ -288,23 +338,38 @@ if [ "${MODE:-}" = chat ]; then
   # lasts, git, GitHub, the other sessions, tools) goes into its own memory file, which
   # every session in this container reads, "lab ask" and "lab chat --new" included.
   lab_notes() {
+    local ws=0; [ "${ROOT:-}" != /work ] || ws=1
     cat <<EOF
 <!-- lab:begin (the lab writes this block again at each start of the container: what you change between the two markers is lost, the rest of the file is yours) -->
 ## Where you are: the chat agent of project "$PROJECT" in Agent Lab
 You run in a container on the human's lab server. The human talks to you from the Claude app. The lab's control room, another Claude session on that server, runs the \`./lab\` commands for the human and may hand you a message with \`./lab ask\`. You cannot run \`./lab\`: when something below needs it, ask the human to tell the control room.
 
+$( [ "$ws" = 0 ] || cat <<WS
+### Two repositories: your workspace and the code
+- \`/work\` is the **workspace**, where every session starts: a git repository for what belongs to the agents of this project and is never published. Its \`CLAUDE.md\` is read at each start and is yours to keep true; plans and state go in \`.planning/\`, skills, scripts and agent definitions in \`.claude/\` (written through the links in \`.agent/\`, which need no prompt). Its origin is \`/outer\`, \`projects/$PROJECT/workspace.git\` on the server.
+- \`/work/repo\` is the **code**, a separate repository inside it: the only thing that is published or upgraded from. Its origin is \`/upstream\`, \`projects/$PROJECT/upstream.git\`. No agent file goes there (plans, notes, prompts, task lists, locks): origin refuses a \`main\` that carries \`.lab/\` or \`current_tasks/\`.
+- The git status shown at the start of a session is the workspace's. For the code: \`git -C /work/repo status\`. Each repository has its own commits and its own push; what is said under Git below holds for both.
+
+### A worker team in this project
+- The control room can give this project a worker team (\`./lab team $PROJECT --spec FILE\`), and you lead it. Its board is in the workspace: \`SPEC.md\`, \`tasks/<id>.json\`, \`current_tasks/\` (locks), \`NOTES.md\`, \`notes/agent-N.md\`, \`DONE.md\`. Run \`git pull\` in \`/work\` to see where it stands.
+- Its code goes to the branch named in \`/work/.lab/branch\` (\`team\` unless the human chose another), never to \`main\`. See it with \`git -C /work/repo fetch\` and \`git -C /work/repo log main..origin/team\`. Merge what is good into \`main\` (\`git merge origin/team\`, tests, push): \`main\` is yours and the human's. To give the team your newer \`main\`, merge it into the branch and push that (\`git push origin HEAD:team\` from a tree that has the merge); never rebase a pushed branch.
+- Directions: add a message to \`/work/NOTES.md\` under **Messages from the human**, as \`### <UTC time> · from the lead\` and the text below it, commit and push in \`/work\`. Workers look there at each pull, treat it as top priority and mark it handled. A new task is a file \`tasks/<id>.json\` in the format of the others. Deleting \`DONE.md\` sets a finished team to work again.
+- Starting, stopping and scaling the team is the control room's (\`./lab start\`, \`stop\`, \`pause\`, \`status $PROJECT\`): ask the human.
+WS
+)
+
 ### What lasts and what does not
-- \`/work/repo\`: your clone and working tree. It lives in the container: a restart keeps it, but it is gone when the container is recreated (\`./lab chat-stop\`, new tools, a new worker image). \`./lab chat-stop\` looks first: it stops when a tree, a branch or a stash here holds work that is not on origin, until the human has it thrown away. The same holds for \`/tmp\` and for whatever you install. What is not pushed is lost then.
-- \`origin\` = \`/upstream\`: the project's repository, \`projects/$PROJECT/upstream.git\` on the server. It is outside the container and stays. It is your only remote.
-- \`/home/chat\`: your home (memory, settings, the login). It is on the server and stays, but it is not versioned, and it is deleted with the project.
+- $( if [ "$ws" = 1 ]; then echo "\`/work\` and \`/work/repo\`: your clones and working trees. They live"; else echo "\`/work/repo\`: your clone and working tree. It lives"; fi ) in the container: a restart keeps $( [ "$ws" = 1 ] && echo them || echo it ), but $( [ "$ws" = 1 ] && echo "they are" || echo "it is" ) gone when the container is recreated (\`./lab chat-stop\`, new tools, a new worker image). \`./lab chat-stop\` looks first: it stops when a tree, a branch or a stash here holds work that is not on origin, until the human has it thrown away. The same holds for \`/tmp\` and for whatever you install. What is not pushed is lost then.
+- $( if [ "$ws" = 1 ]; then echo "The two origins, \`projects/$PROJECT/workspace.git\` and \`projects/$PROJECT/upstream.git\` on the server, are outside the container and stay. They are your only remotes."; else echo "\`origin\` = \`/upstream\`: the project's repository, \`projects/$PROJECT/upstream.git\` on the server. It is outside the container and stays. It is your only remote."; fi )
+- \`/home/chat\`: your home (memory, settings, the login). It is on the server and stays, but it is not versioned, and it is deleted with the project.$( [ "$ws" = 0 ] || echo " What should be versioned belongs in the workspace." )
 $( [ ! -d "${FILES:-/files}" ] || echo "- \`${FILES:-/files}\`: documents the human gives this project without putting them in git (read-only, filled on the server, see \`./lab files\`). Look there when they mention a document." )
 
 ### Git
-- Commit on \`main\` and push with \`git push origin HEAD:main\`, unless the human asks for something else. The human, the control room (\`./lab view\`), \`./lab publish\` and \`./lab upgrade\` read \`main\` of origin and nothing else. Nobody pushes for you.
+- Commit on \`main\` and push with \`git push origin HEAD:main\`, unless the human asks for something else. The human, the control room (\`./lab view\`), \`./lab publish\` and \`./lab upgrade\` read \`main\` of $( [ "$ws" = 1 ] && echo "the code's origin" || echo origin ) and nothing else. Nobody pushes for you.
 - origin refuses force-pushes and deletions, on every branch. A pushed commit cannot be rewritten and a pushed branch cannot be removed: don't amend or rebase what is pushed, and push no other branch unless the human asks for it. A local branch costs nothing.
 - When a push is rejected, someone else pushed (another session, a worker team, the lab itself with \`./lab steer\` or a license at publishing): \`git pull --rebase\`, then push again.
 - Your commits carry \`$PROJECT/agent-0 <agent-0@lab.local>\`: agent work is committed as agent work, also in a repository whose earlier commits carry the human's name, and it stays so when the project is published. The lab sets that in \`~/.gitconfig\` at each start of the container. Don't use the human's name or e-mail as the author on your own. If they ask for another identity, set it in the clone (\`git config user.name ...\`, \`git config user.email ...\` in \`/work/repo\`); it holds until the container is recreated.
-- A hook from the lab (\`.git/hooks/commit-msg\`) ends the message of every \`git commit\` and merge with \`Assisted-by: <model>\`, the record of which model did the work$( [ -z "${LAB_GIT_COAUTHOR:-}" ] || echo ", and with \`Co-authored-by:\` naming the human, which is how GitHub counts the commit for them" ). End your commit messages with the attribution lines Claude Code asks for: the hook takes the model's name from them, then removes them and the session link. Write no \`Assisted-by\` or \`Co-authored-by\` line of your own, and never commit with \`--no-verify\`. \`git revert\`, \`git cherry-pick\` and a rebase don't run the hook: after a revert or cherry-pick, run \`git commit --amend --no-edit\`, which does. A project that sets \`core.hooksPath\` (husky does, at \`npm install\`) gets no lines at all: then write \`Assisted-by: <your model>\` yourself and tell the human. Look at \`git log -1\` after the first commit of a session.
+- A hook from the lab (\`.git/hooks/commit-msg\`$( [ "$ws" = 0 ] || echo ", in both repositories" )) ends the message of every \`git commit\` and merge with \`Assisted-by: <model>\`, the record of which model did the work$( [ -z "${LAB_GIT_COAUTHOR:-}" ] || echo ", and with \`Co-authored-by:\` naming the human, which is how GitHub counts the commit for them" ). End your commit messages with the attribution lines Claude Code asks for: the hook takes the model's name from them, then removes them and the session link. Write no \`Assisted-by\` or \`Co-authored-by\` line of your own, and never commit with \`--no-verify\`. \`git revert\`, \`git cherry-pick\` and a rebase don't run the hook: after a revert or cherry-pick, run \`git commit --amend --no-edit\`, which does. A project that sets \`core.hooksPath\` (husky does, at \`npm install\`) gets no lines at all: then write \`Assisted-by: <your model>\` yourself and tell the human. Look at \`git log -1\` after the first commit of a session.
 
 ### GitHub
 - origin is not GitHub, and nothing keeps the two in step. The only way out is \`./lab publish $PROJECT\`, which the control room runs on the server when the human asks. It pushes \`main\` of origin, and no other branch and no tag, to the repository named \`$PROJECT\` under the lab's GitHub account (\`LAB_GITHUB_OWNER\`), creating it private if it does not exist. It is a plain push: it fails if that repository has commits origin lacks. If the project has no license file, publishing first commits the lab's default license to \`main\`, except in a project copied from another repository (\`--from\`), which keeps its own terms.
@@ -313,9 +378,9 @@ $( [ ! -d "${FILES:-/files}" ] || echo "- \`${FILES:-/files}\`: documents the hu
 - This container has no GitHub token and no \`gh\`: no pull requests, issues, releases, Actions or private repositories. Public pages and repositories can be read without one. Never ask for a token in the chat. What needs an account on GitHub, the human does there.
 
 ### Other sessions in this clone
-- Every session with you works in \`/work/repo\`: up to four from the Claude app, each \`./lab ask\`, each \`./lab chat --new\`. They share one working tree, one index and one checked-out branch.
+- Every session with you works in $( [ "$ws" = 1 ] && echo "\`/work\` and \`/work/repo\`" || echo "\`/work/repo\`" ): up to four from the Claude app, each \`./lab ask\`, each \`./lab chat --new\`. They share one working tree, one index and one checked-out branch$( [ "$ws" = 0 ] || echo " in each of the two" ).
 - Run \`git status\` before you edit. Uncommitted changes that are not yours belong to another session: leave them, and commit your own files by name (\`git add <paths>\`, not \`git add -A\`).
-- Switching branch, \`git stash\`, \`git reset --hard\` and a rebase change the files under every other session. Stay on \`main\` there. For work on another branch, use a tree of your own: \`git worktree add /work/<branch> -b <branch>\`. If it has to happen in \`/work/repo\`, find the other sessions with ListAgents, ask them with SendMessage, and wait for their answer.
+- Switching branch, \`git stash\`, \`git reset --hard\` and a rebase change the files under every other session. Stay on \`main\` there. For work on another branch, use a tree of your own: \`git -C /work/repo worktree add $( [ "$ws" = 1 ] && echo /tmp/trees || echo /work )/<branch> -b <branch>\`. If it has to happen in \`/work/repo\`, find the other sessions with ListAgents, ask them with SendMessage, and wait for their answer.
 
 ### Tools
 - $(tools_text)
@@ -356,7 +421,7 @@ EOF
       state needs-login "run ./lab chat-login $PROJECT"; nap 20; continue
     fi
     if [ -e "$CONTROL/PAUSE" ]; then state paused; nap 20; continue; fi
-    trust_repo
+    trust_dir "$ROOT"
     free_hand 2>>"$LOGS/loop.err"
     state running "Remote Control: open \"$PROJECT\" in the Claude app (${MODEL:-default model})"
     claude remote-control --name "$PROJECT" --remote-control-session-name-prefix "$PROJECT" \
@@ -383,12 +448,10 @@ backoff=60
 while [ "$stopping" = 0 ]; do
   if [ -e "$CONTROL/PAUSE" ]; then state paused; nap 20; continue; fi
 
-  cd /
-  rm -rf "$WORK"
-  if ! git clone -q -b main "$UPSTREAM" "$WORK" 2>>"$LOGS/loop.err"; then
+  if ! fresh_clones 2>>"$LOGS/loop.err"; then
     state error "git clone failed, see loop.err"; nap 60; continue
   fi
-  cd "$WORK" || continue
+  cd "$ROOT" || continue
 
   if [ -e DONE.md ]; then
     # Finished. Idle cheaply; resume if someone deletes DONE.md.
@@ -407,7 +470,8 @@ while [ "$stopping" = 0 ]; do
     state waiting "every open task is claimed by another agent"; idle 120; continue
   fi
 
-  head="$(git rev-parse --short=8 HEAD)"
+  head="$(git -C "$WORK" rev-parse --short=8 HEAD)"
+  trust_dir "$ROOT" 2>>"$LOGS/loop.err"
   log="$LOGS/$(date -u +%Y%m%d-%H%M%S)_${head}.jsonl"
   prompt="$(header)$(cat "$prompt_file")"
 
