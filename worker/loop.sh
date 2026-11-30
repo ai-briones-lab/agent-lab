@@ -57,7 +57,7 @@ git config --global user.email "agent-$AGENT_ID@lab.local"
 #   Co-authored-by: <the human>   LAB_GIT_COAUTHOR, when the lab has one: GitHub counts the
 #                                 commit for the account that e-mail belongs to.
 # The hook reaches each new clone through git's template folder; "commit_hook <clone>" puts
-# it into one that exists already, unless that clone has a commit-msg hook of its own.
+# it into one that exists already and chains to a commit-msg hook or hooks path of the project's own.
 commit_hook() {
   local d="$HOME/.lab-git-template/hooks" h
   mkdir -p "$d" || return 1
@@ -83,20 +83,41 @@ t=()
 git interpret-trailers --parse --no-divider "$f" | grep -qi '^Assisted-by:' || t+=(--trailer "Assisted-by: ${model:-$fallback}")
 [ -z "$coauthor" ] || t+=(--trailer "Co-authored-by: $coauthor")
 [ "${#t[@]}" -eq 0 ] || git interpret-trailers --in-place --no-divider --if-exists addIfDifferent "${t[@]}" "$f"
+# Chain to the project's own commit-msg hook: the lab moved it to commit-msg.project, or it is in
+# the hooks path (husky) that the lab's hook folder stands in for (lab.hookspath).
+o="$(git config --get lab.hookspath)"
+if [ -n "$o" ]; then p="$o/commit-msg"; else p="$(dirname "$0")/commit-msg.project"; fi
+if [ -x "$p" ]; then exec "$p" "$@"; elif [ -f "$p" ]; then exec sh "$p" "$@"; fi
 exit 0
 EOF
   } > "$d/commit-msg.tmp" && chmod 755 "$d/commit-msg.tmp" && mv -f "$d/commit-msg.tmp" "$d/commit-msg" || return 1
   git config --global init.templateDir "$HOME/.lab-git-template"
   [ -n "${1:-}" ] || return 0
   h="$(git -C "$1" rev-parse --git-common-dir 2>/dev/null)" || return 0
-  [ -z "$(git -C "$1" config core.hooksPath)" ] \
-    || echo "commit_hook: $1 sets core.hooksPath, so git runs the project's hooks only: commits get no Assisted-by or Co-authored-by line" >&2
   case "$h" in /*) ;; *) h="$1/$h" ;; esac
+  local hp lh="$h/lab-hooks" n
+  hp="$(git -C "$1" config --local core.hooksPath)"
+  if [ -n "$hp" ] && [ "$hp" != "$lh" ]; then
+    # The project's hooks path (husky) would keep our hook out: a folder of ours takes its place,
+    # runs our commit-msg hook, and passes every hook on to the project's folder.
+    git -C "$1" config --local lab.hookspath "$hp"
+    git -C "$1" config --local core.hooksPath "$lh"
+  fi
+  if [ "$(git -C "$1" config --local core.hooksPath)" = "$lh" ]; then
+    mkdir -p "$lh" && cp -f "$d/commit-msg" "$lh/commit-msg" || return 1
+    for n in applypatch-msg pre-applypatch post-applypatch pre-commit pre-merge-commit prepare-commit-msg post-commit pre-rebase post-checkout post-merge pre-push post-rewrite; do
+      printf '#!/bin/sh\no="$(git config --get lab.hookspath)"\nif [ -x "$o/%s" ]; then exec "$o/%s" "$@"; fi\nexit 0\n' "$n" "$n" > "$lh/$n" && chmod 755 "$lh/$n"
+    done
+    return 0
+  fi
   h="$h/hooks/commit-msg"
+  if [ -e "$h" ] && ! grep -qs '^# Agent Lab commit hook' "$h" && [ ! -e "$h.project" ]; then
+    mv -f "$h" "$h.project"                  # the project's own hook: ours runs it at its end
+  fi
   if [ ! -e "$h" ] || grep -qs '^# Agent Lab commit hook' "$h"; then
     mkdir -p "${h%/*}" && cp -f "$d/commit-msg" "$h"
   else
-    echo "commit_hook: $h is a hook of the project's own, left as it is: commits get no Assisted-by or Co-authored-by line" >&2
+    echo "commit_hook: $h and $h.project are hooks of the project's own, left as they are: commits get no Assisted-by or Co-authored-by line" >&2
   fi
 }
 commit_hook 2>>"$LOGS/loop.err"
@@ -369,7 +390,7 @@ $( [ ! -d "${FILES:-/files}" ] || echo "- \`${FILES:-/files}\`: documents the hu
 - origin refuses force-pushes and deletions, on every branch. A pushed commit cannot be rewritten and a pushed branch cannot be removed: don't amend or rebase what is pushed, and push no other branch unless the human asks for it. A local branch costs nothing.
 - When a push is rejected, someone else pushed (another session, a worker team, the lab itself with \`./lab steer\` or a license at publishing): \`git pull --rebase\`, then push again.
 - Your commits carry \`$PROJECT/agent-0 <agent-0@lab.local>\`: agent work is committed as agent work, also in a repository whose earlier commits carry the human's name, and it stays so when the project is published. The lab sets that in \`~/.gitconfig\` at each start of the container. Don't use the human's name or e-mail as the author on your own. If they ask for another identity, set it in the clone (\`git config user.name ...\`, \`git config user.email ...\` in \`/work/repo\`); it holds until the container is recreated.
-- A hook from the lab (\`.git/hooks/commit-msg\`$( [ "$ws" = 0 ] || echo ", in both repositories" )) ends the message of every \`git commit\` and merge with \`Assisted-by: <model>\`, the record of which model did the work$( [ -z "${LAB_GIT_COAUTHOR:-}" ] || echo ", and with \`Co-authored-by:\` naming the human, which is how GitHub counts the commit for them" ). End your commit messages with the attribution lines Claude Code asks for: the hook takes the model's name from them, then removes them and the session link. Write no \`Assisted-by\` or \`Co-authored-by\` line of your own, and never commit with \`--no-verify\`. \`git revert\`, \`git cherry-pick\` and a rebase don't run the hook: after a revert or cherry-pick, run \`git commit --amend --no-edit\`, which does. A project that sets \`core.hooksPath\` (husky does, at \`npm install\`) gets no lines at all: then write \`Assisted-by: <your model>\` yourself and tell the human. Look at \`git log -1\` after the first commit of a session.
+- A hook from the lab (\`.git/hooks/commit-msg\`$( [ "$ws" = 0 ] || echo ", in both repositories" )) ends the message of every \`git commit\` and merge with \`Assisted-by: <model>\`, the record of which model did the work$( [ -z "${LAB_GIT_COAUTHOR:-}" ] || echo ", and with \`Co-authored-by:\` naming the human, which is how GitHub counts the commit for them" ). End your commit messages with the attribution lines Claude Code asks for: the hook takes the model's name from them, then removes them and the session link. Write no \`Assisted-by\` or \`Co-authored-by\` line of your own, and never commit with \`--no-verify\`. \`git revert\`, \`git cherry-pick\` and a rebase don't run the hook: after a revert or cherry-pick, run \`git commit --amend --no-edit\`, which does. A project with its own \`commit-msg\` hook or \`core.hooksPath\` (husky) keeps it: the lab's hook runs first and then passes the message on to it. If \`npm install\` sets \`core.hooksPath\` again, the lines are missing until the next session starts: then write \`Assisted-by: <your model>\` yourself. Look at \`git log -1\` after the first commit of a session.
 
 ### GitHub
 - origin is not GitHub, and nothing keeps the two in step. The only way out is \`./lab publish $PROJECT\`, which the control room runs on the server when the human asks. It pushes \`main\` of origin, and no other branch and no tag, to the repository named \`$PROJECT\` under the lab's GitHub account (\`LAB_GITHUB_OWNER\`), creating it private if it does not exist. It is a plain push: it fails if that repository has commits origin lacks. If the project has no license file, publishing first commits the lab's default license to \`main\`, except in a project copied from another repository (\`--from\`), which keeps its own terms.

@@ -232,6 +232,21 @@ def docker_agents(name):
     return agents
 
 
+def idle_containers():
+    """Worker containers that are not running (left by finished or stopped projects): list of
+    (name, project, state, status). A chat agent's container is never idle: it holds its work."""
+    rc, out = run([DOCKER, "ps", "-a", "--filter", "label=lab.project", "--format",
+                   '{{.Names}}\t{{.Label "lab.project"}}\t{{.Label "lab.agent"}}\t{{.State}}\t{{.Status}}'])
+    if rc != 0:
+        return []
+    found = []
+    for line in out.splitlines():
+        p = line.split("\t")
+        if len(p) >= 5 and p[2].isdigit() and p[3] != "running":
+            found.append((p[0], p[1], p[3], p[4]))
+    return found
+
+
 _lab_version = None
 
 
@@ -359,6 +374,17 @@ def project_tools(pdir):
     return sorted({l for l in lines if re.fullmatch(r"[a-z0-9][a-z0-9+.-]{0,63}", l)})
 
 
+def project_files(pdir):
+    """Names of the documents in the project's /files folder (./lab files), at most 50."""
+    d = pdir / "files"
+    try:
+        if d.is_symlink():
+            return []
+        return sorted(f.name for f in d.iterdir() if not f.name.startswith(".") and not f.is_symlink())[:50]
+    except OSError:
+        return []
+
+
 def chat_info(pdir, env, dock, now):
     """The project's chat agent (./lab chat), or None when it has none."""
     d = (dock or {}).get("chat")
@@ -378,6 +404,21 @@ def chat_info(pdir, env, dock, now):
         # Remote Control keeps redrawing "Capacity: 1/4": the sessions open in the Claude app.
         found = re.findall(r"Capacity: (\d+)/\d+", "\n".join(tail_lines(cdir / "remote-control.log", 16 * 1024)))
         info["sessions"] = int(found[-1]) if found else None
+    info["open_sessions"] = []
+    sdir = cdir / "sessions"
+    try:
+        if not sdir.is_symlink():
+            for f in sorted(sdir.glob("*.title")):
+                if f.is_symlink():
+                    continue
+                sid = f.name[:-6]
+                url = ""
+                u = sdir / (sid + ".url")
+                if u.is_file() and not u.is_symlink():
+                    url = u.read_text(errors="replace").strip()[:200]
+                info["open_sessions"].append({"id": sid, "title": f.read_text(errors="replace").strip()[:100], "url": url})
+    except OSError:
+        pass
     # Every session writes its transcript in the agent's home as it goes.
     tdir = pdir / "chat-home" / ".claude" / "projects"
     try:
@@ -398,13 +439,38 @@ def pending_messages(notes):
     return max(0, len(re.findall(r"^### ", body, re.M)) - handled)
 
 
-def human_messages(notes):
-    """The human's messages in NOTES.md, oldest first: [{"when", "text", "handled"}]."""
+def notes_line_times(pdir):
+    """{line number: commit time} of NOTES.md on REF, from git blame: the time git recorded,
+    not text an agent wrote."""
+    out = sgit(pdir, "blame", "--line-porcelain", REF, "--", "NOTES.md")
+    times, n, cur = {}, 0, None
+    for line in out.splitlines():
+        if line.startswith("\t"):
+            n += 1
+            times[n] = cur
+        elif line.startswith("committer-time "):
+            try:
+                cur = int(line.split()[1])
+            except ValueError:
+                cur = None
+    return times
+
+
+def human_messages(notes, times=None):
+    """The human's messages in NOTES.md, oldest first: [{"when", "text", "handled"}].
+    "when" is the git commit time of the heading line when `times` (notes_line_times) is
+    given; the heading's own text is never shown as a time."""
     m = re.search(r"^## Messages from the human\s*$(.*?)(?=^## |\Z)", notes, re.M | re.S)
     out = []
-    for block in re.split(r"^### ", m.group(1) if m else "", flags=re.M)[1:]:
-        head, _, text = block.partition("\n")
-        out.append({"when": short(head.split("·")[0], 40), "text": short(text, 600),
+    pos = m.start(1) if m else 0
+    for block in re.split(r"^(?=### )", m.group(1) if m else "", flags=re.M):
+        start, pos = pos, pos + len(block)
+        if not block.startswith("### "):
+            continue
+        head, _, text = block[4:].partition("\n")
+        ts = (times or {}).get(notes.count("\n", 0, start) + 1)
+        when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(ts)) if ts else ""
+        out.append({"when": when, "text": short(text, 600),
                     "handled": bool(re.search(r"handled by agent\s*\d+", block, re.I))})
     return out[-20:]
 
@@ -578,7 +644,7 @@ def project_info(pdir, now=None, rich=False):
             if ct.isdigit():
                 activity.append({"time": int(ct), "author": author})
         extra = {"history": history, "tasks_per_hour": rate, "eta_seconds": eta, "activity": activity,
-                 "messages": human_messages(notes)}
+                 "messages": human_messages(notes, notes_line_times(pdir))}
 
     finished = exists("DONE.md")
     paused = (pdir / "control" / "PAUSE").exists()
@@ -612,6 +678,7 @@ def project_info(pdir, now=None, rich=False):
         "workers": n_agents,
         "chat": chat,
         "tools": project_tools(pdir),
+        "files": project_files(pdir),
         "docker_ok": dock is not None,
         # Claude Code's estimates at API prices. The plan part is usage of the subscription, not a bill.
         "cost": sum(a["cost"] for a in agents),
@@ -734,6 +801,9 @@ def render_text(projects, now):
                        f" ./lab stop {p['name']} and ./lab start {p['name']}")
         if p["chat"]:
             out.append(f"  chat agent {chat_text(p['chat'], now)}")
+            for s in p["chat"].get("open_sessions") or []:
+                out.append(f"    session {s['id']} \"{s['title']}\" {s['url']}".rstrip()
+                           + f"  (close: ./lab chat-close {p['name']} {s['id']})")
             if before_upgrade(p["chat"].get("container")):
                 out.append(f"      started before the last upgrade: it gets the current image and instructions when"
                            f" recreated (./lab chat-stop {p['name']}, then ./lab chat {p['name']})")
@@ -743,6 +813,8 @@ def render_text(projects, now):
                            f" {p['name']}:repo); the control room's are titled \"Control room\" or \"control-room-...\"")
         if p["tools"]:
             out.append("  tools: " + ", ".join(p["tools"]))
+        if p["files"]:
+            out.append("  files: " + short(", ".join(p["files"]), 100))
         if p["locks"]:
             out.append("  working on: " + ", ".join(l["task"] for l in p["locks"]))
         for c in p["commits"][:3]:
@@ -762,7 +834,15 @@ def cmd_status(args):
         projects = [project_info(pdir, now)]
     else:
         projects = [project_info(d, now) for d in project_dirs()]
-    print(json.dumps(projects, indent=1) if args.json else render_text(projects, now))
+    if args.json:
+        print(json.dumps(projects, indent=1))
+        return
+    text = render_text(projects, now)
+    idle = idle_containers()
+    if idle:
+        text += f"\n\nidle containers ({len(idle)}; ./lab prune removes them):\n" + "\n".join(
+            f"  {n} [{proj}] {status}" for n, proj, _state, status in idle)
+    print(text)
 
 
 def cmd_logs(args):

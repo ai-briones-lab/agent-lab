@@ -76,6 +76,7 @@ Projects
   lab scale <name> <N>              change the number of agents
   lab pause <name> | resume <name>  agents finish their current session, then wait
   lab stop <name>                   stop and remove the agent containers, clear task locks
+  lab prune [--dry-run] [--keep N]  remove stopped worker containers left by finished projects, and old worker images and session logs beyond the N newest (5)
   lab tools <name> [list | add <package...> | remove <package...>]
                                     Debian packages this project's agents get on top of the worker
                                     image; a change recreates its worker containers
@@ -110,6 +111,7 @@ Chat
   lab chat <name> --new [--title T] [--prompt P]
                                     open one more session with that agent, beside the ones already
                                     open; it starts on the prompt if there is one, and prints its link
+  lab chat-close <name> <id>        close one session opened with --new (ids are in ./lab status)
   lab chat-stop <name> [--force]    end the chat agent and the sessions open with it; "lab chat" starts
                                     it again, on the current worker image. It stops at work that is
                                     not pushed, which --force throws away
@@ -129,6 +131,7 @@ Setup
   lab control [--restart]           start the Remote Control "control room" in tmux; --restart closes
                                     every session open with it and starts it afresh
   lab doctor                        check that everything is set up
+  lab screenshots [OUTDIR]          render the dashboard on the test fixtures to PNGs (needs Chromium)
 
 Roles: builder (default), tester, reviewer, docs.
 EOF
@@ -558,6 +561,43 @@ cmd_stop() {
   fi
   with_state "$name" "clear task locks after stop" apply_clear_locks
   say "stopped $name"
+}
+
+rotate_old() { # keep the $1 newest worker images and, per agent folder, session logs; remove the rest
+  local keep="$1" dry="$2" tag n=0 f
+  while read -r tag; do
+    case "$tag" in latest|previous|"") continue ;; esac
+    n=$((n + 1)); [ "$n" -gt "$keep" ] || continue
+    if [ "$dry" = 1 ]; then say "would remove image lab-worker:$tag"
+    else "$DOCKER" rmi "lab-worker:$tag" >/dev/null 2>&1 && say "removed image lab-worker:$tag" || true; fi
+  done < <("$DOCKER" images --format '{{.Repository}}:{{.Tag}}' lab-worker 2>/dev/null | sed -n 's/^lab-worker://p')
+  local d
+  for d in "$PROJECTS"/*/logs/*/; do
+    [ -d "$d" ] || continue
+    while IFS= read -r f; do
+      if [ "$dry" = 1 ]; then say "would remove log $f"; else rm -f "$f" "${f%.jsonl}.stderr"; fi
+    done < <(ls -1t "$d"*.jsonl 2>/dev/null | tail -n +$((keep + 1)))
+  done
+}
+
+cmd_prune() { # remove idle worker containers, and worker images and session logs beyond --keep N (default 5)
+  local dry=0 keep=5
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --dry-run) dry=1 ;;
+      --keep) shift; [[ "${1:-}" =~ ^[0-9]+$ ]] || die "usage: lab prune [--dry-run] [--keep N]"; keep="$1" ;;
+      *) die "usage: lab prune [--dry-run] [--keep N]" ;;
+    esac
+    shift
+  done
+  rotate_old "$keep" "$dry"
+  local n=0 name proj agent state
+  while IFS=$'\t' read -r name proj agent state _; do
+    [[ "$agent" =~ ^[0-9]+$ && "$state" != running ]] || continue   # never a running one, never a chat agent
+    n=$((n + 1))
+    if [ "$dry" = 1 ]; then say "would remove $name ($proj)"; else "$DOCKER" rm "$name" >/dev/null && say "removed $name ($proj)"; fi
+  done < <("$DOCKER" ps -a --filter label=lab.project --format '{{.Names}}\t{{.Label "lab.project"}}\t{{.Label "lab.agent"}}\t{{.State}}\t{{.Status}}')
+  [ "$n" -gt 0 ] || say "no idle containers"
 }
 
 cmd_pause() {
@@ -1037,6 +1077,7 @@ chat_new() { # chat_new <name> <title> <prompt>: open one more session with the 
     sleep 1; waited=$((waited + 1))
   done
   id="$(date +%Y%m%d-%H%M%S)-$$"
+  mkdir -p "$d/sessions"; printf '%s\n' "$title" > "$d/sessions/$id.title"   # "lab status" lists the session from this
   "$DOCKER" exec -d -e "LAB_TITLE=$title" -e "LAB_PROMPT=$prompt" "$c" bash -c "$NEW_SCRIPT" lab-new "$id" \
     || die "couldn't reach the chat container of $name"
   waited=0
@@ -1051,6 +1092,18 @@ chat_new() { # chat_new <name> <title> <prompt>: open one more session with the 
     say "started \"$title\" with the chat agent of $name, but it gave no link within ${LAB_NEW_WAIT}s: look for it in the Claude app (Code tab)"
   fi
   [ -z "$prompt" ] || say "it is working on the opening prompt; it acts without asking, like the chat agent"
+}
+
+# chat-close <name> <id>: end one session opened with "chat --new"; the others stay.
+cmd_chat_close() {
+  [ $# -eq 2 ] || die "usage: lab chat-close <name> <session id> (the id is on the session's line in ./lab status)"
+  local name="$1" id="$2" d; need_project "$name"
+  [[ "$id" =~ ^[0-9]{8}-[0-9]{6}-[0-9]+$ ]] || die "not a session id: $id"
+  d="$(pdir "$name")/logs/chat/sessions"
+  [ ! -L "$d" ] && [ -f "$d/$id.title" ] && [ ! -L "$d/$id.title" ] || die "$name has no open session $id (./lab status $name)"
+  "$DOCKER" exec "$(cname "$name" chat)" pkill -f "lab-new $id" 2>/dev/null || true
+  rm -f "$d/$id.title" "$d/$id.url"
+  say "closed session $id of $name"
 }
 
 # chat-stop <name>: end the chat agent and every session open with it. The container is
@@ -1494,6 +1547,7 @@ case "$cmd" in
   start) cmd_start "$@" ;;
   scale) [ $# -eq 2 ] || die "usage: lab scale <name> <N>"; cmd_start "$1" --agents "$2" ;;
   stop) cmd_stop "$@" ;;
+  prune) cmd_prune "$@" ;;
   pause) cmd_pause "$@" ;;
   resume) cmd_resume "$@" ;;
   steer) cmd_steer "$@" ;;
@@ -1503,6 +1557,7 @@ case "$cmd" in
   view) cmd_view "$@" ;;
   files) cmd_files "$@" ;;
   tools) cmd_tools "$@" ;;
+  chat-close) cmd_chat_close "$@" ;;
   chat-stop) cmd_chat_stop "$@" ;;
   chat-login) cmd_chat_login "$@" ;;
   rm) cmd_rm "$@" ;;
@@ -1517,6 +1572,7 @@ case "$cmd" in
   upgrade) cmd_upgrade "$@" ;;
   link) cmd_link "$@" ;;
   control) cmd_control "$@" ;;
+  screenshots) exec "$LAB_ROOT/screenshots.sh" "$@" ;;
   doctor) cmd_doctor ;;
   help | -h | --help) usage ;;
   *) die "unknown command: $cmd (try ./lab help)" ;;

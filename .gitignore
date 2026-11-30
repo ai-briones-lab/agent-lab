@@ -4,3 +4,4 @@ drafts/*
 !drafts/.gitkeep
 __pycache__/
 lab.conf.local
+*.pyc
