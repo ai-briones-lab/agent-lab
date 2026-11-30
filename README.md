@@ -97,7 +97,7 @@ Open the Claude app, tap **Code**, and open the **Control room** session or star
 - *"Tell the agents to use SQLite instead of JSON files."* (`lab steer`)
 - *"Pause the budget project."* / *"Add a reviewer agent."* / *"Stop it."*
 - *"Ping me when it's done or if it gets stuck."* You'll get a push notification.
-- *"Ask the agent-lab agent to add a --quiet flag to status."* (`lab ask`: the project's chat agent does it and reports back)
+- *"Ask the budget project's agent to add a --quiet flag to the report."* (`lab ask`: the project's chat agent does it and reports back)
 - *"Switch the workers to my plan."* (`lab auth plan`, after you approve the prompt)
 - `/lab-status` or `/lab-logs budget 2`: the raw output of `lab status` and `lab logs`, run by a plugin on the server. The model is not called, so these use no usage.
 
@@ -200,7 +200,7 @@ It needs a GitHub token in `secrets/github.env`, as a single line `GITHUB_TOKEN=
 
 ### Letting the lab upgrade itself
 
-The lab can be developed like any of its projects. `./lab chat agent-lab --from <git URL of this repository>` creates a project that is an unchanged copy of the lab and starts a chat agent in it. That agent works in its container, where nothing asks for permission, and pushes to the project's `main` branch. Nothing it does reaches the running lab by itself.
+The lab can be developed like any of its projects. `./lab chat <name> --from <git URL of this repository>` creates a project that is an unchanged copy of the lab and starts a chat agent in it. The name is the one in `LAB_UPGRADE_PROJECT`: `agent-lab` as shipped in `lab.conf`, or another that you set in `lab.conf.local` (for example `agent-lab-dev`, so that the project is not mixed up with the installed folder or the GitHub repository). That agent works in its container, where nothing asks for permission, and pushes to the project's `main` branch. Nothing it does reaches the running lab by itself.
 
 - `./lab upgrade` shows what the project has that the running lab does not: the commits, the files, and a note when the control room's instructions or permissions change. It runs none of the new code.
 - `./lab upgrade --apply <commit>` takes exactly the commit that was shown, runs every script in its `tests/` on a separate copy, and builds the worker image from it. If anything fails, the running lab is left as it was. Otherwise the lab's files move to that commit, the dashboard service restarts, and the commit is pushed to the remote named by `LAB_UPGRADE_PUSH` if you set one (with the token from `secrets/github.env`).

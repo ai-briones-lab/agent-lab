@@ -47,3 +47,9 @@ Left open:
 - Commits made before the setting do not count. The human allows rewriting history; nothing does it yet. A command that rewrites a project's unpublished commits to carry the lines would have to stop its agents first.
 - A project with its own `commit-msg` hook or `core.hooksPath` gets neither line: chain to it instead of standing aside.
 - The name does not say which session of a chat agent made a commit. The session link Claude Code offers would, but it is a private address in a public history.
+
+## Renaming a project
+There is no `./lab rename <old> <new>`. On 2026-11-30 the lab's own project was renamed by hand (to tell it apart from the installed folder and the GitHub repository, which keep the old name), and it took three steps nobody would guess: move the folder under `projects/`, fix the address of origin in `view/.git/config`, and fix `SOURCE` in the `project.env` of every project copied from it. Worth a command, since each step missed fails late and quietly. It would have to:
+- refuse while the project's agents or chat container run (their mounts and container names carry the old name), or stop them first;
+- move the folder and rewrite every absolute path that holds the name: the view's origin, `SOURCE` of projects copied from it, and whatever else a search of `projects/*/project.env` and the git configs turns up;
+- say what it does not change: the authors of existing commits (`<old>/agent-N`), the chat agent's home and memory folder, the repository on GitHub (`./lab publish` goes by the project's name, so a renamed project would publish to a new repository unless told otherwise), and `LAB_UPGRADE_PROJECT` when the renamed project is the lab's own (print the line to put in `lab.conf.local`).
