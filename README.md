@@ -189,7 +189,22 @@ Each agent is told how things stand around it, so that it does not have to ask: 
 
 `./lab files <name>` prints the folder of a project where you put documents for its agents that do not belong in the repository (papers, exports, data), and lists what is there. Copy files into it on the server. Every container of the project sees the folder read-only at `/files`: worker sessions are told when it holds something, a chat agent has a note in its memory. The documents are never committed, published or run by the lab. Containers created before a project had the folder don't see it until they are recreated; the command says so.
 
+### Deploy keys: the agent pushes to GitHub itself
+
+`./lab key <name>` gives a project a deploy key, an SSH key that GitHub attaches to one repository. From then on the project's chat agent pushes its code to that repository itself, whenever it decides, and nothing has to be published for it.
+
+- The command makes the key pair, keeps it in `secrets/keys/<name>/`, and prints the public key with the steps on GitHub: create the repository if it does not exist, open its settings, Deploy keys, add the key and tick "Allow write access". Adding the key is yours to do: the lab's GitHub token is not used for it. Run the command again to see the key and the steps again; the private key is never printed.
+- The repository is `LAB_GITHUB_OWNER/<name>`. A project copied from a repository of that account goes back to it, the lab's own project goes back to where the lab is installed from, and `--repo OWNER/REPO` names another. A project pushes to one repository.
+- `./lab key <name> --read OWNER/REPO` makes a second key, for a repository the agent should only read. Add it there without write access.
+- The key folder is mounted read-only into that project's chat container, and into no other container. A key made while the container runs is taken up within a minute, and the agent's instructions then say what it can push to; a container created before this version has to be recreated once (`./lab chat-stop <name>`, `./lab chat <name>`).
+- What the key can do is decided by GitHub: it reaches that one repository, and nothing else of the organization or of your own account.
+- `./lab publish` refuses a project that has a key. Worker containers get no key: a team's code reaches GitHub when the chat agent merges and pushes it.
+- Inside containers, `ssh` runs as your uid. The worker image knows the user with uid 1000 only, and `ssh` refuses to run for a user it cannot name: if your lab user has another uid, add a line for it to `/etc/passwd` in `worker/Dockerfile` and rebuild.
+
 ### Publishing a project to GitHub
+
+For a project without a deploy key, the lab pushes for the agent:
+
 
 `./lab publish <name>` creates a repository named after the project under `LAB_GITHUB_OWNER` (set it in `lab.conf`) and pushes the project's `main` branch to it. The repository is private unless you add `--public`. Running it again pushes the new commits; it never changes the visibility of a repository that already exists. If the project has no license file, the one named by `LAB_PUBLISH_LICENSE` is added first (by default the lab's own, GPL v3).
 
@@ -205,6 +220,7 @@ The lab can be developed like any of its projects. `./lab chat <name> --from <gi
 
 - `./lab upgrade` shows what the project has that the running lab does not: the commits, the files, and a note when the control room's instructions or permissions change. It runs none of the new code.
 - `./lab upgrade --apply <commit>` takes exactly the commit that was shown, runs every script in its `tests/` on a separate copy, and builds the worker image from it. If anything fails, the running lab is left as it was. Otherwise the lab's files move to that commit, the dashboard service restarts, and the commit is pushed to the remote named by `LAB_UPGRADE_PUSH` if you set one (with the token from `secrets/github.env`).
+- Once that project has a deploy key (`./lab key <name>`), its agent pushes to GitHub itself, and the upgrade changes sides: `./lab upgrade` shows and installs what is on `main` of that GitHub repository, reads nothing from the project, and pushes nothing. A commit the agent has not pushed to GitHub does not exist for the upgrade. Reading a private repository uses the token in `secrets/github.env`.
 - `./lab upgrade --rollback` returns to the version and worker image from before the last upgrade. It does not rewrite what was pushed.
 
 The control room asks you before the last two (`.claude/settings.json`). That approval matters: the tests and the new version run as your lab user, outside any container, so read what `./lab upgrade` shows before you agree. Agents that are already running keep the previous worker image until their project is stopped and started again (a chat agent: `./lab chat-stop <name>`, then `./lab chat <name>`). Control-room sessions that are already open keep the instructions they started with: open a new one, or run `./lab control --restart`, which closes them all and starts the control room afresh.

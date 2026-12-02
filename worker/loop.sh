@@ -13,6 +13,7 @@
 #   /logs      this agent's log folder on the host (read-write)
 #   /control   project control folder on the host (read-only; PAUSE file lives here)
 #   /files     documents the human gave the project outside git (read-only)
+#   /keys      a chat agent's deploy keys for GitHub (read-only, see "lab key")
 set -uo pipefail
 
 AGENT_ID="${AGENT_ID:?AGENT_ID is required}"
@@ -200,6 +201,14 @@ tools_text() {
   echo "Debian 12 with Node 22 (npm), Python 3 (pip, venv), git, jq, ripgrep, curl, unzip, build-essential and Claude Code. Debian packages added for this project: $own. There is no browser (no Chromium, no Playwright), no Docker and no \`gh\`, and you are not root: \`apt-get\` and \`sudo\` don't work. Check with \`command -v <tool>\` before you rely on a tool or write down that it exists."
 }
 
+# key_repos write|read: the GitHub repositories a chat agent has a deploy key for ("lab key").
+KEYDIR="${KEYDIR:-/keys}"
+GH_HOST="${LAB_GITHUB_HOST:-github.com}"
+key_repos() {
+  [ -r "${KEYDIR:-/keys}/repos" ] || return 0
+  awk -v m="$1" '$1 == m && $2 ~ /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/ { print $2 }' "${KEYDIR:-/keys}/repos"
+}
+
 # Git and tools as they are in a worker container, for the session header: without these
 # lines agents ask, or assume GitHub.
 facts_lines() {
@@ -361,11 +370,41 @@ if [ "${MODE:-}" = chat ]; then
       echo "free_hand: $f is not valid JSON, left as it is: side sessions will ask before they act" >&2
     fi
   }
+  # Deploy keys ("lab key" on the server): /keys/repos names the repositories, one "write"
+  # and any number of "read", and /keys/OWNER.REPO is the private key for each. GitHub tells
+  # repositories apart by the key that is shown, so each repository gets a host name of its
+  # own in an ssh configuration, and git is told to use that name for the repository's usual
+  # address. The agent then works with git@<host>:OWNER/REPO.git as with any remote.
+  # ssh reads its configuration from the home in /etc/passwd, which is not ours: git is
+  # given the file by name. Written again when the keys change, never the keys themselves.
+  github_keys() {
+    local d="$HOME/.ssh" repo f alias t g; t="$d/lab_config.tmp.$$"; g="$HOME/.gitconfig-lab-keys.tmp.$$"
+    mkdir -p "$d" && chmod 700 "$d" || return 1
+    {
+      echo "# Agent Lab: the project's deploy keys (worker/loop.sh writes this file again)."
+      [ "${GH_HOST:-github.com}" != github.com ] || echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$d/lab_known_hosts"
+      for repo in $(key_repos write; key_repos read); do
+        f="$KEYDIR/${repo%%/*}.${repo#*/}"; [ -r "$f" ] || continue
+        alias="lab-key-${repo%%/*}--${repo#*/}"
+        printf 'Host %s\n  HostName %s\n  HostKeyAlias %s\n  User git\n  IdentityFile %s\n  IdentitiesOnly yes\n  UserKnownHostsFile %s\n  StrictHostKeyChecking %s\n' \
+          "$alias" "${GH_HOST:-github.com}" "${GH_HOST:-github.com}" "$f" "$d/lab_known_hosts" "$( [ "${GH_HOST:-github.com}" = github.com ] && echo yes || echo accept-new )"
+        for u in "git@${GH_HOST:-github.com}:$repo.git" "ssh://git@${GH_HOST:-github.com}/$repo.git" "https://${GH_HOST:-github.com}/$repo.git"; do
+          printf '[url "git@%s:%s.git"]\n\tinsteadOf = %s\n' "$alias" "$repo" "$u" >&3
+        done
+      done
+    } > "$t" 3> "$g" || { rm -f "$t" "$g"; return 1; }
+    if cmp -s "$t" "$d/lab_config"; then rm -f "$t"; else mv -f "$t" "$d/lab_config"; fi
+    if cmp -s "$g" "$HOME/.gitconfig-lab-keys"; then rm -f "$g"; else mv -f "$g" "$HOME/.gitconfig-lab-keys"; fi
+    [ "$(git config --global --get core.sshCommand)" = "ssh -F $d/lab_config" ] || git config --global core.sshCommand "ssh -F $d/lab_config"
+    [ "$(git config --global --get-all include.path)" = "$HOME/.gitconfig-lab-keys" ] || git config --global --replace-all include.path "$HOME/.gitconfig-lab-keys"
+  }
+  github_keys 2>>"$LOGS/loop.err"
   # A chat agent has no session header: what it must know about its surroundings (what
   # lasts, git, GitHub, the other sessions, tools) goes into its own memory file, which
   # every session in this container reads, "lab ask" and "lab chat --new" included.
   lab_notes() {
-    local ws=0; [ "${ROOT:-}" != /work ] || ws=1
+    local ws=0 wr; [ "${ROOT:-}" != /work ] || ws=1
+    wr="$(key_repos write)"   # the GitHub repository this project has a deploy key for, if any
     cat <<EOF
 <!-- lab:begin (the lab writes this block again at each start of the container: what you change between the two markers is lost, the rest of the file is yours) -->
 ## Where you are: the chat agent of project "$PROJECT" in Agent Lab
@@ -392,22 +431,33 @@ WS
 ### What lasts and what does not
 - $( if [ "$ws" = 1 ]; then echo "\`/work\`, with \`/work/repo\` in it: your clones and working trees, and whatever else you keep there. It"; else echo "\`/work\`, with your clone \`/work/repo\` in it. It"; fi ) is the project's permanent folder on the server (\`projects/$PROJECT/work\`): it stays through a restart, \`./lab chat-stop\`, new tools, a new worker image and a reboot, with its uncommitted changes, local branches and stashes. Nothing of the lab reads or changes it. It goes only when the human deletes the project, and what is not pushed exists nowhere else: push what matters.
 - \`/tmp\` and whatever you install outside \`/work\` and \`/home/chat\` live in the container and are gone when it is recreated (\`./lab chat-stop\`, new tools, a new worker image).
-- $( if [ "$ws" = 1 ]; then echo "The two origins, \`projects/$PROJECT/workspace.git\` and \`projects/$PROJECT/upstream.git\` on the server, are outside the container and stay. They are your only remotes."; else echo "\`origin\` = \`/upstream\`: the project's repository, \`projects/$PROJECT/upstream.git\` on the server. It is outside the container and stays. It is your only remote."; fi )
+- $( if [ "$ws" = 1 ]; then echo "The two origins, \`projects/$PROJECT/workspace.git\` and \`projects/$PROJECT/upstream.git\` on the server, are outside the container and stay.$( [ -n "$wr" ] && echo " With the code's repository on GitHub, they are your remotes." || echo " They are your only remotes." )"; else echo "\`origin\` = \`/upstream\`: the project's repository, \`projects/$PROJECT/upstream.git\` on the server. It is outside the container and stays. It is your only remote."; fi )
 - \`/home/chat\`: your home (memory, settings, the login). It is on the server and stays, but it is not versioned, and it is deleted with the project.$( [ "$ws" = 0 ] || echo " What should be versioned belongs in the workspace." )
 $( [ ! -d "${FILES:-/files}" ] || echo "- \`${FILES:-/files}\`: documents the human gives this project without putting them in git (read-only, filled on the server, see \`./lab files\`). Look there when they mention a document." )
 
 ### Git
-- Git here is yours: commit, branch, merge and push when you decide$( [ "$ws" = 0 ] || echo ", in both repositories" ). Nobody pushes for you, and nothing of the lab stands between you and origin. What others see is \`main\` of $( [ "$ws" = 1 ] && echo "the code's origin" || echo origin ): the human, the control room (\`./lab view\`), \`./lab publish\` and \`./lab upgrade\` read that and nothing else. So finished work goes there (\`git push origin HEAD:main\`); other branches are for you, pushed or not.
-- While the project has no worker team, origin takes force-pushes and deletions too: rewrite or remove branches of your own as you see fit. Leave alone what has left the lab: \`./lab publish\` is a plain push, which fails once GitHub has commits origin lacks, and \`./lab upgrade\` only moves forward. While a worker team's containers exist (until \`./lab stop\`), origin refuses force-pushes and deletions in both repositories, because the workers build on what is pushed: a rejected \`--force\` then means exactly that.
+- Git here is yours: commit, branch, merge and push when you decide$( [ "$ws" = 0 ] || echo ", in both repositories" ). Nobody pushes for you, and nothing of the lab stands between you and origin. $( if [ -n "$wr" ]; then echo "What others see is \`main\`: on GitHub, where the code is published (see **GitHub** below; in the lab's own project, \`./lab upgrade\` installs from there), and in \`/upstream\`, which the control room reads. So finished work goes to \`main\` and is pushed"; else echo "What others see is \`main\` of $( [ "$ws" = 1 ] && echo "the code's origin" || echo origin ): the human, the control room (\`./lab view\`), \`./lab publish\` and \`./lab upgrade\` read that and nothing else. So finished work goes there (\`git push origin HEAD:main\`)"; fi ); other branches are for you, pushed or not.
+- While the project has no worker team, the repositories on the server take force-pushes and deletions too: rewrite or remove branches of your own as you see fit. Leave alone what has left the lab: a \`main\` that is on GitHub is what others cloned, \`./lab publish\` is a plain push, which fails once GitHub has commits it is not given, and \`./lab upgrade\` only moves forward. While a worker team's containers exist (until \`./lab stop\`), the server refuses force-pushes and deletions in both repositories, because the workers build on what is pushed: a rejected \`--force\` then means exactly that.
 - When a push is rejected, someone else pushed (another session, a worker team, the lab itself with \`./lab steer\` or a license at publishing): \`git pull --rebase\`, then push again.
 - Your commits carry \`$PROJECT/agent-0 <agent-0@lab.local>\`: agent work is committed as agent work, also in a repository whose earlier commits carry the human's name, and it stays so when the project is published. The lab sets that in \`~/.gitconfig\` at each start of the container. Don't use the human's name or e-mail as the author on your own. If they ask for another identity, set it in the clone (\`git config user.name ...\`, \`git config user.email ...\` in \`/work/repo\`); it holds until the container is recreated.
 - A hook from the lab (\`.git/hooks/commit-msg\`$( [ "$ws" = 0 ] || echo ", in both repositories" )) ends the message of every \`git commit\` and merge with \`Assisted-by: <model>\`, the record of which model did the work$( [ -z "${LAB_GIT_COAUTHOR:-}" ] || echo ", and with \`Co-authored-by:\` naming the human, which is how GitHub counts the commit for them" ). End your commit messages with the attribution lines Claude Code asks for: the hook takes the model's name from them, then removes them and the session link. Write no \`Assisted-by\` or \`Co-authored-by\` line of your own, and never commit with \`--no-verify\`. \`git revert\`, \`git cherry-pick\` and a rebase don't run the hook: after a revert or cherry-pick, run \`git commit --amend --no-edit\`, which does. A project with its own \`commit-msg\` hook or \`core.hooksPath\` (husky) keeps it: the lab's hook runs first and then passes the message on to it. If \`npm install\` sets \`core.hooksPath\` again, the lines are missing until the next session starts: then write \`Assisted-by: <your model>\` yourself. Look at \`git log -1\` after the first commit of a session.
 
 ### GitHub
-- origin is not GitHub, and nothing keeps the two in step. The only way out is \`./lab publish $PROJECT\`, which the control room runs on the server when the human asks. It pushes \`main\` of origin, and no other branch and no tag, to the repository named \`$PROJECT\` under the lab's GitHub account (\`LAB_GITHUB_OWNER\`), creating it private if it does not exist. It is a plain push: it fails if that repository has commits origin lacks. If the project has no license file, publishing first commits the lab's default license to \`main\`, except in a project copied from another repository (\`--from\`), which keeps its own terms.
-- So commits that are ahead of GitHub wait until the human asks for a publish. Say so when it matters; don't look for another way.
-- Nothing brings commits from GitHub into origin. A project started from a GitHub repository (\`--from\`) is a copy of that repository's default branch as it was that day. The lab keeps the address for one thing: publishing goes back there only if the project is named like that repository and the lab's account owns it, and otherwise it refuses to create a new repository until the human says so (\`--create\`). To take newer commits from a public repository, fetch its URL yourself, merge and push to origin.
-- This container has no GitHub token and no \`gh\`: no pull requests, issues, releases, Actions or private repositories. Public pages and repositories can be read without one. Never ask for a token in the chat. What needs an account on GitHub, the human does there.
+$( wr="$(key_repos write)"; rd="$(key_repos read | sed "s|.*|\`git@${GH_HOST:-github.com}:&.git\`|" | paste -sd, - | sed 's/,/, /g')"
+if [ -n "$wr" ]; then cat <<KEY
+- This project has a deploy key for one repository, \`git@${GH_HOST:-github.com}:$wr.git\`, with write access: you push the code there yourself, when you decide. Nothing else publishes it, and \`./lab publish\` is not used for this project. The key reaches that repository and nothing else of the account.
+- Make it the code's remote, once: \`git -C /work/repo remote rename origin lab\`, \`git -C /work/repo remote add origin git@${GH_HOST:-github.com}:$wr.git\`, \`git -C /work/repo fetch origin\`, then \`git -C /work/repo push -u origin main\` (merge first if GitHub has commits you lack). Write the address exactly so, with \`.git\`: the lab's git settings pick the key by it. The remote \`lab\` (\`/upstream\`) is what \`./lab status\`, \`./lab view\` and a worker team read: push \`main\` there as well when the control room or a team should see it.
+- \`Permission denied (publickey)\` or \`Repository not found\` at the first push means that the human has not added the key on GitHub yet, or without write access: \`./lab key $PROJECT\` on the server prints the key and the steps again. Ask them; don't look for another way.
+KEY
+else cat <<NOKEY
+- origin is not GitHub, and nothing keeps the two in step. Today the way out is \`./lab publish $PROJECT\`, which the control room runs on the server when the human asks. It pushes \`main\` of origin, and no other branch and no tag, to the repository named \`$PROJECT\` under the lab's GitHub account (\`LAB_GITHUB_OWNER\`), creating it private if it does not exist. It is a plain push: it fails if that repository has commits origin lacks. If the project has no license file, publishing first commits the lab's default license to \`main\`, except in a project copied from another repository (\`--from\`), which keeps its own terms.
+- So commits that are ahead of GitHub wait until the human asks for a publish. Say so when it matters.
+- The human can give this project a deploy key instead (\`./lab key $PROJECT\` on the server, then one step on GitHub): from then on you push to its GitHub repository yourself, and this block says how.
+NOKEY
+fi
+[ -z "$rd" ] || echo "- Read-only deploy keys: $rd. Fetch or clone from these addresses, written exactly so; a push there is refused." )
+- Nothing brings commits from GitHub into your clone by itself. To take newer commits from a repository you can read, fetch its address, merge and push.
+- The keys work for git over ssh and nothing else: this container has no GitHub token and no \`gh\`, so no pull requests, issues, releases or Actions. Public pages and repositories can be read without a key. Never ask for a token in the chat. What needs an account on GitHub, the human does there.
 
 ### Other sessions in this clone
 - Every session with you works in $( [ "$ws" = 1 ] && echo "\`/work\` and \`/work/repo\`" || echo "\`/work/repo\`" ): up to four from the Claude app, each \`./lab ask\`, each \`./lab chat --new\`. They share one working tree, one index and one checked-out branch$( [ "$ws" = 0 ] || echo " in each of the two" ).
@@ -446,7 +496,8 @@ EOF
     local f="$LOGS/remote-control.log"
     [ "$(stat -c %s "$f" 2>/dev/null || echo 0)" -lt 4000000 ] || : > "$f"
   }
-  ( while :; do sleep 15; share_login; trim_log; done ) 2>>"$LOGS/loop.err" &
+  # A key the human makes later ("lab key") is taken up, and the agent told, without a restart.
+  ( while :; do sleep 15; share_login; trim_log; github_keys; chat_notes; done ) 2>>"$LOGS/loop.err" &
   while [ "$stopping" = 0 ]; do
     share_login; use_account
     if ! claude auth status >/dev/null 2>&1; then

@@ -134,7 +134,7 @@ cd "$T"
 ok "the task listing of the prompt shows open tasks by priority"
 
 # --- what every session is told about git and tools, whatever the project's prompts say
-facts="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^facts_lines() {$/,/^}$/p' "$SRC/worker/loop.sh")"
+facts="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^key_repos() {$/,/^}$/p' -e '/^facts_lines() {$/,/^}$/p' "$SRC/worker/loop.sh")"
 [[ "$facts" == *"tools_text()"* && "$facts" == *"facts_lines()"* ]] || fail "tools_text or facts_lines not found in worker/loop.sh"
 eval "$facts"
 grep -q '^\$(facts_lines)$' "$SRC/worker/loop.sh" || fail "the session header no longer carries the lines about git and tools"

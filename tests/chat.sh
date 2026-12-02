@@ -131,7 +131,7 @@ ok "every session in a chat container gets a free hand from the user settings, o
 
 # What a chat agent is told about its surroundings: a block in its memory file, written by
 # worker/loop.sh at each start. These are the questions an agent had to ask before.
-notes="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^  lab_notes() {$/,/^  }$/p' -e '/^  chat_notes() {$/,/^  }$/p' "$SRC/worker/loop.sh")"
+notes="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^key_repos() {$/,/^}$/p' -e '/^  lab_notes() {$/,/^  }$/p' -e '/^  chat_notes() {$/,/^  }$/p' "$SRC/worker/loop.sh")"
 [[ "$notes" == *"tools_text()"* && "$notes" == *"lab_notes()"* && "$notes" == *"chat_notes()"* ]] || fail "tools_text, lab_notes or chat_notes not found in worker/loop.sh"
 eval "$notes"
 grep -q '^  chat_notes 2>>' "$SRC/worker/loop.sh" || fail "the chat loop never calls chat_notes"
@@ -147,8 +147,8 @@ told 'gone when it is recreated'                     # /tmp and what is installe
 told 'It is outside the container and stays'
 told 'git push origin HEAD:main'                     # where to commit
 told 'Git here is yours: commit, branch, merge and push when you decide'
-told 'origin takes force-pushes and deletions too'
-told 'origin refuses force-pushes and deletions in both repositories'   # with a worker team
+told 'the repositories on the server take force-pushes and deletions too'
+told 'the server refuses force-pushes and deletions in both repositories'   # with a worker team
 told 'demo/agent-0 <agent-0@lab.local>'              # the identity is meant
 told "Don't use the human's name or e-mail as the author on your own"
 told 'ends the message of every `git commit` and merge with `Assisted-by: <model>`, the record of which model did the work.'
@@ -156,7 +156,8 @@ told 'git commit --amend --no-edit'; told 'core.hooksPath'
 told 'the attribution lines Claude Code asks for'; told '--no-verify'
 told './lab publish demo'                            # GitHub only through the control room
 told 'no GitHub token and no `gh`'
-told 'Nothing brings commits from GitHub into origin'
+told 'Nothing brings commits from GitHub into your clone by itself'
+told './lab key demo'                                # a deploy key would let it push itself
 told 'one working tree, one index and one checked-out branch'
 told 'ListAgents'; told 'SendMessage'; told 'worktree add /work/<branch> -b <branch>'
 told 'Debian packages added for this project: ffmpeg graphviz.'

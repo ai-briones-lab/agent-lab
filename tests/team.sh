@@ -183,14 +183,14 @@ echo newer > "$HOME/.claude/projects/-work/memory/MEMORY.md"; ROOT=/work WORK=/w
 [ "$(cat "$HOME/.claude/projects/-work/memory/MEMORY.md")" = newer ] || fail "the memory was copied a second time, over what the agent wrote since"
 trust_dir /work; trust_dir /work
 [ "$(jq -r '.projects["/work"].hasTrustDialogAccepted' "$HOME/.claude.json")" = true ] || fail "the workspace is not trusted: Claude Code would not read its CLAUDE.md"
-notes="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^  lab_notes() {$/,/^  }$/p' "$SRC/worker/loop.sh")"; eval "$notes"
+notes="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^key_repos() {$/,/^}$/p' -e '/^  lab_notes() {$/,/^  }$/p' "$SRC/worker/loop.sh")"; eval "$notes"
 got="$(PROJECT=demo ROOT=/work LAB_TOOLS= lab_notes)"
 for want in '`/work` is the **workspace**' '`/work/repo` is the **code**' 'projects/demo/workspace.git' './lab team demo --spec FILE' '/work/.lab/branch' 'git -C /work/repo log main..origin/team' \
             '· from the lead' 'whatever is in it gets published with it' 'start subagents of your own with the Agent tool' '`.agent/agents/`' 'A worker team is the other way, and optional' 'git -C /work/repo status' 'in both repositories'; do
   [[ "$got" == *"$want"* ]] || fail "a chat agent with a workspace is not told: $want"
 done
 [[ "$(PROJECT=demo ROOT=/work/repo LAB_TOOLS= lab_notes)" != *workspace* ]] || fail "a chat agent without a workspace is told about one"
-facts="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^facts_lines() {$/,/^}$/p' "$SRC/worker/loop.sh")"; eval "$facts"
+facts="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^key_repos() {$/,/^}$/p' -e '/^facts_lines() {$/,/^}$/p' "$SRC/worker/loop.sh")"; eval "$facts"
 got="$(AGENT_ID=2 PROJECT=demo ROOT=/work BRANCH=team LAB_TOOLS= facts_lines)"
 [[ "$got" == *'the code in `/work/repo` (branch `team`)'* && "$got" == *'never one in the other'* ]] || fail "a worker is not told about its two repositories: $got"
 [ "$(printf '%s\n' "$got" | wc -l)" = 2 ] || fail "the lines about git and tools grew"

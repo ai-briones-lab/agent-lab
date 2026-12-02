@@ -50,6 +50,7 @@ AUTH_MODE_FILE="$LAB_ROOT/secrets/worker.mode"     # which of the two workers ge
 AUTH_RUN_ENV="$LAB_ROOT/secrets/worker.run.env"    # what new containers receive: only the chosen one
 CHAT_LOGIN="$LAB_ROOT/secrets/chat-login"   # the chat agents' shared claude.ai login
 GH_SECRETS="$LAB_ROOT/secrets/github.env"
+KEYS="$LAB_ROOT/secrets/keys"               # a project's deploy keys: secrets/keys/<name>/ (see "lab key")
 STAT=(python3 "$LAB_ROOT/labstat.py")
 HUMAN=(-c user.name=human -c user.email=human@lab.local)
 # The message of a commit the lab makes for the human, credited like the agents' commits.
@@ -85,7 +86,13 @@ Projects
   lab files <name>                  where to put documents for the agents that are not in git, and
                                     which ones are there (the agents read them in /files)
   lab source <name> [address]       show, or record, the repository a project was copied from
-  lab publish <name> [--public]     push the project to GitHub (private unless --public), see lab.conf
+  lab key <name> [--repo OWNER/REPO]
+                                    a deploy key with which the project's chat agent pushes its code
+                                    to its GitHub repository itself; prints the public key and what
+                                    to do with it on GitHub. Again: prints it again
+  lab key <name> --read OWNER/REPO  a second key, to read one other repository
+  lab publish <name> [--public]     push the project to GitHub (private unless --public), see lab.conf;
+                                    for a project without a deploy key
                                     --create: for a copy of another repository, make the new one
   lab rm <name> --yes               delete a project and all its history
   lab list
@@ -753,8 +760,98 @@ cmd_rm() {
   mapfile -t ids < <(agent_containers "$name")
   if [ "${#ids[@]}" -gt 0 ]; then "$DOCKER" rm -f "${ids[@]}" >/dev/null || true; fi
   "$DOCKER" rmi "$(tools_image "$name")" >/dev/null 2>&1 || true
-  rm -rf "$(pdir "$name")"
+  rm -rf "$(pdir "$name")" "$KEYS/$name"
   say "deleted $name"
+}
+
+# ---- deploy keys: a project's chat agent pushes to GitHub itself
+#
+# A deploy key is an SSH key that GitHub attaches to one repository. The lab makes the pair
+# and keeps it in secrets/keys/<name>/, which only that project's chat container sees
+# (read-only, as /keys). The human adds the public half on GitHub: that is theirs to do, and
+# the lab's GitHub token is not used for it. The private half is never printed.
+#   secrets/keys/<name>/repos            lines "write OWNER/REPO" (one) and "read OWNER/REPO"
+#   secrets/keys/<name>/OWNER.REPO       the private key for that repository
+#   secrets/keys/<name>/pub/OWNER.REPO   the public key
+key_repo() { [ ! -f "$KEYS/$1/repos" ] || awk -v m="$2" '$1 == m { print $2; exit }' "$KEYS/$1/repos"; }   # key_repo <name> write
+has_key() { [ -n "$(key_repo "$1" write)" ]; }
+github_host() { local h="${LAB_GITHUB_URL#*://}"; h="${h%%/*}"; echo "${h:-github.com}"; }
+# The repository a project's code goes to: the lab's own project goes back to where the lab
+# is installed from, a copy of a repository of the lab's account to that repository, any
+# other project to the repository of its name under LAB_GITHUB_OWNER.
+default_repo() {
+  local name="$1" r=""
+  if [ "$name" = "$LAB_UPGRADE_PROJECT" ]; then
+    r="$(source_repo "$(kit config --get "remote.${LAB_UPGRADE_PUSH:-origin}.url" 2>/dev/null || true)")"
+  fi
+  [ -n "$r" ] || r="$(source_repo "$(project_source "$name")")"
+  if [ -n "$r" ] && [ -n "$LAB_GITHUB_OWNER" ] && [ "${r%%/*}" = "$(echo "$LAB_GITHUB_OWNER" | tr '[:upper:]' '[:lower:]')" ]; then echo "$r"; return 0; fi
+  [ -z "$LAB_GITHUB_OWNER" ] || echo "$LAB_GITHUB_OWNER/$name"
+}
+key_show() { # key_show <name> <write|read> <OWNER/REPO>: the public key and the steps on GitHub
+  local name="$1" mode="$2" repo="$3" host; host="$(github_host)"
+  echo
+  if [ "$mode" = write ]; then
+    echo "Key with which the chat agent of $name pushes to $repo:"
+  else
+    echo "Key with which the chat agent of $name reads $repo:"
+  fi
+  echo
+  echo "  $(cat "$KEYS/$name/pub/${repo%%/*}.${repo#*/}")"
+  echo
+  echo "On GitHub, once:"
+  if [ "$mode" = write ]; then
+    echo "  1. If $repo does not exist yet: create it at https://$host/new (owner ${repo%%/*}, name ${repo#*/}, empty: no README, no license)."
+    echo "  2. Open https://$host/$repo/settings/keys/new, paste the line above as the key, title \"agent-lab $name\", tick \"Allow write access\", Add key."
+  else
+    echo "  1. Open https://$host/$repo/settings/keys/new, paste the line above as the key, title \"agent-lab $name (read)\", leave \"Allow write access\" unticked, Add key."
+  fi
+  echo "The key reaches this one repository and nothing else of the account."
+}
+cmd_key() {
+  local usage="usage: lab key <name> [--repo OWNER/REPO] | lab key <name> --read OWNER/REPO"
+  local name="${1:-}"; [ -n "$name" ] || die "$usage"; shift
+  local mode=write repo="" d f have m r
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --repo) repo="${2:?--repo needs OWNER/REPO}"; shift 2 ;;
+      --read) mode=read; repo="${2:?--read needs OWNER/REPO}"; shift 2 ;;
+      *) die "$usage" ;;
+    esac
+  done
+  need_project "$name"
+  d="$KEYS/$name"
+  if [ "$mode" = write ]; then
+    have="$(key_repo "$name" write)"
+    [ -n "$repo" ] || repo="${have:-$(default_repo "$name")}"
+    [ -n "$repo" ] || die "which repository? Set LAB_GITHUB_OWNER in lab.conf.local, or name it: ./lab key $name --repo OWNER/REPO"
+    [ -z "$have" ] || [ "$have" = "$repo" ] || die "$name already has a key for $have, and a project pushes to one repository. To move it, delete secrets/keys/$name/ by hand (and the key on GitHub), then run this again."
+  fi
+  [[ "$repo" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] && [[ "$repo" != *.git ]] && [[ "$repo" != */. ]] && [[ "$repo" != */.. ]] \
+    || die "a repository is named OWNER/REPO, without address and without .git: '$repo'"
+  [ "$mode" = write ] || [ "$repo" != "$(key_repo "$name" write)" ] || die "$name already has its own key for $repo, with write access"
+  f="$d/${repo%%/*}.${repo#*/}"
+  if [ ! -s "$f" ] || ! grep -qxF "$mode $repo" "$d/repos" 2>/dev/null; then
+    command -v ssh-keygen >/dev/null || die "ssh-keygen is not installed on this machine (Debian: openssh-client)"
+    (umask 077; mkdir -p "$d/pub")
+    chmod 700 "$LAB_ROOT/secrets" "$KEYS" "$d" 2>/dev/null || true
+    rm -f "$f" "$f.pub"
+    (umask 077; ssh-keygen -q -t ed25519 -N "" -C "agent-lab $name" -f "$f" >/dev/null 2>&1) || die "couldn't make a key (ssh-keygen failed)"
+    mv -f "$f.pub" "$d/pub/${f##*/}"
+    { grep -vxF -e "write $repo" -e "read $repo" "$d/repos" 2>/dev/null || true; echo "$mode $repo"; } > "$d/repos.tmp" && mv -f "$d/repos.tmp" "$d/repos"
+    say "made a deploy key for $name"
+  fi
+  while read -r m r; do
+    [ -s "$d/pub/${r%%/*}.${r#*/}" ] || continue
+    key_show "$name" "$m" "$r"
+  done < "$d/repos"
+  echo
+  if chat_mounts_keys "$name"; then
+    say "the chat agent of $name finds the key within a minute, and is told what to do with it: nothing to restart. Its sessions open now learn it from their next start; tell it once the key is on GitHub."
+  else
+    say "the chat agent of $name gets the key with its next container: ./lab chat $name (after ./lab chat-stop $name if it is running; that closes its sessions, its work stays)"
+  fi
+  [ "$(id -u)" = 1000 ] || say "note: you are uid $(id -u), and the worker image only knows the user with uid 1000: ssh inside a container may refuse to run for a user it cannot name. If the agent reports that, see README (Deploy keys)."
 }
 
 # ---- publishing to GitHub
@@ -784,6 +881,7 @@ cmd_publish() {
     shift
   done
   need_project "$name"
+  ! has_key "$name" || die "$name has a deploy key: its chat agent pushes to $(key_repo "$name" write) itself, and nothing is published for it. Ask the agent (./lab ask $name \"...\") when something should be on GitHub."
   [ -n "$LAB_GITHUB_OWNER" ] || die "set LAB_GITHUB_OWNER in lab.conf (the GitHub organization or user that receives the projects)"
   [[ "$LAB_GITHUB_OWNER" =~ ^[A-Za-z0-9-]+$ ]] || die "LAB_GITHUB_OWNER is not a GitHub name: '$LAB_GITHUB_OWNER'"
   [ -f "$GH_SECRETS" ] || die "put GITHUB_TOKEN=... in secrets/github.env first (README, Publishing)"
@@ -852,6 +950,7 @@ chat_signed_in() { [ -s "$CHAT_LOGIN/.credentials.json" ] || [ -f "$(pdir "$1")/
 # A container from before that holds /work in its own filesystem: keep_work copies it out
 # before such a container is removed (as files, with "docker cp").
 has_mount() { "$DOCKER" inspect -f '{{range .Mounts}}{{println .Destination}}{{end}}' "$1" 2>/dev/null | grep -x "$2" >/dev/null; }
+chat_mounts_keys() { has_mount "$(cname "$1" chat)" /keys; }
 keep_work() { # keep_work <name>: fails, with the reason, when the container's /work could not be kept
   local p c; p="$(pdir "$1")"; c="$(cname "$1" chat)"
   ! has_mount "$c" /work || return 0
@@ -882,6 +981,9 @@ start_chat() { # start_chat <name> <model>
   if [ "$st" = running ]; then say "chat agent already running"; return 0; fi
   if [ -n "$st" ]; then "$DOCKER" start "$c" >/dev/null; say "restarted the chat agent"; return 0; fi
   mkdir -p "$p/logs/chat" "$p/chat-home" "$p/work" "$CHAT_LOGIN"; chmod 700 "$p/chat-home" "$CHAT_LOGIN"
+  # The project's deploy keys ("lab key"). The folder is mounted even when empty, so that a
+  # key made later reaches the running container.
+  (umask 077; mkdir -p "$KEYS/$name"); chmod 700 "$LAB_ROOT/secrets" "$KEYS" "$KEYS/$name" 2>/dev/null || true
   # A project from before workspaces gets one with its next chat container, unless a worker
   # team's files are in its code: such a project stays as it is.
   if ! has_ws "$name"; then
@@ -899,8 +1001,9 @@ start_chat() { # start_chat <name> <model>
     --cpus "$LAB_CPUS" --memory "$LAB_MEMORY" \
     -e MODE=chat -e AGENT_ID=0 -e ROLE=chat -e "PROJECT=$name" -e "MODEL=$model" \
     -e "LAB_TOOLS=$(tools_list "$name" | tr '\n' ' ' | sed 's/ $//')" \
-    -e "LAB_GIT_COAUTHOR=$LAB_GIT_COAUTHOR" \
+    -e "LAB_GIT_COAUTHOR=$LAB_GIT_COAUTHOR" -e "LAB_GITHUB_HOST=$(github_host)" \
     "${UPSTREAM_MOUNTS[@]}" \
+    -v "$KEYS/$name:/keys:ro" \
     -v "$p/logs/chat:/logs" \
     -v "$p/control:/control:ro" \
     -v "$p/chat-home:/home/chat" \
@@ -1303,9 +1406,30 @@ kit() { git -C "$LAB_ROOT" "$@"; }
 short() { kit rev-parse --short=12 "$1"; }
 previous_image() { echo "${LAB_IMAGE%:*}:previous"; }
 
-upgrade_candidate() { # sets CAND to the project's main, fetched into the kit's repository
+# Where the next version of the lab comes from. Once its project has a deploy key, its chat
+# agent pushes to GitHub itself and the lab installs only what is there: nothing is read
+# from the project, and the upgrade pushes nothing. Until then, as before: the main branch
+# of the project's repository on this server, pushed on to LAB_UPGRADE_PUSH when installed.
+upgrade_from_github() { has_key "$LAB_UPGRADE_PROJECT"; }
+github_git() { # github_git <git arguments...>: git in the lab's checkout, with the token if there is one
+  local GITHUB_TOKEN=""
+  if [ -f "$GH_SECRETS" ]; then GITHUB_TOKEN="$(sed -n 's/^GITHUB_TOKEN=//p' "$GH_SECRETS" | head -n 1)"; fi
+  if [ -z "$GITHUB_TOKEN" ]; then kit -c core.hooksPath=/dev/null "$@"; return; fi
+  GITHUB_TOKEN="$GITHUB_TOKEN" kit -c core.hooksPath=/dev/null -c credential.helper= \
+    -c credential.helper='!f() { echo username=x-access-token; echo "password=$GITHUB_TOKEN"; }; f' "$@"
+}
+upgrade_candidate() { # sets CAND to the version that could be installed, fetched into the kit's repository
   [ "$(kit rev-parse --show-toplevel 2>/dev/null)" = "$LAB_ROOT" ] || die "this lab is not a git checkout: upgrade needs one"
   [ "$(kit symbolic-ref -q --short HEAD)" = main ] || die "the lab's checkout is not on the main branch"
+  if upgrade_from_github; then
+    local repo; repo="$(key_repo "$LAB_UPGRADE_PROJECT" write)"
+    UPGRADE_SOURCE="$repo on GitHub"
+    github_git fetch -q --no-tags "$LAB_GITHUB_URL/$repo.git" refs/heads/main 2>/dev/null \
+      || die "couldn't read the main branch of $repo on GitHub (the chat agent of $LAB_UPGRADE_PROJECT pushes there; a private repository needs the token in secrets/github.env)"
+    CAND="$(kit rev-parse FETCH_HEAD)"
+    return 0
+  fi
+  UPGRADE_SOURCE="$LAB_UPGRADE_PROJECT"
   [ -d "$(pdir "$LAB_UPGRADE_PROJECT")/upstream.git" ] \
     || die "no project '$LAB_UPGRADE_PROJECT' to upgrade from. Create it with: ./lab chat $LAB_UPGRADE_PROJECT --from <the lab's git URL>"
   view_sync "$LAB_UPGRADE_PROJECT"
@@ -1318,7 +1442,7 @@ upgrade_candidate() { # sets CAND to the project's main, fetched into the kit's 
 upgrade_blockers() { # prints every reason why CAND can't be installed; fails if there is one
   local blocked=0 out
   if ! kit merge-base --is-ancestor HEAD "$CAND"; then
-    echo "  BLOCKED  $LAB_UPGRADE_PROJECT does not contain the installed version ($(short HEAD)): pull it into the project first"
+    echo "  BLOCKED  $UPGRADE_SOURCE does not contain the installed version ($(short HEAD)): pull it into the project first"
     blocked=1
   fi
   if [ -n "$(kit ls-tree -d --name-only "$CAND" .lab current_tasks)" ]; then
@@ -1348,8 +1472,8 @@ upgrade_blockers() { # prints every reason why CAND can't be installed; fails if
 upgrade_preview() {
   upgrade_candidate
   say "installed: $(kit log -1 --format='%h %s' HEAD)"
-  if [ "$CAND" = "$(kit rev-parse HEAD)" ]; then say "$LAB_UPGRADE_PROJECT has nothing newer"; return 0; fi
-  say "$LAB_UPGRADE_PROJECT has: $(kit log -1 --format='%h %s' "$CAND")"
+  if [ "$CAND" = "$(kit rev-parse HEAD)" ]; then say "$UPGRADE_SOURCE has nothing newer"; return 0; fi
+  say "$UPGRADE_SOURCE has: $(kit log -1 --format='%h %s' "$CAND")"
   if kit merge-base --is-ancestor HEAD "$CAND"; then
     kit log --format='  %h %an: %s' "HEAD..$CAND" | head -n 30
     kit diff --stat "HEAD..$CAND" | tail -n 25
@@ -1370,11 +1494,8 @@ restart_dashboard() {
 
 upgrade_push() { # fails if a push was asked for and didn't work
   [ -n "$LAB_UPGRADE_PUSH" ] || return 0
-  local GITHUB_TOKEN=""
-  if [ -f "$GH_SECRETS" ]; then GITHUB_TOKEN="$(sed -n 's/^GITHUB_TOKEN=//p' "$GH_SECRETS" | head -n 1)"; fi
-  GITHUB_TOKEN="$GITHUB_TOKEN" kit -c core.hooksPath=/dev/null -c credential.helper= \
-    -c credential.helper='!f() { echo username=x-access-token; echo "password=$GITHUB_TOKEN"; }; f' \
-    push -q "$LAB_UPGRADE_PUSH" HEAD:refs/heads/main || return 1
+  ! upgrade_from_github || return 0   # the agent pushed it there itself
+  github_git push -q "$LAB_UPGRADE_PUSH" HEAD:refs/heads/main || return 1
   say "pushed to $LAB_UPGRADE_PUSH"
 }
 
@@ -1382,7 +1503,7 @@ upgrade_apply() {
   local want="$1" t log n=0
   [[ "$want" =~ ^[0-9a-f]{7,40}$ ]] || die "usage: lab upgrade --apply <commit shown by ./lab upgrade>"
   upgrade_candidate
-  [[ "$CAND" == "$want"* ]] || die "$LAB_UPGRADE_PROJECT is now at $(short "$CAND"), not $want: look at ./lab upgrade again"
+  [[ "$CAND" == "$want"* ]] || die "$UPGRADE_SOURCE is now at $(short "$CAND"), not $want: look at ./lab upgrade again"
   if [ "$CAND" = "$(kit rev-parse HEAD)" ]; then
     say "$(short "$CAND") is already installed"
     upgrade_push || die "the push to $LAB_UPGRADE_PUSH failed"
@@ -1587,6 +1708,7 @@ case "$cmd" in
   chat-login) cmd_chat_login "$@" ;;
   rm) cmd_rm "$@" ;;
   publish) cmd_publish "$@" ;;
+  key) cmd_key "$@" ;;
   source) cmd_source "$@" ;;
   list) cmd_list ;;
   status) exec "${STAT[@]}" status "$@" ;;
