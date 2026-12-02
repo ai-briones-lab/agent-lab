@@ -75,7 +75,8 @@ Projects
   lab start <name> [--agents N]     start (or restart) the agents
   lab scale <name> <N>              change the number of agents
   lab pause <name> | resume <name>  agents finish their current session, then wait
-  lab stop <name>                   stop and remove the agent containers, clear task locks
+  lab stop <name>                   stop and remove the worker containers, clear task locks; the
+                                    chat agent and its sessions stay (that is chat-stop)
   lab prune [--dry-run] [--keep N]  remove stopped worker containers left by finished projects, and old worker images and session logs beyond the N newest (5)
   lab tools <name> [list | add <package...> | remove <package...>]
                                     Debian packages this project's agents get on top of the worker
@@ -294,7 +295,11 @@ with_clone() {
 apply_message() { "${STAT[@]}" _insert-message -- "$1/NOTES.md" "$2"; }
 apply_clear_locks() { (cd "$1" && find current_tasks -type f ! -name .gitkeep -delete 2>/dev/null || true); }
 
-agent_containers() { "$DOCKER" ps -aq --filter "label=lab.project=$1"; }
+agent_containers() { "$DOCKER" ps -aq --filter "label=lab.project=$1"; }   # every container of the project, the chat agent's too
+worker_containers() { # names of the project's worker containers (numbered agents), never the chat agent's
+  "$DOCKER" ps -a --filter "label=lab.project=$1" --format '{{.Names}}\t{{.Label "lab.agent"}}' \
+    | awk -F '\t' '$2 ~ /^[0-9]+$/ { print $1 }'
+}
 
 # ---------------------------------------------------------------- commands
 
@@ -541,19 +546,23 @@ cmd_start() {
   done
 }
 
+# stop <name>: end the project's worker team. The chat agent is not part of it: its container
+# holds the sessions the human has open with it, and only "chat-stop" ends those.
 cmd_stop() {
   local name="${1:-}"; [ -n "$name" ] || die "usage: lab stop <name>"
   need_project "$name"
-  local ids=()
-  mapfile -t ids < <(agent_containers "$name")
+  local ids=() st
+  mapfile -t ids < <(worker_containers "$name")
   if [ "${#ids[@]}" -gt 0 ]; then
-    say "stopping ${#ids[@]} agent(s); each gets up to 60s to wrap up..."
+    say "stopping ${#ids[@]} worker agent(s); each gets up to 60s to wrap up..."
     "$DOCKER" stop -t 60 "${ids[@]}" >/dev/null || true
     "$DOCKER" rm "${ids[@]}" >/dev/null || true
   fi
   with_state "$name" "clear task locks after stop" apply_clear_locks
   origin_rules "$(pdir "$name")"   # without a team, the repositories refuse nothing
-  say "stopped $name"
+  if [ "${#ids[@]}" -gt 0 ]; then say "stopped the worker agents of $name"; else say "$name has no worker containers: nothing to stop"; fi
+  st="$("$DOCKER" inspect -f '{{.State.Status}}' "$(cname "$name" chat)" 2>/dev/null || true)"
+  [ -z "$st" ] || say "its chat agent is left as it is ($st), with its sessions: ./lab chat-stop $name ends that one"
 }
 
 rotate_old() { # keep the $1 newest worker images and, per agent folder, session logs; remove the rest
@@ -1135,7 +1144,10 @@ cmd_chat_stop() {
   need_project "$name"
   local c st; c="$(cname "$name" chat)"
   st="$("$DOCKER" inspect -f '{{.State.Status}}' "$c" 2>/dev/null || true)"
-  if [ -z "$st" ]; then say "$name has no chat agent running"; return 0; fi
+  if [ -z "$st" ]; then
+    say "$name has no chat container: nothing to stop. ./lab chat $name creates one, on its folder (projects/$name/work) if it has one"
+    return 0
+  fi
   "$DOCKER" stop -t 30 "$c" >/dev/null 2>&1 || true
   # Only a container from before permanent folders can still lose work: --force is for that case.
   if ! keep_work "$name" && [ "$force" = 0 ]; then
@@ -1143,7 +1155,11 @@ cmd_chat_stop() {
     die "the chat agent of $name was left as it is. To remove its container with the work in it: ./lab chat-stop $name --force"
   fi
   "$DOCKER" rm -f "$c" >/dev/null || die "couldn't remove the chat container of $name"
-  say "stopped the chat agent of $name: its sessions are closed. Its folder (projects/$name/work), login and memory are kept."
+  if [ "$st" = running ]; then
+    say "stopped the chat agent of $name: its sessions are closed. Its folder (projects/$name/work), login and memory are kept."
+  else
+    say "the chat container of $name was not running ($st): removed it. Its folder (projects/$name/work), login and memory are kept."
+  fi
   say "start it again (on the current worker image) with: ./lab chat $name"
 }
 

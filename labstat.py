@@ -395,11 +395,15 @@ def chat_info(pdir, env, dock, now):
     info = {"state": st["state"], "detail": st["detail"], "since": st["since"],
             "model": env.get("CHAT_MODEL", ""), "sessions": None, "last_activity": None}
     if dock is not None:
+        # "stopped" is two different things: a container that "./lab chat" starts again as it
+        # is, or none at all, where "./lab chat" creates one. The agent's own detail is stale then.
         info["container"] = d
         if not d:
-            info["state"] = "stopped"
+            info["state"], info["detail"] = "stopped", "no container: ./lab chat creates one"
         elif d["state"] != "running":
             info["state"] = "stopped" if d["state"] in ("exited", "created", "dead") else d["state"]
+            if info["state"] == "stopped":
+                info["detail"] = f"container stopped, {d['status'] or d['state']}: ./lab chat starts it again"
     if info["state"] == "running":
         # Remote Control keeps redrawing "Capacity: 1/4": the sessions open in the Claude app.
         found = re.findall(r"Capacity: (\d+)/\d+", "\n".join(tail_lines(cdir / "remote-control.log", 16 * 1024)))

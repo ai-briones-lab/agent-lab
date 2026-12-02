@@ -226,7 +226,8 @@ grep -q '^stop .*lab-demo-chat' "$CALLS" && grep -q '^rm .*lab-demo-chat' "$CALL
 [ "$(cat "$P/work/draft.md")" = draft ] && [ -d "$P/chat-home" ] && [ -d "$P/upstream.git" ] || fail "chat-stop removed more than the container"
 rm -f "$CALLS.created"; : > "$CALLS"
 out="$(lab chat-stop demo 2>&1)" || fail "chat-stop failed without a container: $out"
-[[ "$out" == *"no chat agent running"* ]] && ! grep -q '^rm ' "$CALLS" || fail "chat-stop without a container: $out"
+[[ "$out" == *"demo has no chat container: nothing to stop"* && "$out" == *"./lab chat demo creates one"* ]] && ! grep -q '^rm \|^stop ' "$CALLS" \
+  || fail "chat-stop without a container must say that there is none: $out"
 if lab chat-stop nosuch >/dev/null 2>&1; then fail "chat-stop accepted an unknown project"; fi
 if lab chat-stop demo --forse >/dev/null 2>&1; then fail "an unknown option was accepted"; fi
 lab chat demo >/dev/null 2>&1 || fail "lab chat after chat-stop failed"

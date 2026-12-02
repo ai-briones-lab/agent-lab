@@ -27,7 +27,8 @@ echo "$*" >> "$CALLS"
 case "$1" in
   run) [[ "$*" != *"--label lab.auth="* ]] || touch "$CALLS.workers" ;;   # worker containers exist from "run" to "rm"
   rm) rm -f "$CALLS.workers" ;;
-  ps) if [[ "$*" == "ps -aq "* ]] && [ -e "$CALLS.workers" ]; then echo abc123
+  ps) if [[ "$*" == *'{{.Names}}\t{{.Label "lab.agent"}}'* ]]; then [ ! -e "$CALLS.workers" ] || printf 'lab-demo-1\t1\n'   # "lab stop" asks for the workers by name
+      elif [[ "$*" == "ps -aq "* ]] && [ -e "$CALLS.workers" ]; then echo abc123
       elif [[ "$*" == *"label=lab.auth"* ]] && [ -n "${STUB_WORKERS:-}" ]; then echo abc123; fi ;;
   inspect) exit 1 ;;
 esac
