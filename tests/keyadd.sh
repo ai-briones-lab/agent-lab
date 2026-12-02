@@ -130,6 +130,28 @@ if out="$(lab key demo --read Other/missing --add 2>&1)"; then fail "a read key 
 [[ "$out" == *"already on Acme/demo"*"already on Other/tools.x"* ]] || fail "one key that failed kept the others from being looked at: $out"
 ok "a read key is added read-only, and a repository that is only read is never created"
 
+# --- a second repository to push to: created private when missing, its own key with write access
+sed -i '/^read Other\/missing$/d' "$K/demo/repos"   # the read key that could not be added above
+n="$(posts)"
+out="$(lab key demo --write Acme/demo-data --add 2>&1)" || fail "lab key --write --add failed: $out"
+[[ "$out" == *"created private repository Acme/demo-data"*"added the key of demo to Acme/demo-data, with write access"* && "$out" == *"already on Acme/demo, with write access"* ]] \
+  || fail "what was done for the second repository is not said: $out"
+[[ "$out" == *"can now push to Acme/demo and Acme/demo-data"*"./lab ask demo"* ]] || fail "the repositories the agent can push to are not both named: $out"
+grep -q '"private":true' "$FAKE/acme/demo-data/body" || fail "the second repository was not created private"
+[ "$(field acme/demo-data 0 key)" = "$(cut -d' ' -f1,2 "$K/demo/pub/Acme.demo-data")" ] && [ "$(field acme/demo-data 0 read_only)" = False ] && [ "$(field acme/demo-data 0 key)" != "$(field acme/demo 0 key)" ] \
+  || fail "the key on the second repository is not its own key with write access: $(keys_on acme/demo-data)"
+[ "$(posts)" = "$((n + 2))" ] && [ "$(keys_on acme/demo | grep -o '"key"' | wc -l)" = 1 ] || fail "--write --add did more than create one repository and add one key"
+[[ "$out" != *"$(sed -n 2p "$K/demo/Acme.demo-data")"* && "$out" != *"$TOKEN"* ]] || fail "the token or the private key was printed"
+n="$(posts)"
+out="$(lab key demo --write Acme/demo-data --add 2>&1)" || fail "a second --write --add failed: $out"
+[[ "$out" == *"already on Acme/demo-data, with write access: nothing to add"* ]] && [ "$(posts)" = "$n" ] || fail "a second --write --add added something again: $out"
+if out="$(lab key demo --write Partner/data --add 2>&1)"; then fail "a missing second repository of another owner was reported as done: $out"; fi
+[[ "$out" == *"creates repositories only under LAB_GITHUB_OWNER (Acme)"* ]] && [ ! -e "$FAKE/partner" ] || fail "a second repository was created outside the lab's owner: $out"
+mkdir -p "$FAKE/partner/data"
+out="$(lab key demo --write Partner/data --add 2>&1)" || fail "--write --add failed for an existing repository of another owner: $out"
+[ "$(field partner/data 0 read_only)" = False ] || fail "the key on another owner's existing repository cannot write"
+ok "--write --add creates the second repository private under the lab's owner and adds its own key with write access"
+
 # --- a key that is there with the wrong access is not taken for done
 python3 - "$FAKE/acme/demo/keys.json" <<'PY'
 import json, sys
@@ -194,7 +216,9 @@ assert "Read(./secrets/**)" in p["deny"]
 PY
 grep -q 'lab key <name> --add' "$SRC/CLAUDE.md" && grep -q 'lab key <name> --add' "$SRC/README.md" && lab help 2>&1 | grep -q 'lab key <name> --add' \
   || fail "--add is missing from CLAUDE.md, README.md or the usage"
+grep -q 'lab key <name> --write' "$SRC/CLAUDE.md" && grep -q 'lab key <name> --write' "$SRC/README.md" && lab help 2>&1 | grep -q 'lab key <name> --write' \
+  || fail "--write is missing from CLAUDE.md, README.md or the usage"
 grep -q 'key $PROJECT --add' "$SRC/worker/loop.sh" || fail "the chat agent is not told that the lab can add its key"
 ok "adding a key asks for the human's approval, and the instructions and usage say how"
 
-echo "PASS $passed/9"
+echo "PASS $passed/10"

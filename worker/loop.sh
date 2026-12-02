@@ -226,7 +226,7 @@ tools_text() {
   echo "Debian 12 with Node 22 (npm), Python 3 (pip, venv), git, jq, ripgrep, curl, unzip, build-essential and Claude Code. Debian packages added for this project: $own. There is no browser (no Chromium, no Playwright), no Docker and no \`gh\`, and you are not root: \`apt-get\` and \`sudo\` don't work. Check with \`command -v <tool>\` before you rely on a tool or write down that it exists."
 }
 
-# key_repos write|read: the GitHub repositories a chat agent has a deploy key for ("lab key").
+# key_repos write|push|read: the GitHub repositories a chat agent has a deploy key for ("lab key").
 KEYDIR="${KEYDIR:-/keys}"
 GH_HOST="${LAB_GITHUB_HOST:-github.com}"
 key_repos() {
@@ -396,7 +396,8 @@ if [ "${MODE:-}" = chat ]; then
     fi
   }
   # Deploy keys ("lab key" on the server): /keys/repos names the repositories, one "write"
-  # and any number of "read", and /keys/OWNER.REPO is the private key for each. GitHub tells
+  # (the code's), any number of "push" (other repositories to push to, "lab key --write")
+  # and of "read", and /keys/OWNER.REPO is the private key for each. GitHub tells
   # repositories apart by the key that is shown, so each repository gets a host name of its
   # own in an ssh configuration, and git is told to use that name for the repository's usual
   # address. The agent then works with git@<host>:OWNER/REPO.git as with any remote.
@@ -408,7 +409,7 @@ if [ "${MODE:-}" = chat ]; then
     {
       echo "# Agent Lab: the project's deploy keys (worker/loop.sh writes this file again)."
       [ "${GH_HOST:-github.com}" != github.com ] || echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$d/lab_known_hosts"
-      for repo in $(key_repos write; key_repos read); do
+      for repo in $(key_repos write; key_repos push; key_repos read); do
         f="$KEYDIR/${repo%%/*}.${repo#*/}"; [ -r "$f" ] || continue
         alias="lab-key-${repo%%/*}--${repo#*/}"
         printf 'Host %s\n  HostName %s\n  HostKeyAlias %s\n  User git\n  IdentityFile %s\n  IdentitiesOnly yes\n  UserKnownHostsFile %s\n  StrictHostKeyChecking %s\n' \
@@ -518,9 +519,9 @@ $( [ ! -d "${FILES:-/files}" ] || echo "- \`${FILES:-/files}\`: documents the hu
 - A hook from the lab (\`.git/hooks/commit-msg\`$( [ "$ws" = 0 ] || echo ", in both repositories" )) ends the message of every \`git commit\` and merge with \`Assisted-by: <model>\`, the record of which model did the work$( [ -z "${LAB_GIT_COAUTHOR:-}" ] || echo ", and with \`Co-authored-by:\` naming the human, which is how GitHub counts the commit for them" ). End your commit messages with the attribution lines Claude Code asks for: the hook takes the model's name from them, then removes them and the session link. Write no \`Assisted-by\` or \`Co-authored-by\` line of your own, and never commit with \`--no-verify\`. \`git revert\`, \`git cherry-pick\` and a rebase don't run the hook: after a revert or cherry-pick, run \`git commit --amend --no-edit\`, which does. A project with its own \`commit-msg\` hook or \`core.hooksPath\` (husky) keeps it: the lab's hook runs first and then passes the message on to it. If \`npm install\` sets \`core.hooksPath\` again, the lines are missing until the next session starts: then write \`Assisted-by: <your model>\` yourself. Look at \`git log -1\` after the first commit of a session.
 
 ### GitHub
-$( wr="$(key_repos write)"; rd="$(key_repos read | sed "s|.*|\`git@${GH_HOST:-github.com}:&.git\`|" | paste -sd, - | sed 's/,/, /g')"
+$( wr="$(key_repos write)"; pu="$(key_repos push)"; rd="$(key_repos read | sed "s|.*|\`git@${GH_HOST:-github.com}:&.git\`|" | paste -sd, - | sed 's/,/, /g')"
 if [ -n "$wr" ]; then cat <<KEY
-- This project has a deploy key for one repository, \`git@${GH_HOST:-github.com}:$wr.git\`, with write access: you push the code there yourself, when you decide. Nothing else publishes it, and \`./lab publish\` is not used for this project. The key reaches that repository and nothing else of the account.
+- This project has a deploy key for the code's repository, \`git@${GH_HOST:-github.com}:$wr.git\`, with write access: you push the code there yourself, when you decide. Nothing else publishes it, and \`./lab publish\` is not used for this project. That key reaches that repository and nothing else of the account.
 $( if [ "$og" = 1 ]; then cat <<SHARED
 - Make it the code's remote, once: \`git -C /work/repo remote rename origin lab\`, \`git -C /work/repo remote add origin git@${GH_HOST:-github.com}:$wr.git\`, \`git -C /work/repo fetch origin\`, then \`git -C /work/repo push -u origin main\` (merge first if GitHub has commits you lack). Write the address exactly so, with \`.git\`: the lab's git settings pick the key by it. The remote \`lab\` (\`/upstream\`) is then only what a worker team works on and what \`./lab view\` shows the control room: push \`main\` there when a team should start from it or the control room asks to read the files.
 SHARED
@@ -543,6 +544,7 @@ fi )
 - The human can give this project a deploy key instead (\`./lab key $PROJECT\` on the server, then one step on GitHub, or \`./lab key $PROJECT --add\`, with which the lab does that step): from then on you push to its GitHub repository yourself, and this block says how.
 NOKEY
 fi
+[ -z "$pu" ] || for r in $pu; do echo "- A deploy key of its own, with write access, for a second repository: \`git@${GH_HOST:-github.com}:$r.git\`. It is not the code's and is no remote of \`/work/repo\` unless you make it one: clone it, or run \`git init\` and \`git remote add origin git@${GH_HOST:-github.com}:$r.git\` in the folder whose content it holds (for a folder inside \`/work/repo\` that the code ignores, that folder is a repository of its own, with its own commits and its own push). Write the address exactly so, with \`.git\`: git then goes through the ssh host \`lab-key-${r%%/*}--${r#*/}\`, which carries that repository's key and no other, and shows the address as \`git@lab-key-${r%%/*}--${r#*/}:$r.git\`. Each key reaches its one repository: the code's key cannot push here, nor this one there. \`Permission denied\` or \`Repository not found\` means the key is not on GitHub yet, or without write access: ask the human for \`./lab key $PROJECT --add\`."; done
 [ -z "$rd" ] || echo "- Read-only deploy keys: $rd. Fetch or clone from these addresses, written exactly so; a push there is refused." )
 - Nothing brings commits from GitHub into your clone by itself. To take newer commits from a repository you can read, fetch its address, merge and push.
 - The keys work for git over ssh and nothing else: this container has no GitHub token and no \`gh\`, so no pull requests, issues, releases or Actions. Public pages and repositories can be read without a key. Never ask for a token in the chat. What needs an account on GitHub, the human does there.

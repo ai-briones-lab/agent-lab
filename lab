@@ -94,9 +94,11 @@ Projects
                                     to its GitHub repository itself; prints the public key and what
                                     to do with it on GitHub. Again: prints it again
   lab key <name> --read OWNER/REPO  a second key, to read one other repository
+  lab key <name> --write OWNER/REPO a second key, to push to one other repository (shared data, a
+                                    second code repository): a key and a repository of its own
   lab key <name> --add [--public]   put the project's keys on GitHub with the lab's token instead of
                                     by hand, and create the repository it pushes to when it does
-                                    not exist (private unless --public)
+                                    not exist (private unless --public); the same for a --write repository
   lab publish <name> [--public]     push the project to GitHub (private unless --public), see lab.conf;
                                     for a project without a deploy key
                                     --create: for a copy of another repository, make the new one
@@ -954,7 +956,9 @@ cmd_rm() {
 # (read-only, as /keys). The human adds the public half on GitHub by hand, or has the lab do
 # it with its GitHub token ("lab key <name> --add", see key_add). The private half is never
 # printed, and never sent anywhere.
-#   secrets/keys/<name>/repos            lines "write OWNER/REPO" (one) and "read OWNER/REPO"
+#   secrets/keys/<name>/repos            lines "write OWNER/REPO" (one: where the code goes),
+#                                        "push OWNER/REPO" (other repositories it may push to,
+#                                        "lab key --write") and "read OWNER/REPO"
 #   secrets/keys/<name>/OWNER.REPO       the private key for that repository
 #   secrets/keys/<name>/pub/OWNER.REPO   the public key
 key_repo() { [ ! -f "$KEYS/$1/repos" ] || awk -v m="$2" '$1 == m { print $2; exit }' "$KEYS/$1/repos"; }   # key_repo <name> write
@@ -972,11 +976,13 @@ default_repo() {
   if [ -n "$r" ] && [ -n "$LAB_GITHUB_OWNER" ] && [ "${r%%/*}" = "$(echo "$LAB_GITHUB_OWNER" | tr '[:upper:]' '[:lower:]')" ]; then echo "$r"; return 0; fi
   [ -z "$LAB_GITHUB_OWNER" ] || echo "$LAB_GITHUB_OWNER/$name"
 }
-key_show() { # key_show <name> <write|read> <OWNER/REPO>: the public key and the steps on GitHub
+key_show() { # key_show <name> <write|push|read> <OWNER/REPO>: the public key and the steps on GitHub
   local name="$1" mode="$2" repo="$3" host; host="$(github_host)"
   echo
   if [ "$mode" = write ]; then
     echo "Key with which the chat agent of $name pushes to $repo:"
+  elif [ "$mode" = push ]; then
+    echo "Key with which the chat agent of $name pushes to $repo, a second repository beside its code's:"
   else
     echo "Key with which the chat agent of $name reads $repo:"
   fi
@@ -984,7 +990,7 @@ key_show() { # key_show <name> <write|read> <OWNER/REPO>: the public key and the
   echo "  $(cat "$KEYS/$name/pub/${repo%%/*}.${repo#*/}")"
   echo
   echo "On GitHub, once:"
-  if [ "$mode" = write ]; then
+  if [ "$mode" != read ]; then
     echo "  1. If $repo does not exist yet: create it at https://$host/new (owner ${repo%%/*}, name ${repo#*/}, empty: no README, no license)."
     echo "  2. Open https://$host/$repo/settings/keys/new, paste the line above as the key, title \"agent-lab $name\", tick \"Allow write access\", Add key."
   else
@@ -1017,8 +1023,9 @@ for k in keys if isinstance(keys, list) else []:
         break
 PY
 }
-key_add_one() { # key_add_one <name> <write|read> <OWNER/REPO> <public: true|false> <scratch file>; needs GITHUB_TOKEN
-  local name="$1" mode="$2" repo="$3" public="$4" out="$5" code pub title ro have host owner body
+key_add_one() { # key_add_one <name> <write|push|read> <OWNER/REPO> <public: true|false> <scratch file>; needs GITHUB_TOKEN
+  local name="$1" mode="$2" repo="$3" public="$4" out="$5" code pub title ro have host owner body acc=write
+  [ "$mode" != read ] || acc=read   # a "push" key is a write key on GitHub
   host="$(github_host)"; owner="${repo%%/*}"
   pub="$(cat "$KEYS/$name/pub/$owner.${repo#*/}")"
   code="$(gh_api GET "/repos/$repo")" || { key_warn "couldn't reach GitHub"; return 1; }
@@ -1026,7 +1033,7 @@ key_add_one() { # key_add_one <name> <write|read> <OWNER/REPO> <public: true|fal
     200) ;;
     401) key_warn "GitHub rejected the token in secrets/github.env (expired or revoked?)"; return 1 ;;
     404)
-      if [ "$mode" = read ]; then
+      if [ "$acc" = read ]; then
         key_warn "$repo does not exist on GitHub, or the token in secrets/github.env does not reach it: the read key was not added. Add it by hand: ./lab key $name prints it with the steps."
         return 1
       fi
@@ -1058,22 +1065,22 @@ key_add_one() { # key_add_one <name> <write|read> <OWNER/REPO> <public: true|fal
     *) key_warn "GitHub answered HTTP $code for the deploy keys of $repo: nothing was added there"; return 1 ;;
   esac
   have="$(key_listed "$out" "$pub")"
-  if [ "$have" = "$mode" ]; then
-    if [ "$mode" = write ]; then say "the key of $name is already on $repo, with write access: nothing to add"; else say "the read key of $name is already on $repo: nothing to add"; fi
+  if [ "$have" = "$acc" ]; then
+    if [ "$acc" = write ]; then say "the key of $name is already on $repo, with write access: nothing to add"; else say "the read key of $name is already on $repo: nothing to add"; fi
     return 0
   fi
   if [ -n "$have" ]; then
-    if [ "$mode" = write ]; then
+    if [ "$acc" = write ]; then
       key_warn "the key of $name is on $repo, but without write access, and GitHub does not change a key's access: delete it at https://$host/$repo/settings/keys, then run this again."
     else
       key_warn "the read key of $name is on $repo WITH write access, and GitHub does not change a key's access: delete it at https://$host/$repo/settings/keys, then run this again."
     fi
     return 1
   fi
-  if [ "$mode" = write ]; then title="agent-lab $name"; ro=false; else title="agent-lab $name (read)"; ro=true; fi
+  if [ "$acc" = write ]; then title="agent-lab $name"; ro=false; else title="agent-lab $name (read)"; ro=true; fi
   code="$(gh_api POST "/repos/$repo/keys" "{\"title\":\"$title\",\"key\":\"$pub\",\"read_only\":$ro}")" || { key_warn "couldn't reach GitHub"; return 1; }
   case "$code" in
-    201) if [ "$mode" = write ]; then say "added the key of $name to $repo, with write access"; else say "added the read key of $name to $repo, read-only"; fi ;;
+    201) if [ "$acc" = write ]; then say "added the key of $name to $repo, with write access"; else say "added the read key of $name to $repo, read-only"; fi ;;
     401) key_warn "GitHub rejected the token in secrets/github.env (expired or revoked?)"; return 1 ;;
     403 | 404) key_no_scope "$name" "$repo" "$code"; return 1 ;;
     422) key_warn "GitHub refused the key for $repo (HTTP 422). A deploy key belongs to one repository: this one is probably on another repository already, where it has to be deleted first (its settings, Deploy keys, title \"$title\")."; return 1 ;;
@@ -1091,13 +1098,14 @@ key_add() { # key_add <name> <public: true|false>: every key of the project that
   return "$failed"
 }
 cmd_key() {
-  local usage="usage: lab key <name> [--repo OWNER/REPO] [--add [--public]] | lab key <name> --read OWNER/REPO [--add]"
+  local usage="usage: lab key <name> [--repo OWNER/REPO] [--add [--public]] | lab key <name> --read OWNER/REPO [--add] | lab key <name> --write OWNER/REPO [--add [--public]]"
   local name="${1:-}"; [ -n "$name" ] || die "$usage"; shift
-  local mode=write repo="" d f have m r add=0 public=false GITHUB_TOKEN=""
+  local mode=write repo="" d f have m r was add=0 public=false GITHUB_TOKEN=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --repo) repo="${2:?--repo needs OWNER/REPO}"; shift 2 ;;
       --read) mode=read; repo="${2:?--read needs OWNER/REPO}"; shift 2 ;;
+      --write) mode=push; repo="${2:?--write needs OWNER/REPO}"; shift 2 ;;
       --add) add=1; shift ;;
       --public) public=true; shift ;;
       *) die "$usage" ;;
@@ -1116,6 +1124,10 @@ cmd_key() {
   [[ "$repo" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] && [[ "$repo" != *.git ]] && [[ "$repo" != */. ]] && [[ "$repo" != */.. ]] \
     || die "a repository is named OWNER/REPO, without address and without .git: '$repo'"
   [ "$mode" = write ] || [ "$repo" != "$(key_repo "$name" write)" ] || die "$name already has its own key for $repo, with write access"
+  # The code's repository is one, because publish, upgrade and the agent's origin follow it;
+  # --repo never takes over a repository the project was given with --write or --read.
+  [ "$mode" != write ] || ! grep -qxF -e "push $repo" -e "read $repo" "$d/repos" 2>/dev/null || die "$name already has a key for $repo as a second repository (--write or --read), not as the one its code goes to"
+  was=""; [ "$mode" = write ] || ! grep -qxF "$([ "$mode" = push ] && echo read || echo push) $repo" "$d/repos" 2>/dev/null || was="$([ "$mode" = push ] && echo read-only || echo write)"
   f="$d/${repo%%/*}.${repo#*/}"
   if [ ! -s "$f" ] || ! grep -qxF "$mode $repo" "$d/repos" 2>/dev/null; then
     command -v ssh-keygen >/dev/null || die "ssh-keygen is not installed on this machine (Debian: openssh-client)"
@@ -1124,12 +1136,14 @@ cmd_key() {
     rm -f "$f" "$f.pub"
     (umask 077; ssh-keygen -q -t ed25519 -N "" -C "agent-lab $name" -f "$f" >/dev/null 2>&1) || die "couldn't make a key (ssh-keygen failed)"
     mv -f "$f.pub" "$d/pub/${f##*/}"
-    { grep -vxF -e "write $repo" -e "read $repo" "$d/repos" 2>/dev/null || true; echo "$mode $repo"; } > "$d/repos.tmp" && mv -f "$d/repos.tmp" "$d/repos"
+    { grep -vxF -e "write $repo" -e "push $repo" -e "read $repo" "$d/repos" 2>/dev/null || true; echo "$mode $repo"; } > "$d/repos.tmp" && mv -f "$d/repos.tmp" "$d/repos"
     say "made a deploy key for $name"
+    [ -z "$was" ] || say "it replaces the $was key $name had for $repo, which no longer works for the agent: delete that one on GitHub (https://$(github_host)/$repo/settings/keys), since GitHub does not change a key's access"
   fi
   if [ "$add" = 1 ]; then
     key_add "$name" "$public" || die "not every key of $name is on GitHub: see above. What was added stays, and running this again adds only what is missing."
-    [ -z "$(key_repo "$name" write)" ] || say "the chat agent of $name can now push to $(key_repo "$name" write): tell it (./lab ask $name \"...\")"
+    m="$(awk '$1 == "write" || $1 == "push" { print $2 }' "$d/repos" | paste -sd, - | sed 's/,/ and /g')"
+    [ -z "$m" ] || say "the chat agent of $name can now push to $m: tell it (./lab ask $name \"...\")"
   else
     while read -r m r; do
       [ -s "$d/pub/${r%%/*}.${r#*/}" ] || continue

@@ -83,6 +83,32 @@ out="$(lab key demo --read Other/tools.x 2>&1)" || fail "lab key --read failed: 
 if lab key demo --read Acme/demo >/dev/null 2>&1; then fail "a read key for the repository the project writes to"; fi
 ok "lab key --read adds a key of its own for one other repository"
 
+# --- a second repository to push to: a key of its own, beside the code's
+out="$(lab key demo --write Acme/demo-data 2>&1)" || fail "lab key --write failed: $out"
+[ "$(cat "$K/demo/repos")" = $'write Acme/demo\nread Other/tools.x\npush Acme/demo-data' ] || fail "the second write key is not recorded beside the others: $(cat "$K/demo/repos")"
+dpub="$(cat "$K/demo/pub/Acme.demo-data")"
+[ -s "$K/demo/Acme.demo-data" ] && [ "$(stat -c %a "$K/demo/Acme.demo-data")" = 600 ] && [ "$dpub" != "$pub" ] || fail "the second repository has no private key of its own"
+[[ "$out" == *"pushes to Acme/demo-data, a second repository"*"$dpub"*"/Acme/demo-data/settings/keys/new"*"Allow write access"* && "$out" == *"$pub"* ]] \
+  || fail "the second write key and its steps are not printed with the others: $out"
+[[ "$out" != *"$(sed -n 2p "$K/demo/Acme.demo-data")"* ]] || fail "the private key of the second repository was printed"
+out2="$(lab key demo --write Acme/demo-data 2>&1)" || fail "a second lab key --write failed"
+[ "$(cat "$K/demo/pub/Acme.demo-data")" = "$dpub" ] && [ "$(grep -c . "$K/demo/repos")" = 3 ] || fail "a second lab key --write made another key or another line"
+[ "$(sed -n 1p "$K/demo/repos")" = "write Acme/demo" ] && [ "$(cat "$K/demo/pub/Acme.demo")" = "$pub" ] || fail "--write touched the key of the code's repository"
+if out="$(lab key demo --write Acme/demo 2>&1)"; then fail "a second key for the repository the code goes to"; fi
+[[ "$out" == *"already has its own key for Acme/demo"* ]] || fail "unhelpful refusal of --write for the code's repository: $out"
+lab chat codeless >/dev/null 2>&1; lab key codeless --write Acme/shared >/dev/null 2>&1 || fail "lab key --write failed for a project without a key for its code"
+[ "$(cat "$K/codeless/repos")" = "push Acme/shared" ] || fail "--write alone recorded something else: $(cat "$K/codeless/repos")"
+if out="$(lab key codeless --repo Acme/shared 2>&1)"; then fail "--repo took over a repository given with --write"; fi
+[[ "$out" == *"as a second repository"* ]] && [ "$(cat "$K/codeless/repos")" = "push Acme/shared" ] || fail "unhelpful refusal: $out"
+# from read to write and back: a new key each time, and the old one is said to be dead
+rpub="$(cat "$K/demo/pub/Other.tools.x")"
+out="$(lab key demo --write Other/tools.x 2>&1)" || fail "a read key could not be replaced by a write key: $out"
+[[ "$out" == *"replaces the read-only key"*"delete that one on GitHub"* ]] && [ "$(cat "$K/demo/pub/Other.tools.x")" != "$rpub" ] && grep -qxF "push Other/tools.x" "$K/demo/repos" && ! grep -qxF "read Other/tools.x" "$K/demo/repos" \
+  || fail "a repository went from read to write with the same key, or silently: $out"
+out="$(lab key demo --read Other/tools.x 2>&1)" || fail "a write key could not be replaced by a read key: $out"
+[[ "$out" == *"replaces the write key"* ]] && [ "$(cat "$K/demo/repos")" = $'write Acme/demo\npush Acme/demo-data\nread Other/tools.x' ] || fail "a repository did not go back to read-only: $out $(cat "$K/demo/repos")"
+ok "lab key --write adds a key of its own for a second repository to push to, and leaves the code's alone"
+
 # --- inside the container: ssh and git are set up from /keys, and the agent is told
 fns="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^key_repos() {$/,/^}$/p' -e '/^remote_for() {$/,/^}$/p' -e '/^  github_keys() {$/,/^  }$/p' -e '/^  lab_notes() {$/,/^  }$/p' "$SRC/worker/loop.sh")"
 for f in key_repos github_keys lab_notes; do [[ "$fns" == *"$f() {"* ]] || fail "$f not found in worker/loop.sh"; done
@@ -98,17 +124,22 @@ grep -q '^github.com ssh-ed25519 ' "$H/.ssh/lab_known_hosts" || fail "GitHub's h
 url() { box git ls-remote --get-url "$1"; }
 [ "$(url git@github.com:Acme/demo.git)" = "git@lab-key-Acme--demo:Acme/demo.git" ] || fail "git does not pick the write key for the project's repository: $(url git@github.com:Acme/demo.git)"
 [ "$(url https://github.com/Other/tools.x.git)" = "git@lab-key-Other--tools.x:Other/tools.x.git" ] || fail "git does not pick the read key: $(url https://github.com/Other/tools.x.git)"
+[ "$(url git@github.com:Acme/demo-data.git)" = "git@lab-key-Acme--demo-data:Acme/demo-data.git" ] || fail "git does not pick the second repository's own key: $(url git@github.com:Acme/demo-data.git)"
+[[ "$cfg" == *"Host lab-key-Acme--demo-data"*"IdentityFile $K/demo/Acme.demo-data"* ]] || fail "the second repository has no ssh host of its own: $cfg"
 [ "$(url git@github.com:Acme/demo-two.git)" = "git@github.com:Acme/demo-two.git" ] || fail "a repository without a key is sent through another one's key"
 [ "$(box git config --global core.sshCommand)" = "ssh -F $H/.ssh/lab_config" ] || fail "git is not given the ssh configuration by name"
 box github_keys; [ "$(box git config --global --get-all include.path | wc -l)" = 1 ] || fail "a second start added a second include to the git settings"
 got="$(box lab_notes)"
-for want in 'deploy key for one repository, `git@github.com:Acme/demo.git`, with write access' 'remote rename origin lab' 'git -C /work/repo remote add origin git@github.com:Acme/demo.git' \
+for want in 'deploy key for the code'"'"'s repository, `git@github.com:Acme/demo.git`, with write access' 'for a second repository: `git@github.com:Acme/demo-data.git`' 'ssh host `lab-key-Acme--demo-data`' 'a repository of its own' 'the code'"'"'s key cannot push here' 'remote rename origin lab' 'git -C /work/repo remote add origin git@github.com:Acme/demo.git' \
             '`./lab publish` is not used for this project' './lab key demo' 'Read-only deploy keys: `git@github.com:Other/tools.x.git`' 'no GitHub token and no `gh`' 'they are your remotes'; do
   [[ "$got" == *"$want"* ]] || fail "a chat agent with a deploy key is not told: $want"
 done
 got="$(KEYDIR_IS="$T/nokeys" box lab_notes)"
-[[ "$got" == *'./lab publish demo'* && "$got" == *'./lab key demo'* && "$got" != *'deploy key for one repository'* && "$got" == *'They are your only remotes'* ]] \
+[[ "$got" == *'./lab publish demo'* && "$got" == *'./lab key demo'* && "$got" != *"deploy key for the code's repository"* && "$got" != *'second repository'* && "$got" == *'They are your only remotes'* ]] \
   || fail "a chat agent without a key is not told how its code reaches GitHub today, and that a key would change it"
+got="$(KEYDIR_IS="$K/codeless" box lab_notes)"
+[[ "$got" == *'./lab publish demo'* && "$got" == *'for a second repository: `git@github.com:Acme/shared.git`'* && "$got" != *"deploy key for the code's repository"* ]] \
+  || fail "a chat agent with a key for a second repository only is not told both: how its code is published, and where it pushes itself"
 KEYDIR_IS="$T/nokeys" box github_keys || fail "github_keys fails without keys"
 [ "$(url git@github.com:Acme/demo.git)" = "git@github.com:Acme/demo.git" ] || fail "a key that is gone still redirects git"
 grep -q 'sleep 15; share_login; trim_log; github_keys; chat_notes' "$SRC/worker/loop.sh" || fail "a key made while the container runs is not taken up"
