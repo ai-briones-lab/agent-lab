@@ -35,6 +35,8 @@ Roles: builder (default), tester, reviewer, docs. Good defaults: for 3 agents, t
 
 ## Check on things
 - `./lab status` (all) or `./lab status <name>`. Summarize in 2–4 lines per project: progress (tasks done/total), what the agents are doing, problems (failed sessions, backoff, no output, stuck), cost.
+- A line that starts with `□ <name> [outside the lab]` is a project that lives on another machine: the lab only shows what its status file says (a headline, sessions, last commits, subagents), and no `./lab` command acts on it. "stale" means that no newer file arrived, not that something broke: say how old it is. If the user asks you to do something there, tell them it is not this lab's to do.
+- Under a project's first line, an indented line of plain text is its chat agent's own headline, and `N subagents at work (roles)` and `N commits not pushed` on the `chat agent` line come from the file its container writes every minute. A project whose agent pushes to GitHub itself shows its commits from that file.
 - A project in state `chat` has no worker team running, but its chat agent is up: the `chat agent` line says how many sessions the user has open with it. Don't report it as stopped.
 - The first line of `./lab status` says who pays for the workers. On the plan, cost figures are API-equivalent estimates of usage, not a bill: say "usage worth about X", not "it cost X".
 - `context 19k→87k` is how far a session's context grew. Every step pays for the whole context again, so sessions that pass about 120k are the expensive ones: mention them.

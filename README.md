@@ -189,6 +189,27 @@ Each agent is told how things stand around it, so that it does not have to ask: 
 
 `./lab files <name>` prints the folder of a project where you put documents for its agents that do not belong in the repository (papers, exports, data), and lists what is there. Copy files into it on the server. Every container of the project sees the folder read-only at `/files`: worker sessions are told when it holds something, a chat agent has a note in its memory. The documents are never committed, published or run by the lab. Containers created before a project had the folder don't see it until they are recreated; the command says so.
 
+### Status files: what the dashboard shows of a place it does not look into
+
+The dashboard and `./lab status` only observe. Of a chat agent's folder they see nothing directly: that folder is the agent's, and its code may go straight to GitHub. Instead the agent's container writes, every minute, a small file about its own place, and the lab shows what the file says. The same file format serves projects that live outside the lab altogether (another machine, another VM): put `<name>.json` into the folder `status/` of the lab, by whatever means you have, and the project appears on the dashboard under "Outside the lab" and in `./lab status`, read-only. Nothing in the lab can act on it.
+
+```json
+{"format": 1, "name": "ankivm", "written": 1796216742,
+ "headline": "Deck export works, cleaning up tags",
+ "sessions": 2,
+ "commits": [{"sha": "4e9e667", "time": 1796216463, "author": "someone", "subject": "Export decks"}],
+ "branch": "main", "commit_count": 100, "unpushed": 0,
+ "agents": [{"role": "tester", "task": "Run the export suite"}]}
+```
+
+- `format` is `1`, `name` the project's name (lowercase letters, digits and dashes, as the file is named), `written` the time the file was made, in seconds since 1970.
+- `headline` is one line for a person; `sessions` the number of sessions open; `commits` the last ones, newest first, at most ten.
+- `branch`, `commit_count`, `unpushed` and `agents` are optional. `agents` lists the subagents at work right now, each with a `role` and a short `task`.
+- A file older than five minutes (`LAB_STATUS_STALE`, in seconds, in the dashboard's environment) is shown as stale, with its age and what it last said: that is not an error. A file that is not valid, larger than 256 kB or a link is ignored, and every field is checked and shown as text.
+- A file named like a project of the lab is ignored: the lab's own projects are not replaced from outside.
+
+For a chat agent the file is `projects/<name>/logs/chat/status.json`. Its headline is the first line of `.planning/HEADLINE.md` in the agent's workspace, which the agent keeps; its subagents are those the sessions in the container have started and not finished.
+
 ### Deploy keys: the agent pushes to GitHub itself
 
 `./lab key <name>` gives a project a deploy key, an SSH key that GitHub attaches to one repository. From then on the project's chat agent pushes its code to that repository itself, whenever it decides, and nothing has to be published for it.

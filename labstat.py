@@ -23,6 +23,14 @@ NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 REF = "refs/heads/main"  # the shared repo's HEAD is parked on an unused branch (see ./lab)
 STALE_SECONDS = 20 * 60  # running, but no log output for this long
 BIG_CONTEXT = 120_000    # tokens: a session this large pays several times more per step than a fresh one
+# Status files: what a place where agents work says about itself, for the lab to show (README,
+# "Status files"). A chat agent's container writes logs/chat/status.json; projects that live
+# outside the lab are shown from status/<name>.json, which whoever runs them puts there.
+STATUS_DIR = LAB_ROOT / "status"
+try:
+    STATUS_STALE = max(60, int(os.environ.get("LAB_STATUS_STALE") or 300))  # seconds: older is shown as stale
+except ValueError:
+    STATUS_STALE = 300
 
 
 # ---------------------------------------------------------------- helpers
@@ -434,6 +442,112 @@ def chat_info(pdir, env, dock, now):
     return info
 
 
+def read_status(path, now):
+    """A status file, checked field by field: whoever wrote it is not trusted with more than
+    text to show. None when there is no usable file. Never an error: an old file is "stale"."""
+    path = Path(path)
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 256 * 1024:
+            return None
+        mtime = path.stat().st_mtime
+        raw = json.loads(path.read_text(errors="replace"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict) or raw.get("format") != 1:
+        return None
+
+    def num(v, top=10 ** 12):
+        return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= top else None
+
+    def text(v, n):
+        return short(v, n) if isinstance(v, str) else ""
+
+    written = num(raw.get("written")) or int(mtime)
+    commits = []
+    for c in raw.get("commits") if isinstance(raw.get("commits"), list) else []:
+        if isinstance(c, dict) and num(c.get("time")) is not None and re.fullmatch(r"[0-9a-f]{4,40}", str(c.get("sha"))):
+            commits.append({"sha": c["sha"][:12], "time": c["time"], "author": text(c.get("author"), 60),
+                            "subject": text(c.get("subject"), 200)})
+    commits = sorted(commits, key=lambda c: -c["time"])[:10]
+    agents = [{"role": text(a.get("role"), 40) or "agent", "task": text(a.get("task"), 100)}
+              for a in (raw.get("agents") if isinstance(raw.get("agents"), list) else [])[:30] if isinstance(a, dict)]
+    name = raw.get("name") if isinstance(raw.get("name"), str) and NAME_RE.match(raw["name"]) else ""
+    age = max(0, int(now - written))
+    return {"name": name, "written": written, "age": age, "stale": age > STATUS_STALE,
+            "headline": text(raw.get("headline"), 200), "sessions": num(raw.get("sessions"), 1000),
+            "commits": commits, "commit_count": num(raw.get("commit_count")), "branch": text(raw.get("branch"), 60),
+            "unpushed": num(raw.get("unpushed")), "agents": agents}
+
+
+def status_text(st, now):
+    """What a status file adds to a line of ./lab status."""
+    bits = []
+    if st["agents"]:
+        roles = {}
+        for a in st["agents"]:
+            roles[a["role"]] = roles.get(a["role"], 0) + 1
+        bits.append(f"{plural(len(st['agents']), 'subagent')} at work ("
+                    + ", ".join(r if n == 1 else f"{n} {r}" for r, n in sorted(roles.items())) + ")")
+    if st["unpushed"]:
+        bits.append(f"{plural(st['unpushed'], 'commit')} not pushed")
+    if st["stale"]:
+        bits.append(f"as of {ago(st['written'], now)} ago (stale)")
+    return " · ".join(bits)
+
+
+def outside_dirs():
+    """Names of the projects outside the lab that have a status file here, sorted."""
+    try:
+        if STATUS_DIR.is_symlink() or not STATUS_DIR.is_dir():
+            return []
+        return sorted(f.stem for f in STATUS_DIR.glob("*.json")
+                      if NAME_RE.match(f.stem) and not (PROJECTS / f.stem / "upstream.git").is_dir())
+    except OSError:
+        return []
+
+
+def outside_info(name, now=None):
+    """A project that lives outside the lab, as far as its status file tells: read-only.
+    It has the keys of project_info, so that whatever lists projects can list it."""
+    now = now or time.time()
+    if name not in outside_dirs():
+        return None
+    st = read_status(STATUS_DIR / f"{name}.json", now)
+    if not st:
+        return None
+    return {
+        "name": name, "state": "outside", "outside": st, "headline": st["headline"],
+        "done": False, "paused": False, "bootstrapped": False, "tasks": None,
+        "commits": st["commits"], "commit_count": st["commit_count"] if st["commit_count"] is not None else len(st["commits"]),
+        "locks": [], "pending_messages": 0, "notes_tail": "", "agents": [], "workers": 0, "chat": None,
+        "tools": [], "files": [], "docker_ok": True, "cost": 0, "cost_24h": 0, "cost_plan": 0, "cost_plan_24h": 0,
+        "auth": auth_info(), "model": "", "branch": st["branch"] or "main", "workspace": False, "created": None,
+        "history": [], "tasks_per_hour": None, "eta_seconds": None, "messages": [],
+        "activity": [{"time": c["time"], "author": c["author"]} for c in st["commits"] if now - c["time"] < 86400],
+    }
+
+
+def outside_infos(now=None):
+    return [p for p in (outside_info(n, now) for n in outside_dirs()) if p]
+
+
+def outside_text(p, now):
+    st = p["outside"]
+    last = f"last commit {ago(p['commits'][0]['time'], now)} ago" if p["commits"] else "no commits told"
+    head = f"□ {p['name']} [outside the lab] "
+    head += f"{plural(st['sessions'], 'session')} open · " if st["sessions"] is not None else ""
+    head += f"{last} · " + (f"as of {ago(st['written'], now)} ago (stale)" if st["stale"] else f"told {ago(st['written'], now)} ago")
+    out = [head]
+    if st["headline"]:
+        out.append(f"  {st['headline']}")
+    extra = status_text({**st, "stale": False}, now)
+    if extra:
+        out.append(f"  {extra}")
+    for c in p["commits"][:3]:
+        out.append(f"  {c['sha']} {ago(c['time'], now):>6} {c['author']}: {short(c['subject'], 70)}")
+    return out
+
+
 def pending_messages(notes):
     m = re.search(r"^## Messages from the human\s*$(.*?)(?=^## |\Z)", notes, re.M | re.S)
     if not m:
@@ -637,16 +751,29 @@ def project_info(pdir, now=None, rich=False):
     ids = set(range(1, n_agents + 1)) | {n for n in dock or {} if n != "chat"}
     agents = [agent_info(pdir, n, roles, dock, now) for n in sorted(ids)]
     chat = chat_info(pdir, env, dock, now)
+    # A chat agent's code may live on GitHub and no longer pass through the repository here:
+    # what its container tells about its own clone counts when it is the newer account.
+    status = read_status(pdir / "logs" / "chat" / "status.json", now) if chat else None
+    if chat:
+        chat["status"] = status
+    told = bool(status and status["commits"] and (not commits or status["commits"][0]["time"] >= commits[0]["time"]))
+    if told:
+        commits = status["commits"]
+        count = str(status["commit_count"] if status["commit_count"] is not None else len(commits))
+        if status["branch"]:
+            code = "refs/heads/" + status["branch"]
 
     extra = {}
     if rich:
         history = task_history(pdir)
         rate, eta = pace(history, now) if tasks and tasks.get("total") else (None, None)
         activity = []
-        for line in git(pdir, "log", "-n", "2000", f"--since={int(now - 86400)}", "--format=%ct%x09%an", code).splitlines():
+        for line in ([] if told else git(pdir, "log", "-n", "2000", f"--since={int(now - 86400)}", "--format=%ct%x09%an", code).splitlines()):
             ct, _, author = line.partition("\t")
             if ct.isdigit():
                 activity.append({"time": int(ct), "author": author})
+        if told:
+            activity = [{"time": c["time"], "author": c["author"]} for c in commits if now - c["time"] < 86400]
         extra = {"history": history, "tasks_per_hour": rate, "eta_seconds": eta, "activity": activity,
                  "messages": human_messages(notes, notes_line_times(pdir))}
 
@@ -669,6 +796,8 @@ def project_info(pdir, now=None, rich=False):
     return {
         "name": name,
         "state": state,
+        "outside": None,
+        "headline": status["headline"] if status else "",
         "done": finished,
         "paused": paused,
         "bootstrapped": exists(".lab/bootstrapped"),
@@ -752,6 +881,8 @@ def chat_text(c, now):
         bits.append(f"last active {ago(c['last_activity'], now)} ago")
     if c["model"]:
         bits.append(c["model"])
+    if c.get("status") and status_text(c["status"], now):
+        bits.append(status_text(c["status"], now))
     return " · ".join(bits)
 
 
@@ -775,11 +906,16 @@ def render_text(projects, now):
         return "No projects yet. Create one with: ./lab new <name> --spec FILE"
     out = [auth_text(projects[0]["auth"]), ""]
     for p in projects:
+        if p.get("outside"):
+            out += outside_text(p, now) + [""]
+            continue
         last = f"last commit {ago(p['commits'][0]['time'], now)} ago" if p["commits"] else "no commits"
         out.append(f"■ {p['name']} [{p['state']}] {progress_text(p)} · {p['commit_count']} commits{'' if p['branch'] == 'main' else ' on ' + p['branch']} · {last}"
                    f" · {cost_text(p)}")
         if not p["docker_ok"]:
             out.append("  (docker not reachable: agent states may be out of date)")
+        if p.get("headline"):
+            out.append(f"  {p['headline']}")
         if p["pending_messages"]:
             out.append(f"  {plural(p['pending_messages'], 'message')} from you not handled yet")
         old_workers = 0
@@ -833,11 +969,12 @@ def cmd_status(args):
     now = time.time()
     if args.project:
         pdir = project_dir(args.project)
-        if not pdir:
+        outside = None if pdir else outside_info(args.project, now)
+        if not pdir and not outside:
             sys.exit(f"no such project: {args.project}")
-        projects = [project_info(pdir, now)]
+        projects = [outside or project_info(pdir, now)]
     else:
-        projects = [project_info(d, now) for d in project_dirs()]
+        projects = [project_info(d, now) for d in project_dirs()] + outside_infos(now)
     if args.json:
         print(json.dumps(projects, indent=1))
         return

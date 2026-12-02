@@ -518,7 +518,7 @@ def project_card(p, now):
         h.append(f"<div class=headline><div class=pct>{100 * done // total}%<small>{e(sub)}</small></div>"
                  f"{sparkline(p, now)}</div>")
     else:
-        h.append(f"<div class=headline><div class=mute>{e(progress_text(p))}</div></div>")
+        h.append(f"<div class=headline><div class=mute>{e(p.get('headline') or progress_text(p))}</div></div>")
     h.append(progress_bar(p))
     h.append("<div class=agents>")
     for a in p["agents"]:
@@ -530,6 +530,7 @@ def project_card(p, now):
         h.append(f"<a class=agent href='/log/{name}/{a['id']}'><span class=who>#{a['id']} <span>{e(a['role'])}</span></span>"
                  f"<span class=now>{e(doing_now)}</span>{pill('backoff' if a['stale'] else st, badge)}</a>")
     h.append(chat_row(p, now))
+    h.append(subagents_html((p["chat"] or {}).get("status")))
     h.append("</div>")
     last = f"last commit {ago(p['commits'][0]['time'], now)} ago" if p["commits"] else "no commits yet"
     label, amount, note = spend(p)
@@ -539,7 +540,53 @@ def project_card(p, now):
     return "".join(h)
 
 
-def html_overview(projects, now):
+def subagents_html(st):
+    """The subagents a status file names: how many are at work, and as what."""
+    if not st or not st["agents"]:
+        return ""
+    rows = "".join(f"<div class=agent><span class=who>sub <span>{e(a['role'])}</span></span>"
+                   f"<span class=now>{e(a['task'])}</span>{pill('running')}</div>" for a in st["agents"][:8])
+    more = len(st["agents"]) - 8
+    return rows + (f"<div class='mute small'>and {more} more</div>" if more > 0 else "")
+
+
+def told_text(st, now):
+    return f"as of {ago(st['written'], now)} ago, stale" if st["stale"] else f"told {ago(st['written'], now)} ago"
+
+
+def outside_card(p, now):
+    """A project that lives outside the lab, drawn from its status file: nothing to open but its page."""
+    st, name = p["outside"], e(p["name"])
+    last = f"last commit {ago(p['commits'][0]['time'], now)} ago" if p["commits"] else "no commits told"
+    sessions = plural(st["sessions"], "session") + " open" if st["sessions"] is not None else "sessions not told"
+    return (f"<section class=card><div class=row><h2><a href='/p/{name}'>{name}</a></h2>"
+            f"{pill('waiting' if st['stale'] else 'outside', 'stale' if st['stale'] else 'outside')}</div>"
+            f"<div class=headline><div class=mute>{e(st['headline'] or 'no headline')}</div></div>"
+            f"<div class=agents>{subagents_html(st)}</div>"
+            f"<div class=foot><span>{e(sessions)} · {e(last)}</span><span class=num>{e(told_text(st, now))}</span></div></section>")
+
+
+def html_outside(p, now):
+    st, name = p["outside"], e(p["name"])
+    facts = [("Sessions", "not told" if st["sessions"] is None else str(st["sessions"]), "open now"),
+             ("Subagents", str(len(st["agents"])), "at work"),
+             ("Commits", str(p["commit_count"]), f"last {ago(p['commits'][0]['time'], now)} ago" if p["commits"] else "none told"),
+             ("Status file", ago(st["written"], now) + " ago", "stale: nothing newer arrived" if st["stale"] else "up to date")]
+    if st["unpushed"]:
+        facts.append(("Not pushed", str(st["unpushed"]), "commits"))
+    cells = "".join(f"<div><div class=k>{e(k)}</div><div class=v>{e(v)}</div><div class=k>{e(sub)}</div></div>" for k, v, sub in facts)
+    body = (f"<div class='grid cols'><div class=stack><section class=card><div class=row><h2>{name}</h2>"
+            f"{pill('waiting' if st['stale'] else 'outside', 'stale' if st['stale'] else 'outside')}</div>"
+            f"<p>{e(st['headline'] or 'No headline in its status file.')}</p><div class=hero><div class=facts>{cells}</div></div>"
+            f"<p class='mute small'>This project lives outside the lab. The lab shows what its status file says and can do nothing to it.</p>"
+            f"</section></div><div class=stack>"
+            + (f"<section class=card><h3>Subagents</h3><div class=agents>{subagents_html(st)}</div></section>" if st["agents"] else "")
+            + commits_card(p, now) + "</div></div>")
+    crumbs = f"<a href='/'><span class=logo></span>Agent Lab</a><span class=sep>/</span>{name}"
+    return page(f"{p['name']} · Agent Lab", crumbs, body, 20)
+
+
+def html_overview(projects, now, outside=()):
     notes = [(lvl, f"<b><a href='/p/{e(p['name'])}'>{e(p['name'])}</a></b> · {e(text)}")
              for p in projects for lvl, text in attention(p, now)]
     notes.sort(key=lambda x: x[0] != "bad")
@@ -571,6 +618,9 @@ def html_overview(projects, now):
     rank = {"stuck": 0, "running": 1, "chat": 2, "paused": 3, "stopped": 4, "done": 5}
     body.append("<div class='grid projects'>" + "".join(
         project_card(p, now) for p in sorted(projects, key=lambda p: (rank.get(p["state"], 9), p["name"]))) + "</div>")
+    if outside:
+        body.append("<h3 class=mute style='margin:18px 2px 8px'>Outside the lab</h3><div class='grid projects'>"
+                    + "".join(outside_card(p, now) for p in outside) + "</div>")
     return page("Agent Lab", "<span class=logo></span>Agent Lab", "".join(body), 20, notes)
 
 
@@ -749,7 +799,8 @@ def agents_card(p, now):
     if p["chat"]:
         c = p["chat"]
         h.append(f"<div class=acard><div class=row><span><b>chat</b> agent <span class='mute small'>· {e(c['model'])}</span></span>"
-                 f"{pill(c['state'])}</div><div class='acts mono'><div>{e(chat_text(c, now))}</div></div></div>")
+                 f"{pill(c['state'])}</div><div class='acts mono'><div>{e(chat_text(c, now))}</div></div>"
+                 f"<div class=agents>{subagents_html(c.get('status'))}</div></div>")
     h.append("</section>")
     return "".join(h)
 
@@ -900,15 +951,17 @@ class Handler(BaseHTTPRequestHandler):
         _request.theme = m.group(1) if m and m.group(1) in THEMES else DEFAULT_THEME
         try:
             if path == "/":
-                return self.send(200, html_overview([info(d, now) for d in labstat.project_dirs()], now))
+                return self.send(200, html_overview([info(d, now) for d in labstat.project_dirs()], now, labstat.outside_infos(now)))
             if path == "/app.js":
                 return self.send(200, JS, "text/javascript; charset=utf-8")
             if path == "/api/status":
-                data = [info(d, now) for d in labstat.project_dirs()]
+                data = [info(d, now) for d in labstat.project_dirs()] + labstat.outside_infos(now)
                 return self.send(200, json.dumps(data, indent=1), "application/json")
             m = re.fullmatch(r"/p/([a-z0-9-]+)", path)
             if m and labstat.project_dir(m.group(1)):
                 return self.send(200, html_project(info(labstat.project_dir(m.group(1)), now), now))
+            if m and labstat.outside_info(m.group(1), now):
+                return self.send(200, html_outside(labstat.outside_info(m.group(1), now), now))
             m = re.fullmatch(r"/log/([a-z0-9-]+)/(\d{1,3})", path)
             if m and labstat.project_dir(m.group(1)):
                 return self.send(200, html_log(labstat.project_dir(m.group(1)), int(m.group(2))))

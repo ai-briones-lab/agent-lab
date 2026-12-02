@@ -1,5 +1,6 @@
 projects/
 secrets/
+status/
 drafts/*
 !drafts/.gitkeep
 __pycache__/

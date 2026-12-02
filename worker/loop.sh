@@ -399,6 +399,32 @@ if [ "${MODE:-}" = chat ]; then
     [ "$(git config --global --get-all include.path)" = "$HOME/.gitconfig-lab-keys" ] || git config --global --replace-all include.path "$HOME/.gitconfig-lab-keys"
   }
   github_keys 2>>"$LOGS/loop.err"
+  # The status file: what this agent's place looks like right now, for the lab to show
+  # (./lab status, the dashboard). The lab never looks into /work, which is the agent's: it
+  # reads this file instead, the same format as for projects outside the lab (README,
+  # "Status files"). Subagents are those of the sessions here whose transcript moved in the
+  # last ten minutes and is not marked finished; the headline is the agent's own line.
+  write_status() {
+    local out="$LOGS/status.json" commits agents headline="" sessions count branch ahead f m
+    commits="$(git -C "$WORK" log -n 10 --format='%h%x09%ct%x09%an%x09%s' 2>/dev/null \
+      | jq -R -s -c '[split("\n")[] | select(length > 0) | split("\t") | select(length >= 4) | {sha: .[0], time: (.[1] | tonumber), author: .[2], subject: (.[3:] | join(" "))}]' 2>/dev/null)"
+    count="$(git -C "$WORK" rev-list --count HEAD 2>/dev/null)"
+    branch="$(git -C "$WORK" symbolic-ref -q --short HEAD 2>/dev/null)"
+    ahead="$(git -C "$WORK" rev-list --count '@{upstream}..HEAD' 2>/dev/null)"
+    agents="$(find "$HOME/.claude/projects" -path '*/subagents/agent-*.jsonl' -mmin -10 2>/dev/null | while read -r f; do
+        m="${f%.jsonl}.meta.json"; [ -f "$m" ] || continue
+        jq -c 'select(.finished != true) | {role: (.agentType // "agent" | tostring), task: (.description // "" | tostring)}' "$m" 2>/dev/null
+      done | jq -s -c '.[:30]' 2>/dev/null)"
+    [ ! -f "$ROOT/.planning/HEADLINE.md" ] || headline="$(grep -m 1 '[^[:space:]]' "$ROOT/.planning/HEADLINE.md" 2>/dev/null | sed 's/^#* *//' | cut -c1-200)"
+    sessions="$(tail -c 16384 "$LOGS/remote-control.log" 2>/dev/null | grep -o 'Capacity: [0-9]*/' | tail -n 1 | tr -dc 0-9)"
+    jq -n -c --arg name "$PROJECT" --arg headline "$headline" --arg branch "$branch" \
+      --argjson written "$(date +%s)" --argjson commits "${commits:-[]}" --argjson agents "${agents:-[]}" \
+      --arg sessions "$sessions" --arg count "$count" --arg ahead "$ahead" \
+      '{format: 1, name: $name, written: $written, headline: $headline, sessions: ($sessions | tonumber? // null),
+        branch: $branch, commit_count: ($count | tonumber? // null), unpushed: ($ahead | tonumber? // null),
+        commits: $commits, agents: $agents}' > "$out.tmp.$$" 2>/dev/null && mv -f "$out.tmp.$$" "$out" || rm -f "$out.tmp.$$"
+  }
+  write_status 2>>"$LOGS/loop.err"
   # A chat agent has no session header: what it must know about its surroundings (what
   # lasts, git, GitHub, the other sessions, tools) goes into its own memory file, which
   # every session in this container reads, "lab ask" and "lab chat --new" included.
@@ -428,6 +454,10 @@ $( [ "$ws" = 0 ] || cat <<WS
 WS
 )
 
+### What the lab shows of you
+- The lab does not look into \`/work\`. Every minute its loop in this container writes \`/logs/status.json\` from the outside of your work, and \`./lab status\` and the dashboard show that: the last commits of the branch checked out in \`/work/repo\` and how many are not pushed, the sessions open, and the subagents at work with their role. Nothing to do for it.
+- One line is yours: the first line of $( [ "$ws" = 1 ] && echo "\`/work/.planning/HEADLINE.md\`" || echo "\`/work/repo/.planning/HEADLINE.md\`" ) is shown as the project's headline. Keep it to what the human should know at a glance (what is being worked on, what waits for them), and change it when that changes.
+
 ### What lasts and what does not
 - $( if [ "$ws" = 1 ]; then echo "\`/work\`, with \`/work/repo\` in it: your clones and working trees, and whatever else you keep there. It"; else echo "\`/work\`, with your clone \`/work/repo\` in it. It"; fi ) is the project's permanent folder on the server (\`projects/$PROJECT/work\`): it stays through a restart, \`./lab chat-stop\`, new tools, a new worker image and a reboot, with its uncommitted changes, local branches and stashes. Nothing of the lab reads or changes it. It goes only when the human deletes the project, and what is not pushed exists nowhere else: push what matters.
 - \`/tmp\` and whatever you install outside \`/work\` and \`/home/chat\` live in the container and are gone when it is recreated (\`./lab chat-stop\`, new tools, a new worker image).
@@ -436,7 +466,7 @@ WS
 $( [ ! -d "${FILES:-/files}" ] || echo "- \`${FILES:-/files}\`: documents the human gives this project without putting them in git (read-only, filled on the server, see \`./lab files\`). Look there when they mention a document." )
 
 ### Git
-- Git here is yours: commit, branch, merge and push when you decide$( [ "$ws" = 0 ] || echo ", in both repositories" ). Nobody pushes for you, and nothing of the lab stands between you and origin. $( if [ -n "$wr" ]; then echo "What others see is \`main\`: on GitHub, where the code is published (see **GitHub** below; in the lab's own project, \`./lab upgrade\` installs from there), and in \`/upstream\`, which the control room reads. So finished work goes to \`main\` and is pushed"; else echo "What others see is \`main\` of $( [ "$ws" = 1 ] && echo "the code's origin" || echo origin ): the human, the control room (\`./lab view\`), \`./lab publish\` and \`./lab upgrade\` read that and nothing else. So finished work goes there (\`git push origin HEAD:main\`)"; fi ); other branches are for you, pushed or not.
+- Git here is yours: commit, branch, merge and push when you decide$( [ "$ws" = 0 ] || echo ", in both repositories" ). Nobody pushes for you, and nothing of the lab stands between you and origin. $( if [ -n "$wr" ]; then echo "What others see is \`main\` on GitHub, where the code is published (see **GitHub** below; in the lab's own project, \`./lab upgrade\` installs from there). So finished work goes to \`main\` and is pushed"; else echo "What others see is \`main\` of $( [ "$ws" = 1 ] && echo "the code's origin" || echo origin ): the human, the control room (\`./lab view\`), \`./lab publish\` and \`./lab upgrade\` read that and nothing else. So finished work goes there (\`git push origin HEAD:main\`)"; fi ); other branches are for you, pushed or not.
 - While the project has no worker team, the repositories on the server take force-pushes and deletions too: rewrite or remove branches of your own as you see fit. Leave alone what has left the lab: a \`main\` that is on GitHub is what others cloned, \`./lab publish\` is a plain push, which fails once GitHub has commits it is not given, and \`./lab upgrade\` only moves forward. While a worker team's containers exist (until \`./lab stop\`), the server refuses force-pushes and deletions in both repositories, because the workers build on what is pushed: a rejected \`--force\` then means exactly that.
 - When a push is rejected, someone else pushed (another session, a worker team, the lab itself with \`./lab steer\` or a license at publishing): \`git pull --rebase\`, then push again.
 - Your commits carry \`$PROJECT/agent-0 <agent-0@lab.local>\`: agent work is committed as agent work, also in a repository whose earlier commits carry the human's name, and it stays so when the project is published. The lab sets that in \`~/.gitconfig\` at each start of the container. Don't use the human's name or e-mail as the author on your own. If they ask for another identity, set it in the clone (\`git config user.name ...\`, \`git config user.email ...\` in \`/work/repo\`); it holds until the container is recreated.
@@ -446,7 +476,7 @@ $( [ ! -d "${FILES:-/files}" ] || echo "- \`${FILES:-/files}\`: documents the hu
 $( wr="$(key_repos write)"; rd="$(key_repos read | sed "s|.*|\`git@${GH_HOST:-github.com}:&.git\`|" | paste -sd, - | sed 's/,/, /g')"
 if [ -n "$wr" ]; then cat <<KEY
 - This project has a deploy key for one repository, \`git@${GH_HOST:-github.com}:$wr.git\`, with write access: you push the code there yourself, when you decide. Nothing else publishes it, and \`./lab publish\` is not used for this project. The key reaches that repository and nothing else of the account.
-- Make it the code's remote, once: \`git -C /work/repo remote rename origin lab\`, \`git -C /work/repo remote add origin git@${GH_HOST:-github.com}:$wr.git\`, \`git -C /work/repo fetch origin\`, then \`git -C /work/repo push -u origin main\` (merge first if GitHub has commits you lack). Write the address exactly so, with \`.git\`: the lab's git settings pick the key by it. The remote \`lab\` (\`/upstream\`) is what \`./lab status\`, \`./lab view\` and a worker team read: push \`main\` there as well when the control room or a team should see it.
+- Make it the code's remote, once: \`git -C /work/repo remote rename origin lab\`, \`git -C /work/repo remote add origin git@${GH_HOST:-github.com}:$wr.git\`, \`git -C /work/repo fetch origin\`, then \`git -C /work/repo push -u origin main\` (merge first if GitHub has commits you lack). Write the address exactly so, with \`.git\`: the lab's git settings pick the key by it. The remote \`lab\` (\`/upstream\`) is then only what a worker team works on and what \`./lab view\` shows the control room: push \`main\` there when a team should start from it or the control room asks to read the files.
 - \`Permission denied (publickey)\` or \`Repository not found\` at the first push means that the human has not added the key on GitHub yet, or without write access: \`./lab key $PROJECT\` on the server prints the key and the steps again. Ask them; don't look for another way.
 KEY
 else cat <<NOKEY
@@ -497,7 +527,7 @@ EOF
     [ "$(stat -c %s "$f" 2>/dev/null || echo 0)" -lt 4000000 ] || : > "$f"
   }
   # A key the human makes later ("lab key") is taken up, and the agent told, without a restart.
-  ( while :; do sleep 15; share_login; trim_log; github_keys; chat_notes; done ) 2>>"$LOGS/loop.err" &
+  ( n=0; while :; do sleep 15; share_login; trim_log; github_keys; chat_notes; n=$((n + 1)); [ $((n % 4)) != 0 ] || write_status; done ) 2>>"$LOGS/loop.err" &
   while [ "$stopping" = 0 ]; do
     share_login; use_account
     if ! claude auth status >/dev/null 2>&1; then
