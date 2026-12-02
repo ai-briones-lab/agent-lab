@@ -146,7 +146,9 @@ told 'stays through a restart, `./lab chat-stop`'
 told 'gone when it is recreated'                     # /tmp and what is installed do not
 told 'It is outside the container and stays'
 told 'git push origin HEAD:main'                     # where to commit
-told 'refuses force-pushes and deletions'
+told 'Git here is yours: commit, branch, merge and push when you decide'
+told 'origin takes force-pushes and deletions too'
+told 'origin refuses force-pushes and deletions in both repositories'   # with a worker team
 told 'demo/agent-0 <agent-0@lab.local>'              # the identity is meant
 told "Don't use the human's name or e-mail as the author on your own"
 told 'ends the message of every `git commit` and merge with `Assisted-by: <model>`, the record of which model did the work.'

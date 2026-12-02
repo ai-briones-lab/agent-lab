@@ -148,13 +148,7 @@ printf 'LAB_UPGRADE_REFUSE=co-authored-by\nLAB_GIT_COAUTHOR="Ana Example <ana@ex
 [[ "$(lab upgrade 2>&1)" == *"also matches the line that LAB_GIT_COAUTHOR puts on every commit"* ]] \
   || fail "a refusal that catches the human's own line on every commit is not pointed out"
 mkdir "$T/work/.lab"; touch "$T/work/.lab/bootstrapped"
-# The project has a workspace, so its code repository refuses such a main by itself.
-git -C "$T/work" add -A; git -C "$T/work" commit -q -m "Worker team files"
-out="$(git -C "$T/work" push origin HEAD:main 2>&1)" && fail "a project with a workspace took a worker team's files into main"
-[[ "$out" == *"main is the delivered code"* ]] || fail "the refused push is not explained to the agent: $out"
-git -C "$T/work" reset -q --soft HEAD~1
-# A project from before workspaces has no such guard: the upgrade itself must still refuse.
-rm "$L/projects/agent-lab/upstream.git/hooks/pre-receive"
+# Nothing refuses the agent's push: it is the upgrade that does not install such a version.
 agent "Worker team files"
 out="$(lab upgrade 2>&1)" && fail "accepted a project carrying worker team files: $out"
 [[ "$out" == *"worker team's files"* ]] || fail "worker team files not explained: $out"

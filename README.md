@@ -216,7 +216,7 @@ Keep the settings of your machine in `lab.conf.local`, which git ignores: an upg
 - Every agent is a full Claude Code session running nonstop. Start with 2–3 agents, watch the cost line in `lab status`, then scale. The cost figures are Claude Code's own estimates. For sessions run on the plan they show the equivalent API cost, not a bill, and are labelled as plan usage.
 - Agents run with permission prompts off, so the container is the safety boundary. Each one sees only its project's repo, its log folder and the pause flag, plus the internet. Never mount your home directory into the containers, and don't put secrets in specs.
 - `test.sh` decides what "done" means. Agents optimize for passing it, so a weak test suite gives you a weak result. Look at the result yourself before you rely on it.
-- The repo refuses force-pushes and branch deletions, so git history can always get you back to a good state.
+- While a worker team shares a project's repositories, they refuse force-pushes and branch deletions, so git history can always get you back to a good state. A chat agent alone in its project owns its git: it branches, merges, rewrites and pushes as it decides, and the lab refuses nothing.
 
 ## Troubleshooting
 

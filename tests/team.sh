@@ -25,7 +25,10 @@ cat > "$T/docker" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >> "$CALLS"
 case "$1" in
-  ps) [[ "$*" != *"label=lab.auth"* ]] || [ -z "${STUB_WORKERS:-}" ] || echo abc123 ;;
+  run) [[ "$*" != *"--label lab.auth="* ]] || touch "$CALLS.workers" ;;   # worker containers exist from "run" to "rm"
+  rm) rm -f "$CALLS.workers" ;;
+  ps) if [[ "$*" == "ps -aq "* ]] && [ -e "$CALLS.workers" ]; then echo abc123
+      elif [[ "$*" == *"label=lab.auth"* ]] && [ -n "${STUB_WORKERS:-}" ]; then echo abc123; fi ;;
   inspect) exit 1 ;;
 esac
 exit 0
@@ -56,7 +59,10 @@ git --git-dir "$P/workspace.git" show main:.gitignore | grep -qx '/repo/' || fai
 git --git-dir "$P/workspace.git" show main:CLAUDE.md | grep -q '^# Workspace of demo$' || fail "the workspace's CLAUDE.md does not name the project"
 ! grep -q '\.lab\|SPEC.md' <<< "$ws" || fail "a chat-only project got a worker team's files: $ws"
 [ "$(cat "$P/workspace.git/HEAD")" = 'ref: refs/heads/lab-unused' ] || fail "the workspace's HEAD is not parked: agents could not push main"
-[ "$(git --git-dir "$P/workspace.git" config receive.denyNonFastForwards)" = true ] || fail "the workspace takes force-pushes"
+rules() { echo "$(git --git-dir "$1" config receive.denyNonFastForwards) $(git --git-dir "$1" config receive.denyDeletes)"; }
+[ "$(rules "$P/workspace.git")" = "false false" ] && [ "$(rules "$P/upstream.git")" = "false false" ] \
+  || fail "a chat agent alone in its project is refused something by its repositories: $(rules "$P/workspace.git") / $(rules "$P/upstream.git")"
+[ ! -e "$P/upstream.git/hooks/pre-receive" ] || fail "the code repository has a hook that can refuse a push"
 run="$(grep '^run ' "$CALLS")"
 [[ "$run" == *"$P/workspace.git:/outer:ro"* && "$run" == *"$P/workspace.git/objects:/outer/objects"* && "$run" == *"$P/workspace.git/refs:/outer/refs"* ]] \
   || fail "the chat container does not get the workspace, or gets all of it writable: $run"
@@ -71,6 +77,8 @@ grep -qx 'AGENTS=2' "$P/project.env" && grep -qx 'BRANCH=team' "$P/project.env" 
 grep -q '^CHAT_MODEL=' "$P/project.env" || fail "lab team forgot the project's chat agent"
 [ "$(git --git-dir "$P/upstream.git" rev-parse team)" = "$(git --git-dir "$P/upstream.git" rev-parse main)" ] || fail "the team's branch does not start at main"
 [ "$(tree "$P/upstream.git" main)" = $'README.md\napp.py' ] || fail "lab team changed the code: $(tree "$P/upstream.git" main)"
+[ "$(rules "$P/workspace.git")" = "true true" ] && [ "$(rules "$P/upstream.git")" = "true true" ] \
+  || fail "repositories shared with a worker team take force-pushes or deletions: $(rules "$P/workspace.git") / $(rules "$P/upstream.git")"
 ws="$(tree "$P/workspace.git" main)"
 for f in SPEC.md NOTES.md .lab/AGENT_PROMPT.md .lab/INIT_PROMPT.md .lab/branch current_tasks/.gitkeep notes/.gitkeep; do
   grep -qxF "$f" <<< "$ws" || fail "the team's $f is not in the workspace: $ws"
@@ -125,14 +133,14 @@ cd "$T/w3"; echo "agent 3" > current_tasks/cli.txt; git add -A; GIT_AUTHOR_NAME=
 worker 2; AGENT_ID=2
 all_claimed || fail "every open task is locked by another agent: a session of agent 2 would find nothing to do"
 AGENT_ID=3; ! all_claimed || fail "agent 3 holds a lock of its own: it must get a session"
-# The guard: a team's files never reach the main that is published and upgraded from.
-cd "$T/w2/repo"; mkdir .lab; touch .lab/bootstrapped; git add -A; git commit -q -m "state in the code"
-if out="$(git push origin HEAD:main 2>&1)"; then fail "the code's main took a worker team's files"; fi
-[[ "$out" == *"main is the delivered code"*"/work"* ]] || fail "the refused push does not tell the agent where the files belong: $out"
-git reset -q --hard origin/team; echo 'print(2)' > app.py; git commit -q -am "the parser"; git push -q origin HEAD:team || fail "a worker cannot push code to the team's branch"
+cd "$T/w2/repo"; echo 'print(2)' > app.py; git commit -q -am "the parser"; git push -q origin HEAD:team || fail "a worker cannot push code to the team's branch"
+# What the others build on stays: while the team is there, no force-push and no deletion.
+git commit -q --amend -m "the parser, said otherwise"
+if git push -q --force origin HEAD:team 2>/dev/null; then fail "a branch shared with a worker team took a force-push"; fi
+if git push -q origin :team 2>/dev/null; then fail "a branch shared with a worker team was deleted"; fi
 cd "$T"
 [ "$(tree "$P/upstream.git" main)" = $'README.md\napp.py' ] || fail "the team's work reached main by itself"
-ok "a worker stands in the workspace with the code in repo/: claims are decided by the push to the workspace, code goes to the team's branch, and main refuses a team's files"
+ok "a worker stands in the workspace with the code in repo/: claims are decided by the push to the workspace, code goes to the team's branch, and what is pushed there stays"
 
 # --- the lab reads and writes the team's state in the workspace
 st="$(lab status demo 2>&1)"
@@ -177,7 +185,7 @@ trust_dir /work; trust_dir /work
 notes="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^  lab_notes() {$/,/^  }$/p' "$SRC/worker/loop.sh")"; eval "$notes"
 got="$(PROJECT=demo ROOT=/work LAB_TOOLS= lab_notes)"
 for want in '`/work` is the **workspace**' '`/work/repo` is the **code**' 'projects/demo/workspace.git' './lab team demo --spec FILE' '/work/.lab/branch' 'git -C /work/repo log main..origin/team' \
-            '· from the lead' 'refuses a `main` that carries `.lab/` or `current_tasks/`' 'git -C /work/repo status' 'in both repositories'; do
+            '· from the lead' 'whatever is in it gets published with it' 'start subagents of your own with the Agent tool' '`.agent/agents/`' 'A worker team is the other way, and optional' 'git -C /work/repo status' 'in both repositories'; do
   [[ "$got" == *"$want"* ]] || fail "a chat agent with a workspace is not told: $want"
 done
 [[ "$(PROJECT=demo ROOT=/work/repo LAB_TOOLS= lab_notes)" != *workspace* ]] || fail "a chat agent without a workspace is told about one"
@@ -198,6 +206,21 @@ grep -q '^\.planning/teams/[0-9-]*/SPEC.md$' <<< "$ws" && grep -q '^\.planning/t
 [ "$(git --git-dir "$P/upstream.git" log --oneline team | wc -l)" = 3 ] || fail "the team's branch was moved or rewritten by the second lab team"
 ! grep -q '^run ' "$CALLS" || fail "--no-start started containers"
 ok "a later team starts on a fresh board; the earlier one's is kept under .planning/teams/"
+
+# --- the chat agent owns its git: alone in the project, nothing refuses its pushes
+lab stop demo >/dev/null 2>&1 || fail "lab stop failed"
+[ "$(rules "$P/workspace.git")" = "false false" ] && [ "$(rules "$P/upstream.git")" = "false false" ] || fail "the repositories still refuse force-pushes after the team was stopped"
+git clone -q -b main "$P/upstream.git" "$T/own"; cd "$T/own"
+git checkout -q -b idea; echo 'print(3)' > app.py; git commit -q -am "an idea"; git push -q origin idea || fail "the chat agent cannot push a branch of its own"
+git commit -q --amend -m "the idea, said better"; git push -q --force origin idea || fail "the chat agent cannot rewrite a branch of its own"
+git push -q origin :idea || fail "the chat agent cannot remove a branch of its own"
+mkdir .lab; touch .lab/x; git add -A; git commit -q -m "what it decides"; git push -q origin HEAD:main || fail "the lab still refuses a push to main"
+git reset -q --hard HEAD~1; git push -q --force origin HEAD:main || fail "the chat agent cannot take a commit back from main"
+cd "$T"
+STUB_WORKERS=1 lab chat demo >/dev/null 2>&1 || fail "lab chat beside a team failed"
+[ "$(rules "$P/upstream.git")" = "true true" ] || fail "a chat container started beside a worker team opened the repositories to force-pushes"
+lab chat demo >/dev/null 2>&1; [ "$(rules "$P/upstream.git")" = "false false" ] || fail "the rules do not follow the team going away"
+ok "alone in its project the chat agent branches, rewrites, deletes and pushes to main unrefused; with a worker team the repositories keep what is pushed"
 
 # --- lab new: the same layout, the team commits to main
 lab new fresh --spec "$SRC/templates/SPEC.example.md" --agents 1 --no-start >/dev/null 2>&1 || fail "lab new failed"
@@ -255,11 +278,13 @@ C2="$T/lab/projects/plain"; mkdir -p "$C2/logs" "$C2/control"
 git init -q --bare "$C2/upstream.git"; echo 'ref: refs/heads/lab-unused' > "$C2/upstream.git/HEAD"
 git -C "$T/src" push -q "$C2/upstream.git" HEAD:refs/heads/main
 printf 'AGENTS=0\nROLES=\nMODEL=\nCREATED=1\n' > "$C2/project.env"
+# The guard that earlier versions put on the code's main goes with the next container.
+mkdir -p "$C2/upstream.git/hooks"; printf '#!/bin/sh\n# Agent Lab: the main branch is the delivered code (written by ./lab, see guard_main).\nexit 1\n' > "$C2/upstream.git/hooks/pre-receive"; chmod 755 "$C2/upstream.git/hooks/pre-receive"
 : > "$CALLS"
 out="$(lab chat plain 2>&1)" || fail "lab chat on an older chat-only project failed: $out"
 [ -d "$C2/workspace.git" ] && [[ "$(grep '^run ' "$CALLS")" == *"$C2/workspace.git:/outer:ro"* ]] && [[ "$out" == *"now has a workspace"* ]] \
   || fail "an older chat-only project did not get a workspace with its next chat container: $out"
-[ -x "$C2/upstream.git/hooks/pre-receive" ] || fail "a project that got a workspace has no guard on its main"
-ok "a project from before workspaces keeps its layout and its team; a chat-only one gets a workspace with its next chat container"
+[ ! -e "$C2/upstream.git/hooks/pre-receive" ] || fail "the guard of earlier versions is still on the code's main"
+ok "a project from before workspaces keeps its layout and its team; a chat-only one gets a workspace with its next chat container, and loses the guard on its main"
 
 echo "PASS $passed"

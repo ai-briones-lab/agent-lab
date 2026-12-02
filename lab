@@ -148,15 +148,13 @@ cname() { echo "lab-$1-$2"; }
 # every other top-level file (a "commondir" file would redirect both) stay read-only,
 # because the human-side pushes (steer, stop, publish) run that repo's hooks and config
 # as the lab user, outside any container.
-upstream_mounts() { # upstream_mounts <project dir>: fills the array UPSTREAM_MOUNTS
+upstream_mounts() { # upstream_mounts <project dir> [team]: fills the array UPSTREAM_MOUNTS
   local u="$1/upstream.git" w="$1/workspace.git"
   park_upstream_head "$1"
+  origin_rules "$1" "${2:-}"
   UPSTREAM_MOUNTS=(-v "$u:/upstream:ro" -v "$u/objects:/upstream/objects" -v "$u/refs:/upstream/refs")
   # The agents' workspace, the outer repository their sessions start in (see seed_workspace).
-  if [ -d "$w" ]; then
-    guard_main "$1"
-    UPSTREAM_MOUNTS+=(-v "$w:/outer:ro" -v "$w/objects:/outer/objects" -v "$w/refs:/outer/refs")
-  fi
+  [ ! -d "$w" ] || UPSTREAM_MOUNTS+=(-v "$w:/outer:ro" -v "$w/objects:/outer/objects" -v "$w/refs:/outer/refs")
   # Documents the human gives the project without putting them in git (see "lab files").
   mkdir -p "$1/files"
   UPSTREAM_MOUNTS+=(-v "$1/files:/files:ro")
@@ -168,28 +166,22 @@ park_upstream_head() {
   echo 'ref: refs/heads/lab-unused' > "$1/upstream.git/HEAD"
   [ ! -d "$1/workspace.git" ] || echo 'ref: refs/heads/lab-unused' > "$1/workspace.git/HEAD"
 }
-# A project with a workspace keeps the agents' files there, so the main branch of its code
-# is what gets published and upgraded from, and nothing else. This hook of the code
-# repository refuses a main that carries a worker team's files. Agents cannot change it
-# (hooks are mounted read-only), and it runs inside their container when they push.
-# Written as a file: no git command runs inside a repository that agents can partly write.
-guard_main() { # guard_main <project dir>
-  local h="$1/upstream.git/hooks/pre-receive"
-  mkdir -p "${h%/*}"
-  cat > "$h.tmp" <<'EOF'
-#!/bin/sh
-# Agent Lab: the main branch is the delivered code (written by ./lab, see guard_main).
-while read -r old new ref; do
-  [ "$ref" = refs/heads/main ] || continue
-  case "$new" in *[!0]*) ;; *) continue ;; esac
-  if [ -n "$(git ls-tree -d --name-only "$new" .lab current_tasks 2>/dev/null)" ]; then
-    echo "lab: refused: main is the delivered code, and this push puts a worker team's files in it (.lab/, current_tasks/). They belong in the workspace (/work), not in the code repository (/work/repo): remove them from the commit and push again." >&2
-    exit 1
-  fi
-done
-exit 0
-EOF
-  chmod 755 "$h.tmp" && mv -f "$h.tmp" "$h"
+# What a project's two repositories refuse. A chat agent owns its git: while it is alone
+# in the project they refuse nothing, force-pushes and deletions included. While a worker
+# team shares them (worker containers exist, or "team" says they are about to), they refuse
+# those two, because every worker builds on what the others pushed. The guard that earlier
+# versions put on the main branch of the code (a pre-receive hook) is taken away.
+# Changed as files: no git command runs inside a repository that agents can partly write.
+has_workers() { [ -n "$("$DOCKER" ps -aq --filter "label=lab.project=$1" --filter "label=lab.auth")" ]; }
+origin_rules() { # origin_rules <project dir> [team]
+  local deny=false g h="$1/upstream.git/hooks/pre-receive"
+  if [ "${2:-}" = team ] || has_workers "${1##*/}"; then deny=true; fi
+  if grep -qs '^# Agent Lab: the main branch is the delivered code' "$h"; then rm -f "$h"; fi
+  for g in "$1/upstream.git" "$1/workspace.git"; do
+    [ -f "$g/config" ] || continue
+    sed -E "s/^([[:space:]]*(denyNonFastForwards|denyDeletes)[[:space:]]*=[[:space:]]*).*/\\1$deny/I" "$g/config" > "$g/config.tmp" \
+      && { cmp -s "$g/config.tmp" "$g/config" && rm -f "$g/config.tmp" || mv -f "$g/config.tmp" "$g/config"; }
+  done
 }
 has_ws() { [ -d "$(pdir "$1")/workspace.git" ]; }
 
@@ -518,7 +510,7 @@ cmd_start() {
       "$DOCKER" rm "$c" >/dev/null || true
     fi
     mkdir -p "$p/logs/agent-$i"
-    upstream_mounts "$p"
+    upstream_mounts "$p" team
     project_image "$name"
     "$DOCKER" run -d --init --name "$c" \
       --restart unless-stopped --stop-timeout 60 \
@@ -560,6 +552,7 @@ cmd_stop() {
     "$DOCKER" rm "${ids[@]}" >/dev/null || true
   fi
   with_state "$name" "clear task locks after stop" apply_clear_locks
+  origin_rules "$(pdir "$name")"   # without a team, the repositories refuse nothing
   say "stopped $name"
 }
 
