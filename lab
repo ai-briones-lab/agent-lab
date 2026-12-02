@@ -112,9 +112,9 @@ Chat
                                     open one more session with that agent, beside the ones already
                                     open; it starts on the prompt if there is one, and prints its link
   lab chat-close <name> <id>        close one session opened with --new (ids are in ./lab status)
-  lab chat-stop <name> [--force]    end the chat agent and the sessions open with it; "lab chat" starts
-                                    it again, on the current worker image. It stops at work that is
-                                    not pushed, which --force throws away
+  lab chat-stop <name>              end the chat agent and the sessions open with it; "lab chat" starts
+                                    it again, on the current worker image. Its folder, with all
+                                    its work, stays in the project
   lab chat-login <name> [--code C]  sign the chat agent in to claude.ai (once)
 
 Billing of the worker agents
@@ -836,18 +836,42 @@ chat_running() { [ "$("$DOCKER" inspect -f '{{.State.Status}}' "$(cname "$1" cha
 # human signs in once and not once per project (worker/loop.sh links it into the home).
 chat_signed_in() { [ -s "$CHAT_LOGIN/.credentials.json" ] || [ -f "$(pdir "$1")/chat-home/.claude/.credentials.json" ]; }
 
+# The folder a chat agent works in is the project's work/, mounted as /work: its two
+# repositories and everything else it keeps there outlive the container, a new image and a
+# reboot. The agent writes there, so nothing of the lab runs git in it or code from it.
+# A container from before that holds /work in its own filesystem: keep_work copies it out
+# before such a container is removed (as files, with "docker cp").
+has_mount() { "$DOCKER" inspect -f '{{range .Mounts}}{{println .Destination}}{{end}}' "$1" 2>/dev/null | grep -x "$2" >/dev/null; }
+keep_work() { # keep_work <name>: fails, with the reason, when the container's /work could not be kept
+  local p c; p="$(pdir "$1")"; c="$(cname "$1" chat)"
+  ! has_mount "$c" /work || return 0
+  if [ -n "$(ls -A "$p/work" 2>/dev/null)" ]; then
+    echo "lab: the chat container of $1 is from before permanent folders and holds its own /work, and projects/$1/work has files too: the lab does not choose between them" >&2
+    return 1
+  fi
+  rm -rf "$p/work.incoming"; mkdir -p "$p/work.incoming"
+  if ! "$DOCKER" cp "$c:/work/." "$p/work.incoming" >/dev/null 2>&1; then
+    rm -rf "$p/work.incoming"
+    echo "lab: couldn't copy /work out of the chat container of $1 (docker cp failed)" >&2
+    return 1
+  fi
+  rm -rf "$p/work" && mv "$p/work.incoming" "$p/work"
+  say "the working folder of $1's chat agent was in its container: it is now projects/$1/work, with everything that was in it"
+}
+
 start_chat() { # start_chat <name> <model>
   local name="$1" model="$2" p c st; p="$(pdir "$name")"; c="$(cname "$name" chat)"
   st="$("$DOCKER" inspect -f '{{.State.Status}}' "$c" 2>/dev/null || true)"
   # A container created before the login was shared has no /login mount: replace it.
-  if [ -n "$st" ] && ! "$DOCKER" inspect -f '{{range .Mounts}}{{println .Destination}}{{end}}' "$c" 2>/dev/null | grep -x /login >/dev/null; then
+  if [ -n "$st" ] && ! has_mount "$c" /login; then
     "$DOCKER" stop -t 30 "$c" >/dev/null 2>&1 || true
+    keep_work "$name" || die "the chat container of $name has to be replaced (it lacks the shared login), and its work could not be kept: nothing was changed"
     "$DOCKER" rm "$c" >/dev/null 2>&1 || true
     st=""
   fi
   if [ "$st" = running ]; then say "chat agent already running"; return 0; fi
   if [ -n "$st" ]; then "$DOCKER" start "$c" >/dev/null; say "restarted the chat agent"; return 0; fi
-  mkdir -p "$p/logs/chat" "$p/chat-home" "$CHAT_LOGIN"; chmod 700 "$p/chat-home" "$CHAT_LOGIN"
+  mkdir -p "$p/logs/chat" "$p/chat-home" "$p/work" "$CHAT_LOGIN"; chmod 700 "$p/chat-home" "$CHAT_LOGIN"
   # A project from before workspaces gets one with its next chat container, unless a worker
   # team's files are in its code: such a project stays as it is.
   if ! has_ws "$name"; then
@@ -870,6 +894,7 @@ start_chat() { # start_chat <name> <model>
     -v "$p/logs/chat:/logs" \
     -v "$p/control:/control:ro" \
     -v "$p/chat-home:/home/chat" \
+    -v "$p/work:/work" \
     -v "$CHAT_LOGIN:/login" \
     "$IMAGE" >/dev/null
   say "started the chat agent ($model)"
@@ -1005,9 +1030,9 @@ cmd_tools() {
     say "recreating the $workers worker container(s) of $name; each gets up to 60s to wrap up..."
     restart_workers "$name"
   fi
-  # A chat agent's container holds its clone and its open sessions: the human decides when.
+  # A chat agent's container holds its open sessions: the human decides when.
   if [ -n "$("$DOCKER" inspect -f '{{.State.Status}}' "$(cname "$name" chat)" 2>/dev/null || true)" ]; then
-    say "the chat agent of $name keeps its current tools until it is recreated: ./lab chat-stop $name, then ./lab chat $name (push its work first)"
+    say "the chat agent of $name keeps its current tools until it is recreated: ./lab chat-stop $name, then ./lab chat $name"
   fi
   [ -n "$after" ] || "$DOCKER" rmi "$(tools_image "$name")" >/dev/null 2>&1 || true
 }
@@ -1107,42 +1132,25 @@ cmd_chat_close() {
 }
 
 # chat-stop <name>: end the chat agent and every session open with it. The container is
-# removed, so that the next "lab chat" creates it from the current worker image; what the
-# agent keeps (its clone is rebuilt from the shared repository, its home holds login,
-# settings and memory) stays in the project.
+# removed, so that the next "lab chat" creates it from the current worker image. What the
+# agent has stays in the project: its folder (work/: both repositories with their trees,
+# branches and stashes, pushed or not) and its home (login, settings, memory).
 cmd_chat_stop() {
   local name="${1:-}" force=0
   [ "${2:-}" != --force ] || force=1
-  [ -n "$name" ] && { [ $# -eq 1 ] || { [ $# -eq 2 ] && [ "$force" = 1 ]; }; } || die "usage: lab chat-stop <name> [--force]"
+  [ -n "$name" ] && { [ $# -eq 1 ] || { [ $# -eq 2 ] && [ "$force" = 1 ]; }; } || die "usage: lab chat-stop <name>"
   need_project "$name"
-  local c st left; c="$(cname "$name" chat)"
+  local c st; c="$(cname "$name" chat)"
   st="$("$DOCKER" inspect -f '{{.State.Status}}' "$c" 2>/dev/null || true)"
   if [ -z "$st" ]; then say "$name has no chat agent running"; return 0; fi
-  # The clone goes with the container: say what would be lost. When that cannot be seen
-  # (the container is not running, or does not answer), nothing is assumed to be safe.
-  if [ "$force" = 0 ]; then
-    local how="Have the agent commit and push it first (./lab ask $name \"commit your work and push it to main; say what cannot go there\"), or throw it away with: ./lab chat-stop $name --force"
-    [ "$st" = running ] || die "the chat container of $name is $st, so its clone cannot be checked for work that is not pushed. If nothing in it matters: ./lab chat-stop $name --force"
-    left="$(timeout 30 "$DOCKER" exec "$c" sh -c 'for r in /work/repo /work; do
-      [ -e "$r/.git" ] && cd "$r" 2>/dev/null || continue
-      git worktree list --porcelain 2>/dev/null | sed -n "s/^worktree //p" | while IFS= read -r w; do
-        git -C "$w" status --porcelain 2>/dev/null | head -n 5 | sed "s|^|changed, not committed, in $w: |"
-        git -C "$w" log --oneline HEAD --not --remotes 2>/dev/null | head -n 5 | sed "s|^|committed, not pushed, in $r: |"
-      done
-      git log --oneline --branches --not --remotes 2>/dev/null | head -n 5 | sed "s|^|committed, not pushed, in $r: |"
-      git stash list 2>/dev/null | head -n 3 | sed "s|^|stashed, in $r: |"
-      done
-      echo lab-checked' 2>/dev/null || true)"
-    [[ "$left" == *lab-checked ]] || die "couldn't look into the clone of $name's chat agent for work that is not pushed (the container did not answer). If nothing in it matters: ./lab chat-stop $name --force"
-    left="$(printf '%s\n' "$left" | grep -v '^lab-checked$' | awk '!seen[$0]++' || true)"
-    if [ -n "$left" ]; then
-      echo "$left" | cut -c1-160 | sed 's/^/  /' >&2
-      die "the chat agent of $name has work that is not pushed, and it would be lost. $how"
-    fi
-  fi
   "$DOCKER" stop -t 30 "$c" >/dev/null 2>&1 || true
+  # Only a container from before permanent folders can still lose work: --force is for that case.
+  if ! keep_work "$name" && [ "$force" = 0 ]; then
+    [ "$st" != running ] || "$DOCKER" start "$c" >/dev/null 2>&1 || true
+    die "the chat agent of $name was left as it is. To remove its container with the work in it: ./lab chat-stop $name --force"
+  fi
   "$DOCKER" rm -f "$c" >/dev/null || die "couldn't remove the chat container of $name"
-  say "stopped the chat agent of $name: its sessions are closed. Work that was not pushed is lost with the container; its login and memory are kept."
+  say "stopped the chat agent of $name: its sessions are closed. Its folder (projects/$name/work), login and memory are kept."
   say "start it again (on the current worker image) with: ./lab chat $name"
 }
 

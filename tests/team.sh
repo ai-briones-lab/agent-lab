@@ -163,6 +163,9 @@ mkdir -p "$ROOT"; kept_clones 2>"$T/clone.err" || fail "a chat agent's clones fa
   || fail "a chat agent does not stand in the workspace with the code's main in repo/"
 [ "$(git -C "$ROOT" rev-parse --abbrev-ref '@{u}')" = origin/main ] || fail "the chat agent's workspace does not follow origin/main"
 echo kept > "$WORK/draft"; kept_clones; [ -f "$WORK/draft" ] || fail "a restart replaced the chat agent's clones"
+mkdir -p "$ROOT/.trees/side"; echo x > "$ROOT/.trees/side/f"; kept_clones
+[ -z "$(git -C "$ROOT" status --porcelain)" ] && [ "$(grep -cx '/.trees/' "$ROOT/.git/info/exclude")" = 1 ] || fail "trees kept under /work/.trees show up as changes of the workspace: $(git -C "$ROOT" status --porcelain)"
+rm -rf "$ROOT/.trees"
 rm -rf "$ROOT/.git"; kept_clones 2>/dev/null; [ -f "$WORK/draft" ] && [ -f "$ROOT/SPEC.md" ] || fail "the workspace is not fetched around a clone of the code that is there already"
 HOME="$T/home"; mkdir -p "$HOME/.claude/projects/-work-repo/memory"; echo fact > "$HOME/.claude/projects/-work-repo/memory/MEMORY.md"
 ROOT=/work WORK=/work/repo move_memory

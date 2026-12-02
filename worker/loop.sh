@@ -148,8 +148,10 @@ fresh_clones() {
   fi
 }
 
-# kept_clones: a chat agent's clones outlive the start that made them. The workspace is
-# fetched into the folder as it is, because the code's clone may be in it already.
+# kept_clones: a chat agent's clones outlive the start that made them, and the container:
+# /work is the project's permanent folder on the server. The workspace is fetched into the
+# folder as it is, because the code's clone may be in it already. Trees for other branches
+# go under /work/.trees, which the workspace does not track.
 kept_clones() {
   if [ "$ROOT" != "$WORK" ] && [ ! -d "$ROOT/.git" ]; then
     git init -q "$ROOT" && git -C "$ROOT" remote add origin "$OUTER" && git -C "$ROOT" fetch -q origin \
@@ -159,6 +161,10 @@ kept_clones() {
     rm -rf "$WORK"
     git clone -q -b main "$UPSTREAM" "$WORK" || return 1
   fi
+  if [ "$ROOT" != "$WORK" ] && ! grep -qx '/.trees/' "$ROOT/.git/info/exclude" 2>/dev/null; then
+    mkdir -p "$ROOT/.git/info" && echo '/.trees/' >> "$ROOT/.git/info/exclude"
+  fi
+  return 0
 }
 
 # Claude Code keeps a project's memory under the folder its sessions start in. A chat agent
@@ -380,7 +386,8 @@ WS
 )
 
 ### What lasts and what does not
-- $( if [ "$ws" = 1 ]; then echo "\`/work\` and \`/work/repo\`: your clones and working trees. They live"; else echo "\`/work/repo\`: your clone and working tree. It lives"; fi ) in the container: a restart keeps $( [ "$ws" = 1 ] && echo them || echo it ), but $( [ "$ws" = 1 ] && echo "they are" || echo "it is" ) gone when the container is recreated (\`./lab chat-stop\`, new tools, a new worker image). \`./lab chat-stop\` looks first: it stops when a tree, a branch or a stash here holds work that is not on origin, until the human has it thrown away. The same holds for \`/tmp\` and for whatever you install. What is not pushed is lost then.
+- $( if [ "$ws" = 1 ]; then echo "\`/work\`, with \`/work/repo\` in it: your clones and working trees, and whatever else you keep there. It"; else echo "\`/work\`, with your clone \`/work/repo\` in it. It"; fi ) is the project's permanent folder on the server (\`projects/$PROJECT/work\`): it stays through a restart, \`./lab chat-stop\`, new tools, a new worker image and a reboot, with its uncommitted changes, local branches and stashes. Nothing of the lab reads or changes it. It goes only when the human deletes the project, and what is not pushed exists nowhere else: push what matters.
+- \`/tmp\` and whatever you install outside \`/work\` and \`/home/chat\` live in the container and are gone when it is recreated (\`./lab chat-stop\`, new tools, a new worker image).
 - $( if [ "$ws" = 1 ]; then echo "The two origins, \`projects/$PROJECT/workspace.git\` and \`projects/$PROJECT/upstream.git\` on the server, are outside the container and stay. They are your only remotes."; else echo "\`origin\` = \`/upstream\`: the project's repository, \`projects/$PROJECT/upstream.git\` on the server. It is outside the container and stays. It is your only remote."; fi )
 - \`/home/chat\`: your home (memory, settings, the login). It is on the server and stays, but it is not versioned, and it is deleted with the project.$( [ "$ws" = 0 ] || echo " What should be versioned belongs in the workspace." )
 $( [ ! -d "${FILES:-/files}" ] || echo "- \`${FILES:-/files}\`: documents the human gives this project without putting them in git (read-only, filled on the server, see \`./lab files\`). Look there when they mention a document." )
@@ -401,12 +408,12 @@ $( [ ! -d "${FILES:-/files}" ] || echo "- \`${FILES:-/files}\`: documents the hu
 ### Other sessions in this clone
 - Every session with you works in $( [ "$ws" = 1 ] && echo "\`/work\` and \`/work/repo\`" || echo "\`/work/repo\`" ): up to four from the Claude app, each \`./lab ask\`, each \`./lab chat --new\`. They share one working tree, one index and one checked-out branch$( [ "$ws" = 0 ] || echo " in each of the two" ).
 - Run \`git status\` before you edit. Uncommitted changes that are not yours belong to another session: leave them, and commit your own files by name (\`git add <paths>\`, not \`git add -A\`).
-- Switching branch, \`git stash\`, \`git reset --hard\` and a rebase change the files under every other session. Stay on \`main\` there. For work on another branch, use a tree of your own: \`git -C /work/repo worktree add $( [ "$ws" = 1 ] && echo /tmp/trees || echo /work )/<branch> -b <branch>\`. If it has to happen in \`/work/repo\`, find the other sessions with ListAgents, ask them with SendMessage, and wait for their answer.
+- Switching branch, \`git stash\`, \`git reset --hard\` and a rebase change the files under every other session. Stay on \`main\` there. For work on another branch, use a tree of your own: \`git -C /work/repo worktree add $( [ "$ws" = 1 ] && echo /work/.trees || echo /work )/<branch> -b <branch>\` (it stays with the folder$( [ "$ws" = 0 ] || echo ", and the workspace does not track \`.trees/\`" )). If it has to happen in \`/work/repo\`, find the other sessions with ListAgents, ask them with SendMessage, and wait for their answer.
 
 ### Tools
 - $(tools_text)
 - What installs without root (\`python3 -m venv\`, \`pip\`, \`npm\`) works, and is gone with the container unless it is under \`/home/chat\`. A browser does not install that way: it needs system packages.
-- For a system package, ask the human to tell the control room: \`./lab tools $PROJECT add <debian package...>\` (\`chromium\`, \`ffmpeg\`, ...). Your container is then recreated (\`./lab chat-stop $PROJECT\`, \`./lab chat $PROJECT\`): every session with you closes and the clone is made anew, so push first. What no Debian package provides has to go into the worker image, in the lab's own project.
+- For a system package, ask the human to tell the control room: \`./lab tools $PROJECT add <debian package...>\` (\`chromium\`, \`ffmpeg\`, ...). Your container is then recreated (\`./lab chat-stop $PROJECT\`, \`./lab chat $PROJECT\`): every session with you closes, and \`/work\` stays as it is. What no Debian package provides has to go into the worker image, in the lab's own project.
 <!-- lab:end -->
 EOF
   }

@@ -26,17 +26,15 @@ cat > "$T/docker" <<'STUB'
 echo "$*" >> "$CALLS"
 case "$1" in
   run) touch "$CALLS.created" ;;
-  exec) # "lab chat-stop" asks the clone what is not pushed: its own commands, run on a clone here
-    if [[ "$*" == *"git worktree list"* ]]; then
-      [ -z "${STUB_EXEC_FAILS:-}" ] || exit 1
-      [ -z "${STUB_CLONE:-}" ] || sh -c "$(printf '%s' "${@: -1}" | sed "s|/work/repo /work;|$STUB_CLONE ${STUB_WS:-/nonexistent};|")"
-      exit 0
-    fi
+  cp) # "docker cp <container>:/work/. <folder>": what a container from before permanent folders holds
+    [ -n "${STUB_OLD_WORK:-}" ] || exit 1
+    cp -a "$STUB_OLD_WORK/." "$3" ;;
+  exec)
     # "lab chat --new": the session script would write its link; the stub does it in its place
     if [[ "$*" == *" lab-new "* ]] && [ -n "${STUB_URL:-}" ]; then
       all="$*"; mkdir -p "$STUB_LOGS/sessions"; echo "$STUB_URL" > "$STUB_LOGS/sessions/${all##* lab-new }.url"
     fi ;;
-  inspect) [ "$2" = -f ] && { [ -e "$CALLS.created" ] || exit 1; case "$3" in *Mounts*) echo /login ;; *) echo "${STUB_STATE:-running}" ;; esac; } ;;
+  inspect) [ "$2" = -f ] && { [ -e "$CALLS.created" ] || exit 1; case "$3" in *Mounts*) printf '%s\n' ${STUB_MOUNTS:-/login /work} ;; *) echo "${STUB_STATE:-running}" ;; esac; } ;;
 esac
 exit 0
 STUB
@@ -57,6 +55,7 @@ run="$(grep '^run ' "$CALLS")"
 [[ "$run" == *"--name lab-demo-chat"* && "$run" == *"-e MODE=chat"* && "$run" == *"-e MODEL=claude-fable-5-2"* ]] \
   || fail "chat container not started as expected: $run"
 [[ "$run" == *"$P/chat-home:/home/chat"* ]] || fail "the login directory is not mounted"
+[[ "$run" == *"-v $P/work:/work "* ]] && [ -d "$P/work" ] || fail "the agent's folder is not the project's permanent one: $run"
 [ "$(stat -c %a "$P/chat-home")" = 700 ] || fail "the login directory must be private"
 [[ "$run" == *"-e LAB_TOOLS= "* ]] || fail "the container is not told that the project has no tools of its own: $run"
 [[ "$run" == *"-e LAB_GIT_COAUTHOR= "* ]] || fail "the container is not given the lab's co-author setting: $run"
@@ -142,7 +141,9 @@ notes_run() { HOME="$H5" PROJECT=demo FILES="$T/nofiles-here" LAB_TOOLS="${1-}" 
 notes_run "ffmpeg graphviz"
 told() { grep -qF -- "$1" "$M" || fail "a chat agent is not told: $1"; }
 told 'projects/demo/upstream.git'                    # what origin is
-told 'gone when the container is recreated'          # the clone does not last, origin and the home do
+told 'projects/demo/work'                            # the folder lasts, like origin and the home
+told 'stays through a restart, `./lab chat-stop`'
+told 'gone when it is recreated'                     # /tmp and what is installed do not
 told 'It is outside the container and stays'
 told 'git push origin HEAD:main'                     # where to commit
 told 'refuses force-pushes and deletions'
@@ -214,55 +215,42 @@ if out="$(lab chat demo --new 2>&1)"; then fail "--new passed without a login: $
 mv "$L/cred.away" "$L/.credentials.json"
 ok "--new names the session itself, passes on nothing but a session link, and needs the login"
 
-# chat-stop: the clone goes with the container, so it stops at work that is not pushed.
-# The stub runs the command's own check on a real clone, in place of the container's.
-C="$T/agent-clone"; git clone -q "$P/upstream.git" "$C" 2>/dev/null
-keeps() { # keeps <what>: chat-stop must refuse, name <what>, and leave the container alone
-  : > "$CALLS"
-  if out="$(STUB_CLONE="$C" lab chat-stop demo 2>&1)"; then fail "chat-stop threw away work that was not pushed ($1): $out"; fi
-  [[ "$out" == *"$1"* && "$out" == *"./lab chat-stop demo --force"* ]] && ! grep -q '^stop \|^rm ' "$CALLS" \
-    || fail "chat-stop does not show what would be lost ($1) and how to go on, or it stopped the container: $out"
-}
-echo draft > "$C/draft.md";                                    keeps "changed, not committed, in $C: ?? draft.md"
-git -C "$C" add -A; git -C "$C" commit -q -m "half a feature"; keeps "committed, not pushed, in $C: $(git -C "$C" rev-parse --short HEAD) half a feature"
-git -C "$C" pull -q --rebase origin main; git -C "$C" push -q origin HEAD:main
-git -C "$C" worktree add -q "$T/agent-tree" -b side; echo x > "$T/agent-tree/side.txt"; keeps "in $T/agent-tree: ?? side.txt"
-rm "$T/agent-tree/side.txt"; git -C "$C" worktree remove "$T/agent-tree"; git -C "$C" branch -q -D side
-git -C "$C" checkout -q --detach; git -C "$C" commit -q --allow-empty -m "on no branch"; keeps "on no branch"
-git -C "$C" checkout -q main
-echo y >> "$C/draft.md"; git -C "$C" stash -q;                 keeps "stashed, in $C: stash@{0}"
-git -C "$C" stash drop -q
-# The workspace is a clone in the container too: a plan that was not pushed is work.
-W="$T/agent-ws"; git clone -q -b main "$P/workspace.git" "$W" 2>/dev/null || fail "the project has no workspace to clone"
-export STUB_WS="$W"
-echo next > "$W/.planning/STATE.md";                           keeps "changed, not committed, in $W: ?? .planning/STATE.md"
-git -C "$W" add -A; git -C "$W" commit -q -m "state";          keeps "committed, not pushed, in $W: $(git -C "$W" rev-parse --short HEAD) state"
-git -C "$W" push -q origin HEAD:main
-: > "$CALLS"
-if out="$(STUB_CLONE="$C" STUB_EXEC_FAILS=1 lab chat-stop demo 2>&1)"; then fail "a clone that could not be looked into was thrown away: $out"; fi
-[[ "$out" == *"did not answer"* ]] || fail "chat-stop does not say that it could not check: $out"
-if out="$(STUB_STATE=exited lab chat-stop demo 2>&1)"; then fail "the clone of a container that is not running was thrown away unchecked: $out"; fi
-[[ "$out" == *"is exited"*"--force"* ]] && ! grep -q '^stop \|^rm ' "$CALLS" || fail "chat-stop on a stopped container: $out"
-if lab chat-stop demo --forse >/dev/null 2>&1; then fail "an unknown option was taken for --force"; fi
-echo z > "$C/lost.md"
-STUB_CLONE="$C" lab chat-stop demo --force >/dev/null 2>&1 || fail "chat-stop --force refused"
-grep -q '^rm .*lab-demo-chat' "$CALLS" || fail "chat-stop --force did not remove the container"
-rm "$C/lost.md"
-lab chat demo >/dev/null 2>&1 || fail "lab chat after chat-stop --force failed"
-ok "chat-stop refuses to lose work that is not pushed (a tree, a branch, no branch, a stash) or that it cannot see, unless forced"
-
-# chat-stop: the container goes away, the project and the agent's home stay.
-: > "$CALLS"
-out="$(STUB_CLONE="$C" lab chat-stop demo 2>&1)" || fail "lab chat-stop failed on a clone with nothing to lose: $out"
+# chat-stop: the agent's folder is the project's work/, so stopping loses nothing and asks nothing.
+echo draft > "$P/work/draft.md"; : > "$CALLS"
+out="$(lab chat-stop demo 2>&1)" || fail "lab chat-stop failed: $out"
 grep -q '^stop .*lab-demo-chat' "$CALLS" && grep -q '^rm .*lab-demo-chat' "$CALLS" || fail "the chat container was not stopped and removed: $(cat "$CALLS")"
-[[ "$out" == *"sessions are closed"* && "$out" == *"./lab chat demo"* ]] || fail "chat-stop does not say what happened and how to come back: $out"
-[ -d "$P/chat-home" ] && [ -d "$P/upstream.git" ] || fail "chat-stop removed more than the container"
+! grep -q '^exec \|^cp ' "$CALLS" || fail "chat-stop looked into a container whose folder is on the server: $(cat "$CALLS")"
+[[ "$out" == *"sessions are closed"* && "$out" == *"projects/demo/work"* && "$out" == *"./lab chat demo"* ]] || fail "chat-stop does not say what happened, what is kept and how to come back: $out"
+[ "$(cat "$P/work/draft.md")" = draft ] && [ -d "$P/chat-home" ] && [ -d "$P/upstream.git" ] || fail "chat-stop removed more than the container"
 rm -f "$CALLS.created"; : > "$CALLS"
 out="$(lab chat-stop demo 2>&1)" || fail "chat-stop failed without a container: $out"
 [[ "$out" == *"no chat agent running"* ]] && ! grep -q '^rm ' "$CALLS" || fail "chat-stop without a container: $out"
 if lab chat-stop nosuch >/dev/null 2>&1; then fail "chat-stop accepted an unknown project"; fi
+if lab chat-stop demo --forse >/dev/null 2>&1; then fail "an unknown option was accepted"; fi
 lab chat demo >/dev/null 2>&1 || fail "lab chat after chat-stop failed"
-grep -q '^run .*--name lab-demo-chat' "$CALLS" || fail "lab chat after chat-stop did not create a new container"
-ok "chat-stop removes the container only, and lab chat creates it again"
+grep -q '^run .*--name lab-demo-chat.*-v '"$P"'/work:/work ' "$CALLS" || fail "lab chat after chat-stop did not create a new container on the same folder"
+[ "$(cat "$P/work/draft.md")" = draft ] || fail "a new container did not find the folder as it was left"
+ok "chat-stop removes the container only: the agent's folder stays, and lab chat comes back to it"
+
+# A container from before permanent folders holds /work itself: its content is copied out
+# before the container goes, and nothing is removed when that cannot be done.
+OLD="$T/old-work"; mkdir -p "$OLD/repo/.git" "$OLD/.planning"; echo half > "$OLD/repo/feature.py"; echo plan > "$OLD/.planning/STATE.md"; ln -s ../.claude/skills "$OLD/link"
+rm -rf "$P/work"; mkdir "$P/work"; : > "$CALLS"
+out="$(STUB_MOUNTS=/login STUB_OLD_WORK="$OLD" lab chat-stop demo 2>&1)" || fail "chat-stop of an older container failed: $out"
+[ "$(cat "$P/work/repo/feature.py")" = half ] && [ "$(cat "$P/work/.planning/STATE.md")" = plan ] && [ -L "$P/work/link" ] && [ -d "$P/work/repo/.git" ] \
+  || fail "the work in an older container was not copied to the project's folder"
+[[ "$out" == *"now projects/demo/work"* ]] && grep -q '^rm .*lab-demo-chat' "$CALLS" || fail "chat-stop of an older container: $out"
+[ "$(grep -n '^cp \|^rm ' "$CALLS" | head -n 1 | cut -d: -f2 | cut -d' ' -f1)" = cp ] || fail "the container was removed before its work was copied"
+lab chat demo >/dev/null 2>&1; : > "$CALLS"
+if out="$(STUB_MOUNTS=/login lab chat-stop demo 2>&1)"; then fail "an older container was removed although its work could not be copied: $out"; fi
+[[ "$out" == *"does not choose"* && "$out" == *"left as it is"* && "$out" == *"--force"* ]] && ! grep -q '^rm ' "$CALLS" && grep -q '^start ' "$CALLS" \
+  || fail "two folders with work: chat-stop must keep both, say so, and start the agent again: $out"
+rm -rf "$P/work"; mkdir "$P/work"; : > "$CALLS"
+if out="$(STUB_MOUNTS=/login lab chat-stop demo 2>&1)"; then fail "an older container was removed although docker cp failed: $out"; fi
+[[ "$out" == *"docker cp failed"* ]] && ! grep -q '^rm ' "$CALLS" && [ ! -e "$P/work.incoming" ] || fail "a failed copy: $out"
+STUB_MOUNTS=/login lab chat-stop demo --force >/dev/null 2>&1 || fail "chat-stop --force refused"
+grep -q '^rm .*lab-demo-chat' "$CALLS" || fail "chat-stop --force did not remove the container"
+rm -f "$CALLS.created"; lab chat demo >/dev/null 2>&1 || fail "lab chat after chat-stop --force failed"
+ok "the work in a container from before permanent folders moves to the project's folder, or the container stays"
 
 echo "PASS $passed/14"
