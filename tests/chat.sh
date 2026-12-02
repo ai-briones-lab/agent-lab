@@ -137,7 +137,8 @@ eval "$notes"
 grep -q '^  chat_notes 2>>' "$SRC/worker/loop.sh" || fail "the chat loop never calls chat_notes"
 H5="$T/home5"; M="$H5/.claude/CLAUDE.md"; mkdir -p "$H5/.claude"
 printf 'my own rule\n\nDocuments the human gives this project without putting them in git are in /files (read-only, filled with "lab files" on the server). Look there when they mention a document.\nlast line\n' > "$M"
-notes_run() { HOME="$H5" PROJECT=demo FILES="$T/nofiles-here" LAB_TOOLS="${1-}" chat_notes; }
+# KEYDIR: the project has no deploy key here, whatever the machine the test runs on has in /keys.
+notes_run() { HOME="$H5" PROJECT=demo FILES="$T/nofiles-here" KEYDIR="$T/nokeys-here" LAB_TOOLS="${1-}" chat_notes; }
 notes_run "ffmpeg graphviz"
 told() { grep -qF -- "$1" "$M" || fail "a chat agent is not told: $1"; }
 told 'projects/demo/upstream.git'                    # what origin is

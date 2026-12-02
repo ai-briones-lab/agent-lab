@@ -91,6 +91,9 @@ Projects
                                     to its GitHub repository itself; prints the public key and what
                                     to do with it on GitHub. Again: prints it again
   lab key <name> --read OWNER/REPO  a second key, to read one other repository
+  lab key <name> --add [--public]   put the project's keys on GitHub with the lab's token instead of
+                                    by hand, and create the repository it pushes to when it does
+                                    not exist (private unless --public)
   lab publish <name> [--public]     push the project to GitHub (private unless --public), see lab.conf;
                                     for a project without a deploy key
                                     --create: for a copy of another repository, make the new one
@@ -768,8 +771,9 @@ cmd_rm() {
 #
 # A deploy key is an SSH key that GitHub attaches to one repository. The lab makes the pair
 # and keeps it in secrets/keys/<name>/, which only that project's chat container sees
-# (read-only, as /keys). The human adds the public half on GitHub: that is theirs to do, and
-# the lab's GitHub token is not used for it. The private half is never printed.
+# (read-only, as /keys). The human adds the public half on GitHub by hand, or has the lab do
+# it with its GitHub token ("lab key <name> --add", see key_add). The private half is never
+# printed, and never sent anywhere.
 #   secrets/keys/<name>/repos            lines "write OWNER/REPO" (one) and "read OWNER/REPO"
 #   secrets/keys/<name>/OWNER.REPO       the private key for that repository
 #   secrets/keys/<name>/pub/OWNER.REPO   the public key
@@ -808,18 +812,120 @@ key_show() { # key_show <name> <write|read> <OWNER/REPO>: the public key and the
   fi
   echo "The key reaches this one repository and nothing else of the account."
 }
+
+# "lab key <name> --add": the lab puts the public halves on GitHub itself, with the token of
+# secrets/github.env, and creates the repository the project pushes to when it is missing.
+# That gives an agent write access to a repository, so the control room's settings make it
+# the human's to approve (.claude/settings.json, "ask"). Each key is looked for before it is
+# added, so running it again changes nothing.
+key_warn() { echo "lab: $*" >&2; }
+key_by_hand() { echo "or add the key by hand: ./lab key $1 prints it with the steps"; }
+key_no_scope() { # key_no_scope <name> <OWNER/REPO> <http code>
+  key_warn "the token in secrets/github.env may not manage the deploy keys of $2 (HTTP $3). A fine-grained token needs \"Administration: read and write\" on that repository, a classic one the scope \"repo\", and its owner must be an admin of the repository. Give the token that and run this again, $(key_by_hand "$1")."
+}
+key_listed() { # key_listed <file with GitHub's list of deploy keys> <public key>: prints write or read when the key is in it
+  python3 - "$1" "$2" <<'PY'
+import json, sys
+try:
+    keys = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(0)
+want = sys.argv[2].split()[:2]
+for k in keys if isinstance(keys, list) else []:
+    if isinstance(k, dict) and str(k.get("key", "")).split()[:2] == want:
+        print("read" if k.get("read_only") else "write")
+        break
+PY
+}
+key_add_one() { # key_add_one <name> <write|read> <OWNER/REPO> <public: true|false> <scratch file>; needs GITHUB_TOKEN
+  local name="$1" mode="$2" repo="$3" public="$4" out="$5" code pub title ro have host owner body
+  host="$(github_host)"; owner="${repo%%/*}"
+  pub="$(cat "$KEYS/$name/pub/$owner.${repo#*/}")"
+  code="$(gh_api GET "/repos/$repo")" || { key_warn "couldn't reach GitHub"; return 1; }
+  case "$code" in
+    200) ;;
+    401) key_warn "GitHub rejected the token in secrets/github.env (expired or revoked?)"; return 1 ;;
+    404)
+      if [ "$mode" = read ]; then
+        key_warn "$repo does not exist on GitHub, or the token in secrets/github.env does not reach it: the read key was not added. Add it by hand: ./lab key $name prints it with the steps."
+        return 1
+      fi
+      if [ -z "$LAB_GITHUB_OWNER" ] || [ "$(echo "$owner" | tr '[:upper:]' '[:lower:]')" != "$(echo "$LAB_GITHUB_OWNER" | tr '[:upper:]' '[:lower:]')" ]; then
+        key_warn "$repo does not exist on GitHub, or the token in secrets/github.env does not reach it. The lab creates repositories only under LAB_GITHUB_OWNER (${LAB_GITHUB_OWNER:-not set}): create $repo at https://$host/new, then run this again, $(key_by_hand "$name")."
+        return 1
+      fi
+      body="{\"name\":\"${repo#*/}\",\"private\":$([ "$public" = true ] && echo false || echo true)}"
+      code="$(gh_api POST "/orgs/$owner/repos" "$body")" || { key_warn "couldn't reach GitHub"; return 1; }
+      # 404 here means the owner is a user account, not an organization.
+      if [ "$code" = 404 ]; then code="$(gh_api POST /user/repos "$body")" || { key_warn "couldn't reach GitHub"; return 1; }; fi
+      case "$code" in
+        201) ;;
+        422) key_warn "$repo exists on GitHub, but the token in secrets/github.env does not reach it: add the repository to those the token may access (with \"Administration: read and write\"), then run this again, $(key_by_hand "$name")."; return 1 ;;
+        *) key_warn "GitHub refused to create $repo (HTTP $code). The token in secrets/github.env needs Administration read and write on $owner. Create $repo at https://$host/new and run this again, $(key_by_hand "$name")."; return 1 ;;
+      esac
+      # A token of another account than the owner creates the repository under its own name.
+      [ "$(gh_api GET "/repos/$repo" || true)" = 200 ] || { key_warn "GitHub created a repository named ${repo#*/}, but not as $repo: the token in secrets/github.env belongs to another account than $owner. Look at that account's repositories; no key was added."; return 1; }
+      if [ "$public" = true ]; then say "created PUBLIC repository $repo"; else say "created private repository $repo"; fi
+      ;;
+    *) key_warn "GitHub answered HTTP $code for $repo: nothing was added there"; return 1 ;;
+  esac
+  : > "$out"
+  code="$(GH_OUT="$out" gh_api GET "/repos/$repo/keys?per_page=100")" || { key_warn "couldn't reach GitHub"; return 1; }
+  case "$code" in
+    200) ;;
+    401) key_warn "GitHub rejected the token in secrets/github.env (expired or revoked?)"; return 1 ;;
+    403 | 404) key_no_scope "$name" "$repo" "$code"; return 1 ;;
+    *) key_warn "GitHub answered HTTP $code for the deploy keys of $repo: nothing was added there"; return 1 ;;
+  esac
+  have="$(key_listed "$out" "$pub")"
+  if [ "$have" = "$mode" ]; then
+    if [ "$mode" = write ]; then say "the key of $name is already on $repo, with write access: nothing to add"; else say "the read key of $name is already on $repo: nothing to add"; fi
+    return 0
+  fi
+  if [ -n "$have" ]; then
+    if [ "$mode" = write ]; then
+      key_warn "the key of $name is on $repo, but without write access, and GitHub does not change a key's access: delete it at https://$host/$repo/settings/keys, then run this again."
+    else
+      key_warn "the read key of $name is on $repo WITH write access, and GitHub does not change a key's access: delete it at https://$host/$repo/settings/keys, then run this again."
+    fi
+    return 1
+  fi
+  if [ "$mode" = write ]; then title="agent-lab $name"; ro=false; else title="agent-lab $name (read)"; ro=true; fi
+  code="$(gh_api POST "/repos/$repo/keys" "{\"title\":\"$title\",\"key\":\"$pub\",\"read_only\":$ro}")" || { key_warn "couldn't reach GitHub"; return 1; }
+  case "$code" in
+    201) if [ "$mode" = write ]; then say "added the key of $name to $repo, with write access"; else say "added the read key of $name to $repo, read-only"; fi ;;
+    401) key_warn "GitHub rejected the token in secrets/github.env (expired or revoked?)"; return 1 ;;
+    403 | 404) key_no_scope "$name" "$repo" "$code"; return 1 ;;
+    422) key_warn "GitHub refused the key for $repo (HTTP 422). A deploy key belongs to one repository: this one is probably on another repository already, where it has to be deleted first (its settings, Deploy keys, title \"$title\")."; return 1 ;;
+    *) key_warn "GitHub answered HTTP $code when the key was added to $repo"; return 1 ;;
+  esac
+}
+key_add() { # key_add <name> <public: true|false>: every key of the project that is not on GitHub yet
+  local name="$1" out m r failed=0
+  out="$(mktemp)"
+  while read -r m r; do
+    [ -s "$KEYS/$name/pub/${r%%/*}.${r#*/}" ] || continue
+    key_add_one "$name" "$m" "$r" "$2" "$out" || failed=1
+  done < "$KEYS/$name/repos"
+  rm -f "$out"
+  return "$failed"
+}
 cmd_key() {
-  local usage="usage: lab key <name> [--repo OWNER/REPO] | lab key <name> --read OWNER/REPO"
+  local usage="usage: lab key <name> [--repo OWNER/REPO] [--add [--public]] | lab key <name> --read OWNER/REPO [--add]"
   local name="${1:-}"; [ -n "$name" ] || die "$usage"; shift
-  local mode=write repo="" d f have m r
+  local mode=write repo="" d f have m r add=0 public=false GITHUB_TOKEN=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --repo) repo="${2:?--repo needs OWNER/REPO}"; shift 2 ;;
       --read) mode=read; repo="${2:?--read needs OWNER/REPO}"; shift 2 ;;
+      --add) add=1; shift ;;
+      --public) public=true; shift ;;
       *) die "$usage" ;;
     esac
   done
+  [ "$public" = false ] || [ "$add" = 1 ] || die "--public goes with --add: it is for the repository that --add creates. $usage"
   need_project "$name"
+  [ "$add" = 0 ] || gh_token
   d="$KEYS/$name"
   if [ "$mode" = write ]; then
     have="$(key_repo "$name" write)"
@@ -841,11 +947,17 @@ cmd_key() {
     { grep -vxF -e "write $repo" -e "read $repo" "$d/repos" 2>/dev/null || true; echo "$mode $repo"; } > "$d/repos.tmp" && mv -f "$d/repos.tmp" "$d/repos"
     say "made a deploy key for $name"
   fi
-  while read -r m r; do
-    [ -s "$d/pub/${r%%/*}.${r#*/}" ] || continue
-    key_show "$name" "$m" "$r"
-  done < "$d/repos"
-  echo
+  if [ "$add" = 1 ]; then
+    key_add "$name" "$public" || die "not every key of $name is on GitHub: see above. What was added stays, and running this again adds only what is missing."
+    [ -z "$(key_repo "$name" write)" ] || say "the chat agent of $name can now push to $(key_repo "$name" write): tell it (./lab ask $name \"...\")"
+  else
+    while read -r m r; do
+      [ -s "$d/pub/${r%%/*}.${r#*/}" ] || continue
+      key_show "$name" "$m" "$r"
+    done < "$d/repos"
+    echo
+    [ ! -f "$GH_SECRETS" ] || say "or let the lab do these steps with its GitHub token: ./lab key $name --add (you are asked to approve it; it creates the repository the project pushes to, private, if it does not exist)"
+  fi
   if chat_mounts_keys "$name"; then
     say "the chat agent of $name finds the key within a minute, and is told what to do with it: nothing to restart. Its sessions open now learn it from their next start; tell it once the key is on GitHub."
   else
@@ -856,10 +968,16 @@ cmd_key() {
 
 # ---- publishing to GitHub
 
-gh_api() { # gh_api <METHOD> <path> [json body]: prints the HTTP status code
+gh_token() { # sets the caller's GITHUB_TOKEN from secrets/github.env, which only ./lab reads
+  [ -f "$GH_SECRETS" ] || die "put GITHUB_TOKEN=... in secrets/github.env first (README, Publishing)"
+  [ "$(stat -c %a "$GH_SECRETS")" = 600 ] || die "secrets/github.env must be private: run chmod 600 secrets/github.env"
+  GITHUB_TOKEN="$(sed -n 's/^GITHUB_TOKEN=//p' "$GH_SECRETS" | head -n 1)"
+  [ -n "$GITHUB_TOKEN" ] || die "no GITHUB_TOKEN=... line in secrets/github.env"
+}
+gh_api() { # gh_api <METHOD> <path> [json body]: prints the HTTP status code; the answer goes to $GH_OUT if set
   local body="${3:-}"
   # The token goes to curl on stdin so it never shows up in the process list.
-  printf 'header = "Authorization: Bearer %s"\n' "$GITHUB_TOKEN" | "$CURL" -sS -K - -o /dev/null -w '%{http_code}' \
+  printf 'header = "Authorization: Bearer %s"\n' "$GITHUB_TOKEN" | "$CURL" -sS -K - -o "${GH_OUT:-/dev/null}" -w '%{http_code}' \
     -X "$1" -H "Accept: application/vnd.github+json" ${body:+-d "$body"} "$LAB_GITHUB_API$2"
 }
 
@@ -884,11 +1002,8 @@ cmd_publish() {
   ! has_key "$name" || die "$name has a deploy key: its chat agent pushes to $(key_repo "$name" write) itself, and nothing is published for it. Ask the agent (./lab ask $name \"...\") when something should be on GitHub."
   [ -n "$LAB_GITHUB_OWNER" ] || die "set LAB_GITHUB_OWNER in lab.conf (the GitHub organization or user that receives the projects)"
   [[ "$LAB_GITHUB_OWNER" =~ ^[A-Za-z0-9-]+$ ]] || die "LAB_GITHUB_OWNER is not a GitHub name: '$LAB_GITHUB_OWNER'"
-  [ -f "$GH_SECRETS" ] || die "put GITHUB_TOKEN=... in secrets/github.env first (README, Publishing)"
-  [ "$(stat -c %a "$GH_SECRETS")" = 600 ] || die "secrets/github.env must be private: run chmod 600 secrets/github.env"
-  local GITHUB_TOKEN
-  GITHUB_TOKEN="$(sed -n 's/^GITHUB_TOKEN=//p' "$GH_SECRETS" | head -n 1)"
-  [ -n "$GITHUB_TOKEN" ] || die "no GITHUB_TOKEN=... line in secrets/github.env"
+  local GITHUB_TOKEN=""
+  gh_token
 
   local repo="$LAB_GITHUB_OWNER/$name" code src
   src="$(project_source "$name")"
