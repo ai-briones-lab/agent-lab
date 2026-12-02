@@ -116,18 +116,27 @@ def ago(ts, now=None):
     return f"{s // 86400}d{(s % 86400) // 3600}h"
 
 
+def is_project(p):
+    """A project is its folder with project.env. The shared repositories (upstream.git,
+    workspace.git) exist only where a worker team works, or worked: a chat agent alone
+    has its folder, and tells about it in its status file."""
+    try:
+        return (p / "project.env").is_file() or (p / "upstream.git").is_dir()
+    except OSError:
+        return False
+
+
 def project_dirs():
     if not PROJECTS.is_dir():
         return []
-    return sorted(p for p in PROJECTS.iterdir()
-                  if NAME_RE.match(p.name) and (p / "upstream.git").is_dir())
+    return sorted(p for p in PROJECTS.iterdir() if NAME_RE.match(p.name) and is_project(p))
 
 
 def project_dir(name):
     if not NAME_RE.match(name or ""):
         return None
     p = PROJECTS / name
-    return p if (p / "upstream.git").is_dir() else None
+    return p if is_project(p) else None
 
 
 # ---------------------------------------------------------------- log events
@@ -501,7 +510,7 @@ def outside_dirs():
         if STATUS_DIR.is_symlink() or not STATUS_DIR.is_dir():
             return []
         return sorted(f.stem for f in STATUS_DIR.glob("*.json")
-                      if NAME_RE.match(f.stem) and not (PROJECTS / f.stem / "upstream.git").is_dir())
+                      if NAME_RE.match(f.stem) and not is_project(PROJECTS / f.stem))
     except OSError:
         return []
 

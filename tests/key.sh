@@ -44,6 +44,7 @@ git clone -q "$GH/acme/kit.git" "$T/lab"
 L="$T/lab"; K="$L/secrets/keys"
 printf 'LAB_GITHUB_OWNER=Acme\nLAB_GITHUB_URL=%s\nLAB_UPGRADE_PROJECT=kit-dev\nLAB_UPGRADE_PUSH=origin\n' "$GH" > "$L/lab.conf.local"
 lab() { "$L/lab" "$@"; }
+. "$SRC/tests/origins.inc"
 head_of() { git -C "$1" rev-parse "${2:-HEAD}"; }
 
 lab chat demo >/dev/null 2>&1 || fail "lab chat failed"
@@ -83,7 +84,7 @@ if lab key demo --read Acme/demo >/dev/null 2>&1; then fail "a read key for the 
 ok "lab key --read adds a key of its own for one other repository"
 
 # --- inside the container: ssh and git are set up from /keys, and the agent is told
-fns="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^key_repos() {$/,/^}$/p' -e '/^  github_keys() {$/,/^  }$/p' -e '/^  lab_notes() {$/,/^  }$/p' "$SRC/worker/loop.sh")"
+fns="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^key_repos() {$/,/^}$/p' -e '/^remote_for() {$/,/^}$/p' -e '/^  github_keys() {$/,/^  }$/p' -e '/^  lab_notes() {$/,/^  }$/p' "$SRC/worker/loop.sh")"
 for f in key_repos github_keys lab_notes; do [[ "$fns" == *"$f() {"* ]] || fail "$f not found in worker/loop.sh"; done
 eval "$fns"
 H="$T/home"; mkdir -p "$H"; : > "$H/.gitconfig"
@@ -122,6 +123,7 @@ ok "a project with a key is not published by the lab, and its keys go with it"
 
 # --- the lab's own project: with a key, the upgrade installs what is on GitHub and pushes nothing
 lab chat kit-dev --from "$GH/acme/kit.git" >/dev/null 2>&1 || fail "lab chat --from failed"
+old_origins "$L/projects/kit-dev"   # a project that has the shared repositories: the upgrade's way back reads them
 U="$L/projects/kit-dev/upstream.git"
 git clone -q -b main "$U" "$T/work"; V0="$(head_of "$L")"
 echo 1 > "$T/work/VERSION"; git -C "$T/work" add -A; git -C "$T/work" commit -q -m "In the project only"; git -C "$T/work" push -q origin HEAD:main

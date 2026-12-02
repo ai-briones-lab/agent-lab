@@ -43,6 +43,7 @@ export CALLS="$T/calls" LAB_DOCKER="$T/docker"
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
 lab() { "$T/lab/lab" "$@"; }
 P="$T/lab/projects/demo"
+. "$SRC/tests/origins.inc"
 
 out="$(lab chat demo 2>&1)" || fail "lab chat failed without a worker token: $out"
 grep -q '^AGENTS=0' "$P/project.env" || fail "a chat-only project must have no worker agents"
@@ -131,7 +132,7 @@ ok "every session in a chat container gets a free hand from the user settings, o
 
 # What a chat agent is told about its surroundings: a block in its memory file, written by
 # worker/loop.sh at each start. These are the questions an agent had to ask before.
-notes="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^key_repos() {$/,/^}$/p' -e '/^  lab_notes() {$/,/^  }$/p' -e '/^  chat_notes() {$/,/^  }$/p' "$SRC/worker/loop.sh")"
+notes="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^key_repos() {$/,/^}$/p' -e '/^remote_for() {$/,/^}$/p' -e '/^  lab_notes() {$/,/^  }$/p' -e '/^  chat_notes() {$/,/^  }$/p' "$SRC/worker/loop.sh")"
 [[ "$notes" == *"tools_text()"* && "$notes" == *"lab_notes()"* && "$notes" == *"chat_notes()"* ]] || fail "tools_text, lab_notes or chat_notes not found in worker/loop.sh"
 eval "$notes"
 grep -q '^  chat_notes 2>>' "$SRC/worker/loop.sh" || fail "the chat loop never calls chat_notes"
@@ -225,7 +226,7 @@ out="$(lab chat-stop demo 2>&1)" || fail "lab chat-stop failed: $out"
 grep -q '^stop .*lab-demo-chat' "$CALLS" && grep -q '^rm .*lab-demo-chat' "$CALLS" || fail "the chat container was not stopped and removed: $(cat "$CALLS")"
 ! grep -q '^exec \|^cp ' "$CALLS" || fail "chat-stop looked into a container whose folder is on the server: $(cat "$CALLS")"
 [[ "$out" == *"sessions are closed"* && "$out" == *"projects/demo/work"* && "$out" == *"./lab chat demo"* ]] || fail "chat-stop does not say what happened, what is kept and how to come back: $out"
-[ "$(cat "$P/work/draft.md")" = draft ] && [ -d "$P/chat-home" ] && [ -d "$P/upstream.git" ] || fail "chat-stop removed more than the container"
+[ "$(cat "$P/work/draft.md")" = draft ] && [ -d "$P/chat-home" ] && [ -d "$P/work/repo/.git" ] || fail "chat-stop removed more than the container"
 rm -f "$CALLS.created"; : > "$CALLS"
 out="$(lab chat-stop demo 2>&1)" || fail "chat-stop failed without a container: $out"
 [[ "$out" == *"demo has no chat container: nothing to stop"* && "$out" == *"./lab chat demo creates one"* ]] && ! grep -q '^rm \|^stop ' "$CALLS" \

@@ -53,9 +53,12 @@ mkdir -p "$L/secrets"
 (umask 077; echo "GITHUB_TOKEN=$TOKEN" > "$L/secrets/github.env")
 printf 'LAB_UPGRADE_PUSH=origin\nLAB_UPGRADE_REFUSE=noreply@anthropic.com\n' > "$L/lab.conf.local"
 lab() { "$L/lab" "$@"; }
+. "$SRC/tests/origins.inc"
 head_of() { git -C "$1" rev-parse "${2:-HEAD}"; }
 
 lab chat agent-lab --from "$T/github.git" >/dev/null 2>&1 || fail "lab chat --from failed"
+[ ! -e "$L/projects/agent-lab/upstream.git" ] || fail "a chat-only project got a shared repository"
+old_origins "$L/projects/agent-lab"   # here the project has them (a team worked in it): the way back reads them
 U="$L/projects/agent-lab/upstream.git"
 grep -qx "SOURCE=$T/github.git" "$L/projects/agent-lab/project.env" || fail "the lab does not keep where a project was copied from"
 [ "$(head_of "$U" main)" = "$(head_of "$T/github.git" main)" ] || fail "chat --from changed the history it copied"

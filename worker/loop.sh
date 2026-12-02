@@ -5,6 +5,8 @@
 # Mounts (set up by ./lab start):
 #   /upstream  shared bare git repo of the code (only objects/ and refs/ are writable)
 #   /outer     shared bare git repo of the agents' workspace, in a project that has one
+# Both exist only in a project that has, or had, a worker team. A chat agent alone has
+# neither: its folder /work arrives with the workspace and the code in it ("lab chat").
 #
 # In a project with a workspace, sessions start in /work, a clone of /outer: the agents'
 # own files (CLAUDE.md, .claude/, plans, a worker team's board, locks and notes). The code is
@@ -29,7 +31,7 @@ CONTROL=/control
 WORK=/work/repo
 BRANCH="${BRANCH:-main}"   # where a worker team's code goes
 # Where sessions start: the workspace if the project has one, else the code.
-if [ -d "$OUTER" ]; then ROOT=/work; else ROOT="$WORK"; fi
+if [ -d "$OUTER" ] || { [ "${MODE:-}" = chat ] && [ -d /work/.git ]; }; then ROOT=/work; else ROOT="$WORK"; fi
 
 # Empty lines in secrets/worker.env arrive as empty variables: drop them so they can't shadow the real credential.
 [ -n "${ANTHROPIC_API_KEY:-}" ] || unset ANTHROPIC_API_KEY
@@ -159,12 +161,35 @@ kept_clones() {
       && git -C "$ROOT" checkout -q -f -B main --track origin/main || { rm -rf "$ROOT/.git"; return 1; }
   fi
   if [ ! -d "$WORK/.git" ]; then
+    [ -d "$UPSTREAM" ] || { echo "kept_clones: no code in $WORK, and this project has no repository to clone it from" >&2; return 1; }
     rm -rf "$WORK"
     git clone -q -b main "$UPSTREAM" "$WORK" || return 1
   fi
   if [ "$ROOT" != "$WORK" ] && ! grep -qx '/.trees/' "$ROOT/.git/info/exclude" 2>/dev/null; then
     mkdir -p "$ROOT/.git/info" && echo '/.trees/' >> "$ROOT/.git/info/exclude"
   fi
+  # Shared repositories that the project got after these clones were made (a worker team
+  # arrived, "lab team"): each becomes a remote of its clone, and nothing else is changed.
+  [ "$ROOT" = "$WORK" ] || late_remote "$ROOT" "$OUTER"
+  late_remote "$WORK" "$UPSTREAM"
+  return 0
+}
+# remote_for <clone> <address>: the name of the clone's remote with that address
+remote_for() {
+  local n
+  for n in $(git -C "$1" remote 2>/dev/null); do
+    [ "$(git -C "$1" config --get "remote.$n.url")" != "$2" ] || { echo "$n"; return 0; }
+  done
+}
+late_remote() {
+  local n=origin
+  [ -d "$2" ] && [ -d "$1/.git" ] && [ -z "$(remote_for "$1" "$2")" ] || return 0
+  [ -z "$(git -C "$1" config --get remote.origin.url)" ] || n=lab
+  [ -z "$(git -C "$1" config --get "remote.$n.url")" ] || return 0
+  git -C "$1" remote add "$n" "$2" && git -C "$1" fetch -q "$n" || return 0
+  # A branch that follows nothing follows the new remote: "git pull" and "git push" then work.
+  git -C "$1" rev-parse -q --verify '@{upstream}' >/dev/null 2>&1 || [ "$(git -C "$1" symbolic-ref -q --short HEAD)" != main ] \
+    || git -C "$1" branch -q --set-upstream-to="$n/main" main 2>/dev/null
   return 0
 }
 
@@ -429,8 +454,22 @@ if [ "${MODE:-}" = chat ]; then
   # lasts, git, GitHub, the other sessions, tools) goes into its own memory file, which
   # every session in this container reads, "lab ask" and "lab chat --new" included.
   lab_notes() {
-    local ws=0 wr; [ "${ROOT:-}" != /work ] || ws=1
+    local ws=0 wr og=0 ru ro wsd gone="" n u; [ "${ROOT:-}" != /work ] || ws=1
     wr="$(key_repos write)"   # the GitHub repository this project has a deploy key for, if any
+    # og: the project has the shared repositories of a worker team. ru and ro: what the
+    # clones call them. gone: remotes that still name one the project no longer has.
+    [ ! -d "${UPSTREAM:-/upstream}" ] || og=1
+    ru="$(remote_for "${WORK:-/work/repo}" "${UPSTREAM:-/upstream}")"; ru="${ru:-origin}"
+    wsd="${WORK:-/work/repo}"; wsd="${wsd%/repo}"   # the workspace's folder, /work
+    ro="$(remote_for "$wsd" "${OUTER:-/outer}")"; ro="${ro:-origin}"
+    if [ "$og" = 0 ]; then
+      for n in $(git -C "${WORK:-/work/repo}" remote 2>/dev/null); do
+        u="$(git -C "${WORK:-/work/repo}" config --get "remote.$n.url")"; [ "$u" != /upstream ] || gone="$gone \`$n\` of \`/work/repo\`"
+      done
+      for n in $( [ "$ws" = 0 ] || git -C "$wsd" remote 2>/dev/null ); do
+        u="$(git -C "$wsd" config --get "remote.$n.url")"; [ "$u" != /outer ] || gone="$gone \`$n\` of \`/work\`"
+      done
+    fi
     cat <<EOF
 <!-- lab:begin (the lab writes this block again at each start of the container: what you change between the two markers is lost, the rest of the file is yours) -->
 ## Where you are: the chat agent of project "$PROJECT" in Agent Lab
@@ -438,8 +477,8 @@ You run in a container on the human's lab server. The human talks to you from th
 
 $( [ "$ws" = 0 ] || cat <<WS
 ### Two repositories: your workspace and the code
-- \`/work\` is the **workspace**, where every session starts: a git repository for what belongs to the agents of this project and is never published. Its \`CLAUDE.md\` is read at each start and is yours to keep true; plans and state go in \`.planning/\`, skills, scripts and agent definitions in \`.claude/\` (written through the links in \`.agent/\`, which need no prompt). Its origin is \`/outer\`, \`projects/$PROJECT/workspace.git\` on the server.
-- \`/work/repo\` is the **code**, a separate repository inside it: the only thing that is published or upgraded from. Its origin is \`/upstream\`, \`projects/$PROJECT/upstream.git\`. No agent file goes there (plans, notes, prompts, task lists, locks): whatever is in it gets published with it.
+- \`/work\` is the **workspace**, where every session starts: a git repository for what belongs to the agents of this project and is never published. Its \`CLAUDE.md\` is read at each start and is yours to keep true; plans and state go in \`.planning/\`, skills, scripts and agent definitions in \`.claude/\` (written through the links in \`.agent/\`, which need no prompt). $( if [ "$og" = 1 ]; then echo "Its remote \`$ro\` is \`/outer\`, \`projects/$PROJECT/workspace.git\` on the server."; else echo "It has no remote: it lives in this folder and nowhere else, so commit there, and there is nothing to push."; fi )
+- \`/work/repo\` is the **code**, a separate repository inside it: the only thing that is published or upgraded from. $( if [ "$og" = 1 ]; then echo "Its remote \`$ru\` is \`/upstream\`, \`projects/$PROJECT/upstream.git\`."; elif [ -n "$wr" ]; then echo "Its remote is the project's repository on GitHub (see **GitHub** below); the lab keeps no copy of it."; else echo "The lab keeps no repository for it: it is in this folder, and on GitHub once it is published (see **GitHub** below)."; fi ) No agent file goes there (plans, notes, prompts, task lists, locks): whatever is in it gets published with it.
 - The git status shown at the start of a session is the workspace's. For the code: \`git -C /work/repo status\`. Each repository has its own commits and its own push; what is said under Git below holds for both.
 
 ### You lead the work
@@ -447,28 +486,34 @@ $( [ "$ws" = 0 ] || cat <<WS
 - A worker team is the other way, and optional: containers that work unattended through many sessions, on the workers' credential. Propose one to the human for a long job with a checkable end; otherwise do without.
 
 ### A worker team in this project
+$( if [ "$og" = 1 ]; then cat <<TEAM
 - The control room can give this project a worker team (\`./lab team $PROJECT --spec FILE\`), and you lead it. Its board is in the workspace: \`SPEC.md\`, \`tasks/<id>.json\`, \`current_tasks/\` (locks), \`NOTES.md\`, \`notes/agent-N.md\`, \`DONE.md\`. Run \`git pull\` in \`/work\` to see where it stands.
-- Its code goes to the branch named in \`/work/.lab/branch\` (\`team\` unless the human chose another), never to \`main\`. See it with \`git -C /work/repo fetch\` and \`git -C /work/repo log main..origin/team\`. Merge what is good into \`main\` (\`git merge origin/team\`, tests, push): \`main\` is yours and the human's. To give the team your newer \`main\`, merge it into the branch and push that (\`git push origin HEAD:team\` from a tree that has the merge); never rebase a pushed branch.
+- Its code goes to the branch named in \`/work/.lab/branch\` (\`team\` unless the human chose another), never to \`main\`. See it with \`git -C /work/repo fetch $ru\` and \`git -C /work/repo log main..$ru/team\`. Merge what is good into \`main\` (\`git merge $ru/team\`, tests, push): \`main\` is yours and the human's. To give the team your newer \`main\`, merge it into the branch and push that (\`git push $ru HEAD:team\` from a tree that has the merge); never rebase a pushed branch.
 - Directions: add a message to \`/work/NOTES.md\` under **Messages from the human**, as \`### <UTC time> · from the lead\` and the text below it, commit and push in \`/work\`. Workers look there at each pull, treat it as top priority and mark it handled. A new task is a file \`tasks/<id>.json\` in the format of the others. Deleting \`DONE.md\` sets a finished team to work again.
 - Starting, stopping and scaling the team is the control room's (\`./lab start\`, \`stop\`, \`pause\`, \`status $PROJECT\`): ask the human.
+TEAM
+else cat <<NOTEAM
+- This project has no worker team, and so no repository of the lab's: there is your folder and, for the code, GitHub. If the human wants a team (\`./lab team $PROJECT --spec FILE\`, the control room's), the lab then makes two shared repositories on the server from what you have committed on \`main\`, in the code and in the workspace. So commit before it starts. You reach them once your container is recreated (\`./lab chat-stop $PROJECT\`, \`./lab chat $PROJECT\`): they become remotes of your two clones, and this block then says how to lead the team.
+NOTEAM
+fi )
 WS
 )
 
 ### What the lab shows of you
-- The lab does not look into \`/work\`. Every minute its loop in this container writes \`/logs/status.json\` from the outside of your work, and \`./lab status\` and the dashboard show that: the last commits of the branch checked out in \`/work/repo\` and how many are not pushed, the sessions open, and the subagents at work with their role. Nothing to do for it.
+- The lab does not look into \`/work\`. Every minute its loop in this container writes \`/logs/status.json\` from the outside of your work, and \`./lab status\` and the dashboard show that: the last commits of the branch checked out in \`/work/repo\` and how many are not pushed, the sessions open, and the subagents at work with their role. Nothing to do for it.$( [ "$og" = 1 ] || echo " When the control room wants to read your files (\`./lab view\`), it asks git in this container for the \`main\` you have committed, in \`/work/repo\` and in \`/work\`: what is not committed on \`main\` it never sees." )
 - One line is yours: the first line of $( [ "$ws" = 1 ] && echo "\`/work/.planning/HEADLINE.md\`" || echo "\`/work/repo/.planning/HEADLINE.md\`" ) is shown as the project's headline. Keep it to what the human should know at a glance (what is being worked on, what waits for them), and change it when that changes.
 
 ### What lasts and what does not
-- $( if [ "$ws" = 1 ]; then echo "\`/work\`, with \`/work/repo\` in it: your clones and working trees, and whatever else you keep there. It"; else echo "\`/work\`, with your clone \`/work/repo\` in it. It"; fi ) is the project's permanent folder on the server (\`projects/$PROJECT/work\`): it stays through a restart, \`./lab chat-stop\`, new tools, a new worker image and a reboot, with its uncommitted changes, local branches and stashes. Nothing of the lab reads or changes it. It goes only when the human deletes the project, and what is not pushed exists nowhere else: push what matters.
+- $( if [ "$ws" = 1 ]; then echo "\`/work\`, with \`/work/repo\` in it: your clones and working trees, and whatever else you keep there. It"; else echo "\`/work\`, with your clone \`/work/repo\` in it. It"; fi ) is the project's permanent folder on the server (\`projects/$PROJECT/work\`): it stays through a restart, \`./lab chat-stop\`, new tools, a new worker image and a reboot, with its uncommitted changes, local branches and stashes. Nothing of the lab reads or changes it. It goes only when the human deletes the project, and $( if [ "$og" = 1 ]; then echo "what is not pushed exists nowhere else: push what matters."; elif [ -n "$wr" ]; then echo "code that is not pushed to GitHub exists nowhere else: push what matters."; else echo "it is the only place your work exists until the code is published: commit what matters."; fi )
 - \`/tmp\` and whatever you install outside \`/work\` and \`/home/chat\` live in the container and are gone when it is recreated (\`./lab chat-stop\`, new tools, a new worker image).
-- $( if [ "$ws" = 1 ]; then echo "The two origins, \`projects/$PROJECT/workspace.git\` and \`projects/$PROJECT/upstream.git\` on the server, are outside the container and stay.$( [ -n "$wr" ] && echo " With the code's repository on GitHub, they are your remotes." || echo " They are your only remotes." )"; else echo "\`origin\` = \`/upstream\`: the project's repository, \`projects/$PROJECT/upstream.git\` on the server. It is outside the container and stays. It is your only remote."; fi )
+- $( if [ "$og" = 0 ]; then echo "Nothing of this project is kept on the server outside this folder and your home: no repository of the lab stands between you and GitHub."; elif [ "$ws" = 1 ]; then echo "The two shared repositories, \`projects/$PROJECT/workspace.git\` and \`projects/$PROJECT/upstream.git\` on the server, are outside the container and stay.$( [ -n "$wr" ] && echo " With the code's repository on GitHub, they are your remotes." || echo " They are your only remotes." )"; else echo "\`origin\` = \`/upstream\`: the project's repository, \`projects/$PROJECT/upstream.git\` on the server. It is outside the container and stays. It is your only remote."; fi )
 - \`/home/chat\`: your home (memory, settings, the login). It is on the server and stays, but it is not versioned, and it is deleted with the project.$( [ "$ws" = 0 ] || echo " What should be versioned belongs in the workspace." )
 $( [ ! -d "${FILES:-/files}" ] || echo "- \`${FILES:-/files}\`: documents the human gives this project without putting them in git (read-only, filled on the server, see \`./lab files\`). Look there when they mention a document." )
 
 ### Git
-- Git here is yours: commit, branch, merge and push when you decide$( [ "$ws" = 0 ] || echo ", in both repositories" ). Nobody pushes for you, and nothing of the lab stands between you and origin. $( if [ -n "$wr" ]; then echo "What others see is \`main\` on GitHub, where the code is published (see **GitHub** below; in the lab's own project, \`./lab upgrade\` installs from there). So finished work goes to \`main\` and is pushed"; else echo "What others see is \`main\` of $( [ "$ws" = 1 ] && echo "the code's origin" || echo origin ): the human, the control room (\`./lab view\`), \`./lab publish\` and \`./lab upgrade\` read that and nothing else. So finished work goes there (\`git push origin HEAD:main\`)"; fi ); other branches are for you, pushed or not.
-- While the project has no worker team, the repositories on the server take force-pushes and deletions too: rewrite or remove branches of your own as you see fit. Leave alone what has left the lab: a \`main\` that is on GitHub is what others cloned, \`./lab publish\` is a plain push, which fails once GitHub has commits it is not given, and \`./lab upgrade\` only moves forward. While a worker team's containers exist (until \`./lab stop\`), the server refuses force-pushes and deletions in both repositories, because the workers build on what is pushed: a rejected \`--force\` then means exactly that.
-- When a push is rejected, someone else pushed (another session, a worker team, the lab itself with \`./lab steer\` or a license at publishing): \`git pull --rebase\`, then push again.
+- Git here is yours: commit, branch, merge and push when you decide$( [ "$ws" = 0 ] || echo ", in both repositories" ). Nobody pushes for you, and nothing of the lab stands between you and $( [ "$og" = 1 ] && echo origin || echo "your remotes" ). $( if [ "$og" = 0 ] && [ -z "$wr" ]; then echo "What others see is the \`main\` you have committed in \`/work/repo\`: the control room (\`./lab view\`), \`./lab publish\` and \`./lab upgrade\` read it from this folder, through this container. So finished work goes on \`main\`, committed"; elif [ -n "$wr" ]; then echo "What others see is \`main\` on GitHub, where the code is published (see **GitHub** below; in the lab's own project, \`./lab upgrade\` installs from there). So finished work goes to \`main\` and is pushed"; else echo "What others see is \`main\` of $( [ "$ws" = 1 ] && echo "the code's origin" || echo origin ): the human, the control room (\`./lab view\`), \`./lab publish\` and \`./lab upgrade\` read that and nothing else. So finished work goes there (\`git push origin HEAD:main\`)"; fi ); other branches are for you, pushed or not.
+- $( if [ "$og" = 1 ]; then echo "While the project has no worker team, the repositories on the server take force-pushes and deletions too: rewrite or remove branches of your own as you see fit."; else echo "Branches of your own are yours to rewrite or remove."; fi ) Leave alone what has left the lab: a \`main\` that is on GitHub is what others cloned, \`./lab publish\` is a plain push, which fails once GitHub has commits it is not given, and \`./lab upgrade\` only moves forward.$( [ "$og" = 0 ] || echo " While a worker team's containers exist (until \`./lab stop\`), the server refuses force-pushes and deletions in both repositories, because the workers build on what is pushed: a rejected \`--force\` then means exactly that." )
+- When a push is rejected, someone else pushed ($( [ "$og" = 1 ] && echo "another session, a worker team, the lab itself with \`./lab steer\` or a license at publishing" || echo "another session, or the human on GitHub" )): \`git pull --rebase\`, then push again.$( [ -z "$gone" ] || printf '\n%s' "- The lab set this project's shared repositories aside (it has no worker team), and these remotes still name them:$gone. Fetches and pushes there stop working with this container at the latest. Remove each (\`git remote remove <name>\`) once you have made a local branch of anything of it you still want$( [ -z "$wr" ] || echo "; if it was \`origin\`, the GitHub address takes that name (see **GitHub** below)" )." )
 - Your commits carry \`$PROJECT/agent-0 <agent-0@lab.local>\`: agent work is committed as agent work, also in a repository whose earlier commits carry the human's name, and it stays so when the project is published. The lab sets that in \`~/.gitconfig\` at each start of the container. Don't use the human's name or e-mail as the author on your own. If they ask for another identity, set it in the clone (\`git config user.name ...\`, \`git config user.email ...\` in \`/work/repo\`); it holds until the container is recreated.
 - A hook from the lab (\`.git/hooks/commit-msg\`$( [ "$ws" = 0 ] || echo ", in both repositories" )) ends the message of every \`git commit\` and merge with \`Assisted-by: <model>\`, the record of which model did the work$( [ -z "${LAB_GIT_COAUTHOR:-}" ] || echo ", and with \`Co-authored-by:\` naming the human, which is how GitHub counts the commit for them" ). End your commit messages with the attribution lines Claude Code asks for: the hook takes the model's name from them, then removes them and the session link. Write no \`Assisted-by\` or \`Co-authored-by\` line of your own, and never commit with \`--no-verify\`. \`git revert\`, \`git cherry-pick\` and a rebase don't run the hook: after a revert or cherry-pick, run \`git commit --amend --no-edit\`, which does. A project with its own \`commit-msg\` hook or \`core.hooksPath\` (husky) keeps it: the lab's hook runs first and then passes the message on to it. If \`npm install\` sets \`core.hooksPath\` again, the lines are missing until the next session starts: then write \`Assisted-by: <your model>\` yourself. Look at \`git log -1\` after the first commit of a session.
 
@@ -476,12 +521,25 @@ $( [ ! -d "${FILES:-/files}" ] || echo "- \`${FILES:-/files}\`: documents the hu
 $( wr="$(key_repos write)"; rd="$(key_repos read | sed "s|.*|\`git@${GH_HOST:-github.com}:&.git\`|" | paste -sd, - | sed 's/,/, /g')"
 if [ -n "$wr" ]; then cat <<KEY
 - This project has a deploy key for one repository, \`git@${GH_HOST:-github.com}:$wr.git\`, with write access: you push the code there yourself, when you decide. Nothing else publishes it, and \`./lab publish\` is not used for this project. The key reaches that repository and nothing else of the account.
+$( if [ "$og" = 1 ]; then cat <<SHARED
 - Make it the code's remote, once: \`git -C /work/repo remote rename origin lab\`, \`git -C /work/repo remote add origin git@${GH_HOST:-github.com}:$wr.git\`, \`git -C /work/repo fetch origin\`, then \`git -C /work/repo push -u origin main\` (merge first if GitHub has commits you lack). Write the address exactly so, with \`.git\`: the lab's git settings pick the key by it. The remote \`lab\` (\`/upstream\`) is then only what a worker team works on and what \`./lab view\` shows the control room: push \`main\` there when a team should start from it or the control room asks to read the files.
+SHARED
+else cat <<ALONE
+- Make it the code's \`origin\`, once: \`git -C /work/repo remote add origin git@${GH_HOST:-github.com}:$wr.git\` (\`remote set-url origin ...\` if the name is taken by another address), \`git -C /work/repo fetch origin\`, then \`git -C /work/repo push -u origin main\` (merge first if GitHub has commits you lack). Write the address exactly so, with \`.git\`: the lab's git settings pick the key by it. It is the code's only remote: the lab keeps no copy.
+ALONE
+fi )
 - \`Permission denied (publickey)\` or \`Repository not found\` at the first push means that the human has not added the key on GitHub yet, or without write access: \`./lab key $PROJECT\` on the server prints the key and the steps again, and \`./lab key $PROJECT --add\` has the lab add it with its own GitHub token, after the human's approval. Ask them; don't look for another way.
 KEY
 else cat <<NOKEY
+$( if [ "$og" = 1 ]; then cat <<SHARED
 - origin is not GitHub, and nothing keeps the two in step. Today the way out is \`./lab publish $PROJECT\`, which the control room runs on the server when the human asks. It pushes \`main\` of origin, and no other branch and no tag, to the repository named \`$PROJECT\` under the lab's GitHub account (\`LAB_GITHUB_OWNER\`), creating it private if it does not exist. It is a plain push: it fails if that repository has commits origin lacks. If the project has no license file, publishing first commits the lab's default license to \`main\`, except in a project copied from another repository (\`--from\`), which keeps its own terms.
 - So commits that are ahead of GitHub wait until the human asks for a publish. Say so when it matters.
+SHARED
+else cat <<ALONE
+- Nothing pushes this project's code to GitHub by itself. Today the way out is \`./lab publish $PROJECT\`, which the control room runs on the server when the human asks. It takes the \`main\` you have committed in \`/work/repo\` (through this container, which must be running), and no other branch and no tag, to the repository named \`$PROJECT\` under the lab's GitHub account (\`LAB_GITHUB_OWNER\`), creating it private if it does not exist. It is a plain push: it fails if that repository has commits your \`main\` lacks. The lab commits nothing into your code: if the project should have a license file, add it yourself.
+- So commits wait in this folder until the human asks for a publish. Say so when it matters.
+ALONE
+fi )
 - The human can give this project a deploy key instead (\`./lab key $PROJECT\` on the server, then one step on GitHub, or \`./lab key $PROJECT --add\`, with which the lab does that step): from then on you push to its GitHub repository yourself, and this block says how.
 NOKEY
 fi

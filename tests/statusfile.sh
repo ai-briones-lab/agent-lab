@@ -29,7 +29,7 @@ NOW="$(date +%s)"
 fns="$(sed -n '/^  write_status() {$/,/^  }$/p' "$SRC/worker/loop.sh")"
 [[ "$fns" == *"write_status() {"* ]] || fail "write_status not found in worker/loop.sh"
 eval "$fns"
-git clone -q -b main "$P/upstream.git" "$T/work/repo"
+git clone -q -b main "$P/work/repo" "$T/work/repo"
 H="$T/home"; S="$H/.claude/projects/-work/sess1/subagents"; mkdir -p "$S" "$T/work/.planning" "$T/logs"
 ( cd "$T/work/repo"; echo a > a; git add a; GIT_AUTHOR_NAME=demo/agent-0 git commit -q -m "First thing"$'\t'"with a tab"
   echo b > b; git add b; GIT_AUTHOR_NAME=demo/agent-0 git commit -q -m "Second thing" )
@@ -72,7 +72,7 @@ out="$(lab status demo 2>&1)" || fail "a malformed status file breaks lab status
 for bad in 'not json' '[1]' '{"format":2,"commits":[{"sha":"abc1234","time":9999999999,"subject":"other format"}]}'; do
   printf '%s' "$bad" > "$P/logs/chat/status.json"
   out="$(lab status demo 2>&1)" || fail "status failed on a bad status file ($bad): $out"
-  [[ "$out" == *"1 commits"* && "$out" != *"other format"* ]] || fail "a bad status file ($bad) was used: $out"
+  [[ "$out" == *"0 commits"* && "$out" != *"other format"* ]] || fail "a bad status file ($bad) was used: $out"
 done
 echo '{"format":1,"headline":"from elsewhere"}' > "$T/elsewhere.json"; rm "$P/logs/chat/status.json"; ln -s "$T/elsewhere.json" "$P/logs/chat/status.json"
 [[ "$(lab status demo 2>&1)" != *"from elsewhere"* ]] || fail "a link in the agent's log folder was followed"

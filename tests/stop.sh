@@ -63,9 +63,11 @@ chmod +x "$T/docker"
 export CALLS="$T/calls" C="$T/c" LAB_DOCKER="$T/docker"
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
 lab() { "$T/lab/lab" "$@"; }
+. "$SRC/tests/origins.inc"
 P="$T/lab/projects/demo"
 
 lab chat demo >/dev/null 2>&1 || fail "lab chat failed"
+old_origins "$P"   # a worker team works in this project: it has the shared repositories
 [ "$(cat "$C/lab-demo-chat")" = "chat running " ] || fail "the stub did not record the chat container: $(cat "$C"/* 2>&1)"
 echo draft > "$P/work/draft.md"
 # Two workers beside it, one of them from before containers carried lab.auth.

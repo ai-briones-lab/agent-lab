@@ -38,6 +38,7 @@ chmod +x "$T/docker"
 export CALLS="$T/calls" LAB_DOCKER="$T/docker"
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
 lab() { "$T/lab/lab" "$@"; }
+. "$SRC/tests/origins.inc"
 P="$T/lab/projects/demo"
 tree() { git --git-dir "$1" ls-tree -r --name-only "$2"; }
 
@@ -48,6 +49,11 @@ git -C "$T/src" add -A; git -C "$T/src" commit -q -m "first version"
 # --- a chat-only project: the code is an unchanged copy, the agents get a workspace
 : > "$CALLS"
 lab chat demo --from "$T/src" >/dev/null 2>&1 || fail "lab chat --from failed"
+# A chat agent alone has no shared repositories (tests/alone.sh). This project has them, as
+# every project made by an earlier version does, and as one has after its first team.
+[ ! -e "$P/upstream.git" ] && [ ! -e "$P/workspace.git" ] || fail "a chat-only project got shared repositories"
+old_origins "$P"
+: > "$CALLS"; lab chat demo >/dev/null 2>&1 || fail "lab chat on a project with shared repositories failed"
 [ "$(git --git-dir "$P/upstream.git" rev-parse main)" = "$(git -C "$T/src" rev-parse HEAD)" ] || fail "the code is not an unchanged copy"
 [ -d "$P/workspace.git" ] || fail "the project has no workspace repository"
 ws="$(tree "$P/workspace.git" main)"
@@ -73,7 +79,7 @@ ok "a project has two repositories: the code, an unchanged copy, and a workspace
 # --- lab team: a worker team beside the chat agent
 : > "$CALLS"
 out="$(lab team demo --spec "$SRC/templates/SPEC.example.md" --agents 2 --roles builder,tester 2>&1)" || fail "lab team failed: $out"
-[[ "$out" == *"branch 'team'"* && "$out" == *"origin/team"* ]] || fail "lab team does not say where the team's code goes and how it is led: $out"
+[[ "$out" == *"branch 'team'"* && "$out" == *"the branch team of the remote that is /upstream"* ]] || fail "lab team does not say where the team's code goes and how it is led: $out"
 grep -qx 'AGENTS=2' "$P/project.env" && grep -qx 'BRANCH=team' "$P/project.env" && grep -qx 'ROLES=builder,tester' "$P/project.env" || fail "the team is not recorded: $(cat "$P/project.env")"
 grep -q '^CHAT_MODEL=' "$P/project.env" || fail "lab team forgot the project's chat agent"
 [ "$(git --git-dir "$P/upstream.git" rev-parse team)" = "$(git --git-dir "$P/upstream.git" rev-parse main)" ] || fail "the team's branch does not start at main"
@@ -102,11 +108,11 @@ if out="$(lab new demo --spec "$SRC/templates/SPEC.example.md" 2>&1)"; then fail
 ok "lab team gives an existing project a worker team: board in the workspace, code on the branch team, main untouched"
 
 # --- what a worker session starts from, and what it pushes where
-fns="$(sed -n -e '/^fresh_clones() {$/,/^}$/p' -e '/^kept_clones() {$/,/^}$/p' -e '/^move_memory() {$/,/^}$/p' -e '/^trust_dir() {/,/^}$/p' \
+fns="$(sed -n -e '/^fresh_clones() {$/,/^}$/p' -e '/^kept_clones() {$/,/^}$/p' -e '/^remote_for() {$/,/^}$/p' -e '/^late_remote() {$/,/^}$/p' -e '/^move_memory() {$/,/^}$/p' -e '/^trust_dir() {/,/^}$/p' \
   -e '/^pending_messages() {$/,/^}$/p' -e '/^all_claimed() {$/,/^}$/p' "$SRC/worker/loop.sh")"
 for f in fresh_clones kept_clones move_memory trust_dir all_claimed; do [[ "$fns" == *"$f() {"* ]] || fail "$f not found in worker/loop.sh"; done
 eval "$fns"
-grep -q '^if \[ -d "\$OUTER" \]; then ROOT=/work; else ROOT="\$WORK"; fi$' "$SRC/worker/loop.sh" || fail "sessions no longer start in the workspace when the project has one"
+grep -q '^if \[ -d "\$OUTER" \] || { \[ "\${MODE:-}" = chat \] && \[ -d /work/.git \]; }; then ROOT=/work; else ROOT="\$WORK"; fi$' "$SRC/worker/loop.sh" || fail "sessions no longer start in the workspace when the project has one"
 grep -q '^  cd "\$ROOT" || continue$' "$SRC/worker/loop.sh" && grep -q '^  trust_dir "\$ROOT"' "$SRC/worker/loop.sh" || fail "a worker session does not start in a trusted workspace: its CLAUDE.md would not be read"
 worker() { # worker <n>: fresh clones for agent n, as its loop makes them
   ROOT="$T/w$1"; WORK="$ROOT/repo"; OUTER="$P/workspace.git"; UPSTREAM="$P/upstream.git"; BRANCH=team
@@ -183,14 +189,14 @@ echo newer > "$HOME/.claude/projects/-work/memory/MEMORY.md"; ROOT=/work WORK=/w
 [ "$(cat "$HOME/.claude/projects/-work/memory/MEMORY.md")" = newer ] || fail "the memory was copied a second time, over what the agent wrote since"
 trust_dir /work; trust_dir /work
 [ "$(jq -r '.projects["/work"].hasTrustDialogAccepted' "$HOME/.claude.json")" = true ] || fail "the workspace is not trusted: Claude Code would not read its CLAUDE.md"
-notes="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^key_repos() {$/,/^}$/p' -e '/^  lab_notes() {$/,/^  }$/p' "$SRC/worker/loop.sh")"; eval "$notes"
+notes="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^key_repos() {$/,/^}$/p' -e '/^remote_for() {$/,/^}$/p' -e '/^  lab_notes() {$/,/^  }$/p' "$SRC/worker/loop.sh")"; eval "$notes"
 got="$(PROJECT=demo ROOT=/work LAB_TOOLS= lab_notes)"
 for want in '`/work` is the **workspace**' '`/work/repo` is the **code**' 'projects/demo/workspace.git' './lab team demo --spec FILE' '/work/.lab/branch' 'git -C /work/repo log main..origin/team' \
             '· from the lead' 'whatever is in it gets published with it' 'start subagents of your own with the Agent tool' '`.agent/agents/`' 'A worker team is the other way, and optional' 'git -C /work/repo status' 'in both repositories'; do
   [[ "$got" == *"$want"* ]] || fail "a chat agent with a workspace is not told: $want"
 done
 [[ "$(PROJECT=demo ROOT=/work/repo LAB_TOOLS= lab_notes)" != *workspace* ]] || fail "a chat agent without a workspace is told about one"
-facts="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^key_repos() {$/,/^}$/p' -e '/^facts_lines() {$/,/^}$/p' "$SRC/worker/loop.sh")"; eval "$facts"
+facts="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^key_repos() {$/,/^}$/p' -e '/^remote_for() {$/,/^}$/p' -e '/^facts_lines() {$/,/^}$/p' "$SRC/worker/loop.sh")"; eval "$facts"
 got="$(AGENT_ID=2 PROJECT=demo ROOT=/work BRANCH=team LAB_TOOLS= facts_lines)"
 [[ "$got" == *'the code in `/work/repo` (branch `team`)'* && "$got" == *'never one in the other'* ]] || fail "a worker is not told about its two repositories: $got"
 [ "$(printf '%s\n' "$got" | wc -l)" = 2 ] || fail "the lines about git and tools grew"
@@ -242,7 +248,7 @@ ok "lab new adds nothing to the code either, copies main from a parked repositor
 # --- lab import: another project's main, as a branch here
 out="$(lab import demo copy 2>&1)" || fail "lab import failed: $out"
 [ "$(git --git-dir "$P/upstream.git" rev-parse from-copy)" = "$(git --git-dir "$T/lab/projects/copy/upstream.git" rev-parse main)" ] || fail "the other project's main is not the branch from-copy"
-[[ "$out" == *"origin/from-copy"* ]] || fail "lab import does not say where the chat agent finds it: $out"
+[[ "$out" == *"the branch from-copy of the remote that is /upstream"* ]] || fail "lab import does not say where the chat agent finds it: $out"
 git -C "$T/lead" fetch -q origin; git -C "$T/lead" rev-parse -q --verify origin/from-copy >/dev/null || fail "the chat agent's clone does not see the imported branch"
 git clone -q -b main "$T/lab/projects/copy/upstream.git" "$T/c"; echo more > "$T/c/more.txt"; git -C "$T/c" add -A; git -C "$T/c" commit -q -m more; git -C "$T/c" push -q origin HEAD:main
 lab import demo copy >/dev/null 2>&1 || fail "a second import, after the other project went on, failed"

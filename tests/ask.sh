@@ -110,8 +110,8 @@ if lab ask demo "write somewhere else" >/dev/null 2>&1; then fail "wrote a reque
 rm "$P/logs/chat/asks"; mv "$T/asks-moved" "$P/logs/chat/asks"
 ok "refuses odd ids and does not follow links left by the agent"
 
-out="$(lab steer demo "use tabs" 2>&1)" || fail "lab steer failed: $out"
-[[ "$out" == *"no worker agents"*"./lab ask demo"* ]] || fail "steer should point to ask for a chat-only project: $out"
+if out="$(lab steer demo "use tabs" 2>&1)"; then fail "lab steer left a message in a project nobody reads NOTES.md in: $out"; fi
+[[ "$out" == *"no worker team"*"./lab ask demo"* ]] || fail "steer should point to ask for a chat-only project: $out"
 ok "steer on a chat-only project points to ask"
 
 echo "PASS $passed"

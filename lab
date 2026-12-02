@@ -85,6 +85,9 @@ Projects
                                     image; a change recreates its worker containers
   lab files <name>                  where to put documents for the agents that are not in git, and
                                     which ones are there (the agents read them in /files)
+  lab origins <name> [--retire]     whether the project has the two shared repositories a worker
+                                    team works on; --retire sets them aside for a project whose
+                                    chat agent works alone (nothing is deleted)
   lab source <name> [address]       show, or record, the repository a project was copied from
   lab key <name> [--repo OWNER/REPO]
                                     a deploy key with which the project's chat agent pushes its code
@@ -119,6 +122,7 @@ Chat
   lab chat <name> [--model M] [--from GIT_URL]
                                     an agent you talk to from the Claude app (Remote Control),
                                     in a new or existing project; default model: LAB_CHAT_MODEL.
+                                    A new one is the agent's folder only (projects/<name>/work)
                                     --from starts a new project as an unchanged copy of a repository
   lab chat <name> --new [--title T] [--prompt P]
                                     open one more session with that agent, beside the ones already
@@ -154,7 +158,13 @@ valid_name() {
     || die "project names use lowercase letters, digits and dashes (max 40): '$1'"
 }
 pdir() { echo "$PROJECTS/$1"; }
-need_project() { valid_name "$1"; [ -d "$(pdir "$1")/upstream.git" ] || die "no such project: $1 (see ./lab list)"; }
+# A project is its folder with project.env. The two shared repositories (upstream.git, the
+# code, and workspace.git, the agents' workspace) exist only where a worker team needs them:
+# a project with a chat agent alone is that agent's folder (work/) and nothing between it
+# and GitHub. has_origins tells the two apart; make_origins creates them when a team arrives.
+is_project() { [ -f "$(pdir "$1")/project.env" ] || [ -d "$(pdir "$1")/upstream.git" ]; }
+has_origins() { [ -d "$(pdir "$1")/upstream.git" ]; }
+need_project() { valid_name "$1"; is_project "$1" || die "no such project: $1 (see ./lab list)"; }
 cname() { echo "lab-$1-$2"; }
 # Agents may only add objects and move refs in the shared repo. Its config, hooks and
 # every other top-level file (a "commondir" file would redirect both) stay read-only,
@@ -162,9 +172,12 @@ cname() { echo "lab-$1-$2"; }
 # as the lab user, outside any container.
 upstream_mounts() { # upstream_mounts <project dir> [team]: fills the array UPSTREAM_MOUNTS
   local u="$1/upstream.git" w="$1/workspace.git"
-  park_upstream_head "$1"
-  origin_rules "$1" "${2:-}"
-  UPSTREAM_MOUNTS=(-v "$u:/upstream:ro" -v "$u/objects:/upstream/objects" -v "$u/refs:/upstream/refs")
+  UPSTREAM_MOUNTS=()
+  if [ -d "$u" ]; then
+    park_upstream_head "$1"
+    origin_rules "$1" "${2:-}"
+    UPSTREAM_MOUNTS=(-v "$u:/upstream:ro" -v "$u/objects:/upstream/objects" -v "$u/refs:/upstream/refs")
+  fi
   # The agents' workspace, the outer repository their sessions start in (see seed_workspace).
   [ ! -d "$w" ] || UPSTREAM_MOUNTS+=(-v "$w:/outer:ro" -v "$w/objects:/outer/objects" -v "$w/refs:/outer/refs")
   # Documents the human gives the project without putting them in git (see "lab files").
@@ -175,7 +188,7 @@ upstream_mounts() { # upstream_mounts <project dir> [team]: fills the array UPST
 # shared repo's HEAD names a branch nobody uses and every clone asks for main. Written as
 # a file: no git command runs inside a repo that agents can partly write.
 park_upstream_head() {
-  echo 'ref: refs/heads/lab-unused' > "$1/upstream.git/HEAD"
+  [ ! -d "$1/upstream.git" ] || echo 'ref: refs/heads/lab-unused' > "$1/upstream.git/HEAD"
   [ ! -d "$1/workspace.git" ] || echo 'ref: refs/heads/lab-unused' > "$1/workspace.git/HEAD"
 }
 # What a project's two repositories refuse. A chat agent owns its git: while it is alone
@@ -221,12 +234,13 @@ container_auth() { "$DOCKER" inspect -f '{{index .Config.Labels "lab.auth"}}' "$
 # a new repository, and a copy from a project of the lab's own. project.env is read as
 # shell, and publish prints the address: what stands before an "@" in a URL (a user, a
 # token, a password) is dropped, and an address that is not plain is kept as "unknown".
-record_source() { # record_source <project dir> <url or path>
-  local u="$2"
+clean_source() { # clean_source <url or path>: the address without what stands before an "@", or "unknown"
+  local u="$1"
   [[ "$u" != *://*@* ]] || u="${u%%://*}://${u#*@}"
   [[ "$u" =~ ^[A-Za-z0-9@:/._+-]+$ ]] || u=unknown
-  set_env "$1" SOURCE "$u"
+  echo "$u"
 }
+record_source() { set_env "$1" SOURCE "$(clean_source "$2")"; }   # record_source <project dir> <url or path>
 project_source() { sed -n 's/^SOURCE=//p' "$(pdir "$1")/project.env" 2>/dev/null | tail -n 1 | tr -d "\"'"; }
 # source_repo <address>: "owner/name" in lower case when the address is a repository on the
 # lab's GitHub (LAB_GITHUB_URL), and nothing for any other address.
@@ -273,13 +287,46 @@ sync_clone() { # sync_clone <bare repository> <clone>
   git -C "$2" reset -q --hard origin/main
   git -C "$2" clean -qfd
 }
-view_sync() { local p; p="$(pdir "$1")"; sync_clone "$p/upstream.git" "$p/view"; }
+# A project without the shared repositories keeps its code in its chat agent's folder,
+# which the lab never looks into. What the lab reads of it (view, publish, the upgrade's
+# way back, a team's start) is the committed main branch, asked for inside the agent's
+# container as a git bundle and fetched into a clone that belongs to the lab user. Nothing
+# of the agent's (hooks, config, links) is run or followed on this side.
+work_sync() { # work_sync <name> <folder in the container> <clone>: fails, with the reason, when it can't be read
+  local name="$1" dir="$2" v="$3" c b; c="$(cname "$name" chat)"
+  if ! chat_running "$name"; then
+    echo "lab: $name keeps its code in its chat agent's folder, and that agent is not running: ./lab chat $name" >&2
+    return 1
+  fi
+  b="$(mktemp)"
+  if ! timeout 120 "$DOCKER" exec "$c" git -C "$dir" bundle create - main > "$b" 2>/dev/null || [ ! -s "$b" ]; then
+    rm -f "$b"
+    echo "lab: couldn't read the main branch of $dir from the chat agent of $name (no commit on main yet?)" >&2
+    return 1
+  fi
+  if [ ! -d "$v/.git" ]; then rm -rf "$v"; git init -q "$v"; fi
+  git -C "$v" config core.symlinks false   # agent-made symlinks stay plain files
+  if ! git -C "$v" -c core.hooksPath=/dev/null fetch -q --no-tags --force "$b" '+refs/heads/main:refs/remotes/origin/main' 2>/dev/null; then
+    rm -f "$b"
+    echo "lab: what the chat agent of $name gave for $dir is not a git bundle of its main branch" >&2
+    return 1
+  fi
+  rm -f "$b"
+  git -C "$v" checkout -q -f -B main origin/main
+  git -C "$v" clean -qfd
+}
+view_sync() {
+  local p; p="$(pdir "$1")"
+  if has_origins "$1"; then sync_clone "$p/upstream.git" "$p/view"; else work_sync "$1" /work/repo "$p/view" || exit 1; fi
+}
 # Where a worker team's bookkeeping is (board, locks, notes, prompts): in the project's
 # workspace, or, in a project from before workspaces, in the code itself.
-state_clone() { if has_ws "$1"; then echo "$(pdir "$1")/workspace"; else echo "$(pdir "$1")/view"; fi; }
+state_clone() { if has_ws "$1" || ! has_origins "$1"; then echo "$(pdir "$1")/workspace"; else echo "$(pdir "$1")/view"; fi; }
 state_sync() {
   local p; p="$(pdir "$1")"
-  if has_ws "$1"; then sync_clone "$p/workspace.git" "$p/workspace"; else view_sync "$1"; fi
+  if has_ws "$1"; then sync_clone "$p/workspace.git" "$p/workspace"
+  elif has_origins "$1"; then view_sync "$1"
+  else work_sync "$1" /work "$p/workspace" || exit 1; fi
 }
 
 # with_view <name> <commit msg> <fn> [args...]: run "fn <view dir> args..." on a fresh view,
@@ -343,10 +390,8 @@ clone_source() {
 # is a repository of its own inside it, at repo/, and is all that is ever published.
 #   projects/<name>/workspace.git   in containers: origin of /work (mounted as /outer)
 #   projects/<name>/upstream.git    in containers: origin of /work/repo (mounted as /upstream)
-seed_workspace() { # seed_workspace <name>
-  local name="$1" p seed r; p="$(pdir "$1")"
-  [ ! -e "$p/workspace.git" ] || return 0
-  seed="$(mktemp -d)"; r="$seed/ws"
+workspace_tree() { # workspace_tree <name> <new folder>: a workspace with its first commit
+  local name="$1" r="$2"
   git init -q "$r"
   git -C "$r" symbolic-ref HEAD refs/heads/main
   sed "s/{{PROJECT}}/$name/g" "$LAB_ROOT/templates/WORKSPACE.md" > "$r/CLAUDE.md"
@@ -359,6 +404,12 @@ seed_workspace() { # seed_workspace <name>
   ln -s ../.claude/agents "$r/.agent/agents"; ln -s ../.claude/skills "$r/.agent/skills"; ln -s ../.claude/scripts "$r/.agent/scripts"
   git -C "$r" add -A
   git -C "$r" "${HUMAN[@]}" commit -q -m "$(human_msg "workspace of $name")"
+}
+seed_workspace() { # seed_workspace <name>
+  local name="$1" p seed r; p="$(pdir "$1")"
+  [ ! -e "$p/workspace.git" ] || return 0
+  seed="$(mktemp -d)"; r="$seed/ws"
+  workspace_tree "$name" "$r"
   init_bare "$p/workspace.git.tmp"
   git -C "$r" push -q "$p/workspace.git.tmp" HEAD:refs/heads/main
   mv "$p/workspace.git.tmp" "$p/workspace.git"
@@ -428,6 +479,116 @@ create_project() {
   seed_workspace "$name"
 }
 
+# create_chat_project <name> <from, or empty>: a project for a chat agent alone. No shared
+# repositories: the agent's folder work/ is made here, once, with the workspace in it and
+# the code in work/repo (an unchanged copy of the source, or one empty commit). This is the
+# only time the lab runs git there: the folder is new and no agent has written to it yet.
+create_chat_project() {
+  local name="$1" from="$2" p; p="$(pdir "$1")"
+  mkdir -p "$p/logs" "$p/control"
+  create_work "$name" "$from" || { rm -rf "$p"; exit 1; }
+  { echo "AGENTS=0"; echo "ROLES="; echo "MODEL="; echo "BRANCH=main"; echo "CREATED=$(date +%s)"; } > "$p/project.env"
+  [ -z "$from" ] || record_source "$p" "$from"
+}
+create_work() { # create_work <name> <from, or empty>: only where there is no folder yet
+  local name="$1" from="$2" p w r u; p="$(pdir "$1")"; w="$p/work.new"; r="$w/repo"
+  [ -z "$(ls -A "$p/work" 2>/dev/null)" ] || return 0
+  rm -rf "$w"
+  workspace_tree "$name" "$w"
+  echo '/.trees/' >> "$w/.git/info/exclude"
+  if [ -n "$from" ]; then
+    clone_source "$from" "$r" || { rm -rf "$w"; return 1; }
+    [ "$(git -C "$r" symbolic-ref -q --short HEAD)" = main ] || git -C "$r" checkout -q -B main
+    # The address stays as the code's origin when the agent can use it from its container;
+    # a folder of this machine, or an address that carries a login, does not.
+    u="$(clean_source "$from")"
+    if [ "$u" != unknown ] && [[ "$u" == *://* || "$u" == git@*:* ]] && [[ "$u" != file://* ]]; then
+      git -C "$r" remote set-url origin "$u"
+    else
+      git -C "$r" remote remove origin
+    fi
+  else
+    git init -q "$r"
+    git -C "$r" symbolic-ref HEAD refs/heads/main
+    git -C "$r" "${HUMAN[@]}" commit -q --allow-empty -m "$(human_msg "new project $name")"
+  fi
+  rmdir "$p/work" 2>/dev/null || true
+  mv "$w" "$p/work"
+}
+
+# make_origins <name>: the two shared repositories, for a project that had none, at the
+# moment a worker team arrives. They start from what the chat agent has committed on main,
+# in the code and in its workspace.
+make_origins() {
+  local name="$1" p; p="$(pdir "$1")"
+  ! has_origins "$name" || return 0
+  work_sync "$name" /work/repo "$p/view" && work_sync "$name" /work "$p/workspace" \
+    || die "$name has no shared repositories yet, and a team starts from what its chat agent has committed: nothing was changed"
+  rm -rf "$p/upstream.git.tmp" "$p/workspace.git.tmp"
+  init_bare "$p/upstream.git.tmp"; init_bare "$p/workspace.git.tmp"
+  git -C "$p/view" -c core.hooksPath=/dev/null push -q "$p/upstream.git.tmp" refs/remotes/origin/main:refs/heads/main
+  git -C "$p/workspace" -c core.hooksPath=/dev/null push -q "$p/workspace.git.tmp" refs/remotes/origin/main:refs/heads/main
+  mv "$p/workspace.git.tmp" "$p/workspace.git"; mv "$p/upstream.git.tmp" "$p/upstream.git"
+  park_upstream_head "$p"
+  local at; at="$(git -C "$p/view" rev-parse --short origin/main)"
+  rm -rf "$p/view" "$p/workspace"   # cloned again from the repositories
+  say "$name now has the two shared repositories a team works on (projects/$name/upstream.git, the code, from the chat agent's main at $at; workspace.git, its workspace)"
+}
+origins_note() { # origins_note <name>: how the chat agent reaches repositories made after its container
+  local c; c="$(cname "$1" chat)"
+  [ -n "$("$DOCKER" inspect -f '{{.State.Status}}' "$c" 2>/dev/null || true)" ] || return 0
+  has_mount "$c" /upstream && has_mount "$c" /outer && return 0
+  say "the chat agent of $1 was started without these repositories and does not see them: ./lab chat-stop $1, then ./lab chat $1 (that closes its sessions, its work stays). Its new container adds them to its clones as remotes and tells it how to lead the team."
+}
+
+# origins <name> [--retire]: whether a project has the two shared repositories, and, for a
+# project whose chat agent works alone, setting them aside. Nothing is deleted: they move to
+# a folder of the project that nothing uses, after a check that the agent's own main holds
+# what their main holds.
+cmd_origins() {
+  local usage="usage: lab origins <name> [--retire]"
+  local name="${1:-}"; [ -n "$name" ] && [ $# -le 2 ] || die "$usage"
+  [ $# -eq 1 ] || [ "$2" = --retire ] || die "$usage"
+  need_project "$name"
+  local p c k dir sha d lost="" b; p="$(pdir "$name")"; c="$(cname "$name" chat)"
+  if ! has_origins "$name"; then
+    say "$name has no shared repositories: its code is its chat agent's, in projects/$name/work$(! has_key "$name" || echo ", which pushes it to $(key_repo "$name" write) itself"). ./lab team $name creates them when a worker team arrives."
+    return 0
+  fi
+  if [ $# -eq 1 ]; then
+    if has_workers "$name"; then
+      say "$name has the two shared repositories (upstream.git, workspace.git), and a worker team works on them"
+    else
+      say "$name has the two shared repositories (upstream.git, workspace.git) and no worker containers. If its chat agent works alone, ./lab origins $name --retire sets them aside: the lab then reads the project from the agent's folder, and ./lab team creates them again when a team arrives."
+    fi
+    return 0
+  fi
+  has_ws "$name" || die "$name is laid out as before workspaces (a team's files in its code): its repository is not set aside"
+  ! has_workers "$name" || die "$name has worker containers, which work on these repositories: ./lab stop $name first"
+  [ -d "$p/work/.git" ] && [ -d "$p/work/repo/.git" ] \
+    || die "the chat agent of $name has no folder with both repositories in projects/$name/work yet (./lab chat $name; a container from before gets it with ./lab chat-stop $name and ./lab chat $name): nothing was changed"
+  chat_running "$name" || die "the chat agent of $name must be running, to check that it holds what the repositories hold: ./lab chat $name"
+  view_sync "$name"; state_sync "$name"
+  for k in view workspace; do
+    if [ "$k" = view ]; then dir=/work/repo; else dir=/work; fi
+    sha="$(git -C "$p/$k" rev-parse origin/main)"
+    "$DOCKER" exec "$c" git -C "$dir" merge-base --is-ancestor "$sha" main 2>/dev/null \
+      || die "main of $( [ "$k" = view ] && echo upstream.git || echo workspace.git ) is at ${sha:0:12}, which the agent's main in $dir does not contain: ask it to merge that first (./lab ask $name \"...\"), then run this again. Nothing was changed"
+  done
+  while read -r b sha; do
+    case "$b" in main | HEAD | "") continue ;; esac
+    "$DOCKER" exec "$c" git -C /work/repo cat-file -e "$sha^{commit}" 2>/dev/null || lost="$lost $b"
+  done < <(git -C "$p/view" for-each-ref --format='%(refname:lstrip=3) %(objectname)' refs/remotes/origin)
+  d="$p/retired-$(date -u +%Y%m%d-%H%M%S)"
+  mkdir "$d" && mv "$p/upstream.git" "$p/workspace.git" "$d/" || die "couldn't move the repositories of $name aside"
+  rm -rf "$p/view" "$p/workspace"
+  set_env "$p" AGENTS 0; set_env "$p" ROLES ""; set_env "$p" BRANCH main
+  say "$name no longer has shared repositories: they are set aside in ${d#"$LAB_ROOT"/} (nothing uses that folder; delete it when you are sure)"
+  [ -z "$lost" ] || say "note: these branches of upstream.git are not in the agent's clone and exist only there now:$lost"
+  say "the lab now reads $name from its chat agent's folder (view, status, publish, upgrade), and ./lab team $name makes the repositories again from the agent's main"
+  say "the chat agent keeps its container, in which the old repositories stay reachable until it is recreated; its next one (./lab chat-stop $name, ./lab chat $name) tells it that the remotes /upstream and /outer are gone"
+}
+
 cmd_new() {
   [ $# -ge 1 ] || die "usage: lab new <name> --spec FILE [--agents N] [--roles r1,r2] [--model M] [--from GIT_URL] [--no-start]"
   local name="$1"; shift
@@ -455,12 +616,13 @@ cmd_team() {
   team_options "$@"
   [ -z "$from" ] || die "--from only applies to a new project (./lab new)"
   local p; p="$(pdir "$name")"
+  [ -z "$("$DOCKER" ps -q --filter "label=lab.project=$name" --filter "label=lab.auth")" ] \
+    || die "$name has a worker team running: ./lab stop $name first (its board is then kept aside in the workspace, under .planning/teams/)"
+  make_origins "$name"
   view_sync "$name"
   if ! has_ws "$name" && [ -e "$p/view/.lab" ]; then
     die "$name is laid out as before workspaces: its team's files are in its code (.lab/), and its team is the one ./lab start $name runs. A second team is not added to it."
   fi
-  [ -z "$("$DOCKER" ps -q --filter "label=lab.project=$name" --filter "label=lab.auth")" ] \
-    || die "$name has a worker team running: ./lab stop $name first (its board is then kept aside in the workspace, under .planning/teams/)"
   seed_workspace "$name"
   with_state "$name" "worker team for $name" apply_team "$spec" "$branch" >/dev/null
   # The team's branch starts where main is. One that exists is left as it is: bringing it
@@ -471,8 +633,9 @@ cmd_team() {
   set_env "$p" AGENTS "$agents"; set_env "$p" ROLES "$roles"; set_env "$p" MODEL "$model"; set_env "$p" BRANCH "$branch"
   say "$name has a worker team ($agents agents). Its code goes to the branch '$branch', its board and notes to the workspace; main is left to the chat agent and to you."
   if [ "$branch" != main ]; then
-    say "the chat agent of $name leads it: it sees the team's commits with 'git fetch' in /work/repo (origin/$branch) and merges them into main; it gives directions in /work (NOTES.md, tasks/)"
+    say "the chat agent of $name leads it: it sees the team's commits with 'git fetch' in /work/repo (the branch $branch of the remote that is /upstream) and merges them into main; it gives directions in /work (NOTES.md, tasks/)"
   fi
+  origins_note "$name"
   if [ "$start" = 1 ]; then cmd_start "$name"; fi
 }
 
@@ -486,11 +649,24 @@ cmd_import() {
   local branch="from-$other" v
   view_sync "$other"
   v="$(pdir "$other")/view"
+  if ! has_origins "$name"; then
+    # No shared repository to push to: the branch is handed to the agent's own clone, as a
+    # bundle that git fetches inside its container.
+    chat_running "$name" || die "$name keeps its code in its chat agent's folder, and that agent is not running: ./lab chat $name"
+    local b; b="$(mktemp)"
+    git -C "$v" bundle create -q "$b" main 2>/dev/null || { rm -f "$b"; die "couldn't pack main of $other"; }
+    "$DOCKER" exec -i "$(cname "$name" chat)" sh -c 'f="$(mktemp)" && cat > "$f" && git -C /work/repo fetch -q --no-tags "$f" "refs/heads/main:refs/heads/$1"; rc=$?; rm -f "$f"; exit $rc' lab-import "$branch" < "$b" 2>/dev/null \
+      || { rm -f "$b"; die "couldn't bring main of $other into $name as $branch (the branch exists there with commits $other no longer has, or is checked out?)"; }
+    rm -f "$b"
+    say "main of $other ($(git -C "$v" rev-parse --short origin/main), $(git -C "$v" rev-list --count origin/main) commits) is now the branch $branch in the clone of $name's chat agent (/work/repo)"
+    say "it merges what it takes into main (./lab ask $name \"...\")"
+    return 0
+  fi
   # Pushed from the other project's view, whose config and hooks belong to the lab user.
   git -C "$v" -c core.hooksPath=/dev/null push -q "$(pdir "$name")/upstream.git" "refs/remotes/origin/main:refs/heads/$branch" 2>/dev/null \
     || die "couldn't bring main of $other into $name as $branch (the branch exists there with commits $other no longer has?)"
   say "main of $other ($(git -C "$v" rev-parse --short origin/main), $(git -C "$v" rev-list --count origin/main) commits) is now the branch $branch of $name"
-  say "its chat agent sees it after 'git fetch' in its clone of the code, as origin/$branch, and merges what it takes into main (./lab ask $name \"...\")"
+  say "its chat agent sees it after 'git fetch' in its clone of the code, as the branch $branch of the remote that is /upstream, and merges what it takes into main (./lab ask $name \"...\")"
 }
 
 # start <name>: start the project's worker team. Like "stop", it leaves the chat agent alone:
@@ -505,6 +681,7 @@ cmd_start() {
   [ $# -eq 0 ] || [ "$1" = "--agents" ] || die "usage: lab start <name> [--agents N]"
   if [ "${1:-}" = "--agents" ]; then
     [[ "${2:-}" =~ ^[0-9]+$ ]] && [ "$2" -ge 1 ] && [ "$2" -le 32 ] || die "--agents must be 1 to 32"
+    has_origins "$name" || die "$name has no worker team to scale: one starts with ./lab team $name --spec FILE"
     AGENTS="$2"; set_env "$p" AGENTS "$AGENTS"
   fi
   "$DOCKER" image inspect "$LAB_IMAGE" >/dev/null 2>&1 || die "worker image not built yet: run ./lab build"
@@ -576,8 +753,10 @@ cmd_stop() {
     "$DOCKER" stop -t 60 "${ids[@]}" >/dev/null || true
     "$DOCKER" rm "${ids[@]}" >/dev/null || true
   fi
-  with_state "$name" "clear task locks after stop" apply_clear_locks
-  origin_rules "$(pdir "$name")"   # without a team, the repositories refuse nothing
+  if has_origins "$name"; then
+    with_state "$name" "clear task locks after stop" apply_clear_locks
+    origin_rules "$(pdir "$name")"   # without a team, the repositories refuse nothing
+  fi
   if [ "${#ids[@]}" -gt 0 ]; then say "stopped the worker agents of $name"; else say "$name has no worker containers: nothing to stop"; fi
   st="$("$DOCKER" inspect -f '{{.State.Status}}' "$(cname "$name" chat)" 2>/dev/null || true)"
   [ -z "$st" ] || say "its chat agent is left as it is ($st), with its sessions: ./lab chat-stop $name ends that one"
@@ -638,6 +817,7 @@ cmd_steer() {
   local name="${1:-}" msg="${2:-}"
   [ -n "$name" ] && [ -n "$msg" ] || die 'usage: lab steer <name> "message"'
   need_project "$name"
+  has_origins "$name" || die "$name has no worker team, and a chat agent does not watch NOTES.md: use ./lab ask $name \"...\""
   with_state "$name" "message for the agents" apply_message "$msg"
   say "message added to NOTES.md; worker agents see it at their next pull, at the latest in their next session"
   if grep -q '^AGENTS=0' "$(pdir "$name")/project.env" 2>/dev/null; then
@@ -1031,11 +1211,18 @@ cmd_publish() {
     local lic="$LAB_PUBLISH_LICENSE"
     [[ "$lic" = /* ]] || lic="$LAB_ROOT/$lic"
     [ -f "$lic" ] || die "LAB_PUBLISH_LICENSE points to a missing file: $lic"
-    with_view "$name" "add a license before publishing" apply_license "$lic" >/dev/null
+    if has_origins "$name"; then
+      with_view "$name" "add a license before publishing" apply_license "$lic" >/dev/null
+    else
+      # The code is the agent's alone: the lab commits nothing into it.
+      view_sync "$name"
+      compgen -G "$(pdir "$name")/view/LICEN[SC]E*" >/dev/null || compgen -G "$(pdir "$name")/view/COPYING*" >/dev/null \
+        || say "note: $name has no license file, and the lab adds none to a chat agent's code: ask the agent for one (./lab ask $name \"...\") if it should have it"
+    fi
   fi
 
-  # Push from the view, never from upstream.git: agents can write to that repo's config and
-  # hooks, and this push carries the token.
+  # Push from the view, never from upstream.git or the agent's folder: agents can write to
+  # their config and hooks, and this push carries the token.
   view_sync "$name"
   if [ -n "$LAB_GIT_COAUTHOR" ]; then
     local lacking
@@ -1101,10 +1288,11 @@ start_chat() { # start_chat <name> <model>
   (umask 077; mkdir -p "$KEYS/$name"); chmod 700 "$LAB_ROOT/secrets" "$KEYS" "$KEYS/$name" 2>/dev/null || true
   # A project from before workspaces gets one with its next chat container, unless a worker
   # team's files are in its code: such a project stays as it is.
-  if ! has_ws "$name"; then
+  if has_origins "$name" && ! has_ws "$name"; then
     view_sync "$name"
     [ -e "$p/view/.lab" ] || { seed_workspace "$name"; say "$name now has a workspace: its chat agent starts in /work, with the code in /work/repo"; }
   fi
+  has_origins "$name" || create_work "$name" "" || die "couldn't make the folder of $name's chat agent"
   upstream_mounts "$p"
   project_image "$name"
   # The hostname shows up in the name of the agent's environment in the Claude app
@@ -1147,10 +1335,10 @@ cmd_chat() {
   "$DOCKER" image inspect "$LAB_IMAGE" >/dev/null 2>&1 || die "worker image not built yet: run ./lab build"
   local p; p="$(pdir "$name")"
   if [ -n "$from" ] && [ -e "$p" ]; then die "project already exists: $name (--from only applies to a new one)"; fi
-  if [ ! -d "$p/upstream.git" ]; then
+  if ! is_project "$name"; then
     # With --from, an unchanged copy: its main branch can go back to where it came from as
     # it is (this is how the lab itself gets developed).
-    create_project "$name" "$from"
+    create_chat_project "$name" "$from"
     say "created $name (chat only)${from:+ from $from}"
   fi
   # One more session for an agent that exists keeps the model it was given.
@@ -1173,6 +1361,7 @@ cmd_chat() {
 cmd_view() {
   local name="${1:-}"; [ -n "$name" ] && [ $# -eq 1 ] || die "usage: lab view <name>"
   need_project "$name"
+  if ! has_origins "$name"; then view_work "$name"; return 0; fi
   view_sync "$name"
   say "files of $name as of $(git -C "$(pdir "$name")/view" log -1 --format='%h %s (%cr)'): read them under projects/$name/view/ (don't change them there)"
   if has_ws "$name"; then
@@ -1183,6 +1372,23 @@ cmd_view() {
       say "its worker team commits to the branch $b, $(git -C "$(pdir "$name")/view" rev-list --count "origin/main..origin/$b") commit(s) ahead of main; the view shows main"
     fi
   fi
+}
+
+# A project without shared repositories: the view is what its chat agent has committed on
+# main in its folder, read through its container. With the agent down, the last copy stays.
+view_work() {
+  local name="$1" p k dir what; p="$(pdir "$1")"
+  for k in view workspace; do
+    if [ "$k" = view ]; then dir=/work/repo; what="files of $name"; else dir=/work; what="its agent's workspace (its CLAUDE.md and plans)"; fi
+    if chat_running "$name" && work_sync "$name" "$dir" "$p/$k"; then
+      say "$what as of $(git -C "$p/$k" log -1 --format='%h %s (%cr)'), the main branch its chat agent has committed in $dir: read them under projects/$name/$k/ (don't change them there)"
+    elif [ -d "$p/$k/.git" ] && git -C "$p/$k" rev-parse -q --verify HEAD >/dev/null; then
+      say "$what could not be read from its chat agent now (./lab chat $name starts it): projects/$name/$k/ still holds the copy of $(git -C "$p/$k" log -1 --format='%h %s (%cr)')"
+    elif [ "$k" = view ]; then
+      die "$name keeps its code in its chat agent's folder, and nothing could be read from that agent: ./lab chat $name, then again"
+    fi
+  done
+  ! has_key "$name" || say "what is on GitHub ($(key_repo "$name" write)) is what the agent pushed there: commits it has not pushed are in the view only"
 }
 
 # ---- tools per project
@@ -1545,7 +1751,7 @@ upgrade_candidate() { # sets CAND to the version that could be installed, fetche
     return 0
   fi
   UPGRADE_SOURCE="$LAB_UPGRADE_PROJECT"
-  [ -d "$(pdir "$LAB_UPGRADE_PROJECT")/upstream.git" ] \
+  is_project "$LAB_UPGRADE_PROJECT" \
     || die "no project '$LAB_UPGRADE_PROJECT' to upgrade from. Create it with: ./lab chat $LAB_UPGRADE_PROJECT --from <the lab's git URL>"
   view_sync "$LAB_UPGRADE_PROJECT"
   # Fetched from the view, whose config and hooks belong to the lab user, not to agents.
@@ -1695,7 +1901,7 @@ cmd_upgrade() {
 cmd_list() {
   local d found=0
   for d in "$PROJECTS"/*/; do
-    [ -d "$d/upstream.git" ] || continue
+    is_project "$(basename "$d")" || continue
     basename "$d"; found=1
   done
   [ "$found" = 1 ] || echo "no projects yet"
@@ -1825,6 +2031,7 @@ case "$cmd" in
   publish) cmd_publish "$@" ;;
   key) cmd_key "$@" ;;
   source) cmd_source "$@" ;;
+  origins) cmd_origins "$@" ;;
   list) cmd_list ;;
   status) exec "${STAT[@]}" status "$@" ;;
   logs) exec "${STAT[@]}" logs "$@" ;;
