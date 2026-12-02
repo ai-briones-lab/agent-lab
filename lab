@@ -72,7 +72,8 @@ Projects
                                     its code goes to the branch "team", its board to the workspace
   lab import <name> <other>         bring the main branch of another project into this one, as the
                                     branch from-<other>, for its chat agent to merge
-  lab start <name> [--agents N]     start (or restart) the agents
+  lab start <name> [--agents N]     start (or restart) the worker agents; the chat agent is not
+                                    started by it (that is chat)
   lab scale <name> <N>              change the number of agents
   lab pause <name> | resume <name>  agents finish their current session, then wait
   lab stop <name>                   stop and remove the worker containers, clear task locks; the
@@ -482,6 +483,8 @@ cmd_import() {
   say "its chat agent sees it after 'git fetch' in its clone of the code, as origin/$branch, and merges what it takes into main (./lab ask $name \"...\")"
 }
 
+# start <name>: start the project's worker team. Like "stop", it leaves the chat agent alone:
+# only "chat" starts that one, and only "chat-stop" ends it.
 cmd_start() {
   local name="${1:-}"; [ -n "$name" ] || die "usage: lab start <name> [--agents N]"; shift
   need_project "$name"
@@ -489,6 +492,7 @@ cmd_start() {
   local AGENTS=1 ROLES="" MODEL="" CHAT_MODEL="" BRANCH=main
   # shellcheck source=/dev/null
   . "$p/project.env"
+  [ $# -eq 0 ] || [ "$1" = "--agents" ] || die "usage: lab start <name> [--agents N]"
   if [ "${1:-}" = "--agents" ]; then
     [[ "${2:-}" =~ ^[0-9]+$ ]] && [ "$2" -ge 1 ] && [ "$2" -le 32 ] || die "--agents must be 1 to 32"
     AGENTS="$2"; set_env "$p" AGENTS "$AGENTS"
@@ -534,7 +538,11 @@ cmd_start() {
       "$IMAGE" >/dev/null
     say "started agent $i ($role, on the $(auth_name "$mode"))"
   done
-  if [ -n "${CHAT_MODEL:-}" ]; then start_chat "$name" "$CHAT_MODEL"; fi
+  [ "$AGENTS" -gt 0 ] || say "$name has no worker team: nothing to start"
+  if [ -n "${CHAT_MODEL:-}" ]; then
+    st="$("$DOCKER" inspect -f '{{.State.Status}}' "$(cname "$name" chat)" 2>/dev/null || true)"
+    [ "$st" = running ] || say "its chat agent is not started by this (${st:-no container}): ./lab chat $name starts that one"
+  fi
 
   local n
   for n in $("$DOCKER" ps -a --filter "label=lab.project=$name" --format '{{.Label "lab.agent"}}'); do

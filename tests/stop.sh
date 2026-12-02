@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests what "./lab stop" and "./lab chat-stop" touch and say, and how "./lab status" tells a
+# Tests what "./lab stop", "./lab start" and "./lab chat-stop" touch and say, and how "./lab status" tells a
 # stopped chat container from none, with a stub docker that keeps its containers as files.
 # Run: tests/stop.sh
 set -euo pipefail
@@ -125,4 +125,28 @@ out="$(lab stop demo 2>&1)" || fail "lab stop failed in a project without contai
 [ "$(cat "$P/work/draft.md")" = draft ] || fail "the chat agent's folder did not stay"
 ok "chat-stop says which of the three it found: running, stopped, or no container"
 
-echo "PASS $passed/4"
+# start: the worker team comes up, the chat agent is not started (the mirror of stop).
+: > "$CALLS"
+out="$(lab start demo 2>&1)" || fail "lab start failed in a project with only a chat agent: $out"
+[[ "$out" == *"demo has no worker team: nothing to start"* ]] || fail "lab start without a team does not say that there is nothing to start: $out"
+[[ "$out" == *"chat agent is not started by this (no container): ./lab chat demo starts that one"* ]] || fail "lab start does not say that the chat agent stays down, and what starts it: $out"
+! grep -q '^run \|^start ' "$CALLS" && [ -z "$(ls "$C")" ] || fail "lab start created a container in a project without a team: $(cat "$CALLS")"
+echo "chat exited " > "$C/lab-demo-chat"
+mkdir -p "$T/lab/secrets"; (umask 077; echo "ANTHROPIC_API_KEY=test-key" > "$T/lab/secrets/worker.env")
+: > "$CALLS"
+out="$(lab start demo --agents 2 2>&1)" || fail "lab start --agents 2 failed: $out"
+[ "$(cat "$C/lab-demo-1" 2>/dev/null)" = "1 running api" ] && [ "$(cat "$C/lab-demo-2" 2>/dev/null)" = "2 running api" ] || fail "lab start did not start the two workers: $(ls "$C") $out"
+[ "$(cat "$C/lab-demo-chat")" = "chat exited " ] || fail "lab start started the stopped chat container: $(cat "$C/lab-demo-chat")"
+! grep '^run \|^start \|^restart ' "$CALLS" | grep -q 'lab-demo-chat' || fail "lab start named the chat container in a command that starts it: $(cat "$CALLS")"
+[[ "$out" == *"started agent 2"* && "$out" == *"chat agent is not started by this (exited): ./lab chat demo starts that one"* ]] || fail "lab start with a stopped chat container: $out"
+lab chat demo >/dev/null 2>&1 || fail "lab chat failed on a stopped chat container"
+[ "$(cat "$C/lab-demo-chat")" = "chat running " ] || fail "lab chat did not start the stopped chat container"
+: > "$CALLS"
+out="$(lab start demo 2>&1)" || fail "lab start failed beside a running chat agent: $out"
+[[ "$out" != *"chat agent"* ]] || fail "lab start speaks of a chat agent that is running: $out"
+! grep -q 'lab-demo-chat' <(grep '^run \|^start \|^stop \|^rm ' "$CALLS") || fail "lab start touched the running chat container: $(cat "$CALLS")"
+if out="$(lab start demo --chat-model opus 2>&1)"; then fail "lab start took an option it does not have: $out"; fi
+[[ "$out" == *"usage: lab start <name> [--agents N]"* ]] || fail "lab start with an unknown option: $out"
+ok "start brings up the worker team only: the chat agent is started by chat and by nothing else"
+
+echo "PASS $passed/5"
