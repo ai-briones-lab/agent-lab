@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, urlparse
 
 import labstat
-from labstat import BIG_CONTEXT, ago, chat_text, plural, progress_text, session_text, short, tokens
+from labstat import BIG_CONTEXT, ago, chat_text, code_repo, plural, progress_text, repo_text, session_text, short, tokens
 
 DAY = 86400
 STALL_SECONDS = 3 * 3600   # agents running, but no commit for this long
@@ -581,7 +581,7 @@ def html_outside(p, now):
             f"<p class='mute small'>This project lives outside the lab. The lab shows what its status file says and can do nothing to it.</p>"
             f"</section></div><div class=stack>"
             + (f"<section class=card><h3>Subagents</h3><div class=agents>{subagents_html(st)}</div></section>" if st["agents"] else "")
-            + commits_card(p, now) + "</div></div>")
+            + repos_card(st, now) + commits_card(p, now) + "</div></div>")
     crumbs = f"<a href='/'><span class=logo></span>Agent Lab</a><span class=sep>/</span>{name}"
     return page(f"{p['name']} · Agent Lab", crumbs, body, 20)
 
@@ -813,6 +813,16 @@ def commits_card(p, now):
     return f"<section class=card><h3>Latest commits</h3>{rows}</section>"
 
 
+def repos_card(st, now):
+    """A project with more than one repository: where each stands, from its status file."""
+    if not st or not st["repos"]:
+        return ""
+    rows = "".join(f"<div class=commit><code>{e(path)}</code><span>{e(repo_text(r, now))}</span>"
+                   f"<span class=meta>{e(short(r['commits'][0]['subject'], 90)) if r['commits'] else 'no commits'}</span></div>"
+                   for path, r in [("repo", code_repo(st))] + [("repos/" + r["name"], r) for r in st["repos"]])
+    return f"<section class=card><h3>Repositories</h3>{rows}</section>"
+
+
 def messages_card(p):
     msgs = p.get("messages") or []
     if not msgs:
@@ -842,7 +852,7 @@ def html_project(p, now):
             f"<pre>{e(p['notes_tail'])}</pre></details></section>" if p["notes_tail"] else "")
     body = (alerts_card(notes) + "<div class='grid cols'><div class=stack>" + hero(p, now) + burnup(p, now)
             + timeline(p, now) + tasks_card(p) + "</div><div class=stack>" + agents_card(p, now) + resources_card(p) + messages_card(p)
-            + commits_card(p, now) + tail + "</div></div>")
+            + repos_card((p["chat"] or {}).get("status"), now) + commits_card(p, now) + tail + "</div></div>")
     crumbs = f"<a href='/'><span class=logo></span>Agent Lab</a><span class=sep>/</span>{name}"
     return page(f"{p['name']} · Agent Lab", crumbs, body, 20, notes)
 

@@ -203,13 +203,16 @@ The dashboard and `./lab status` only observe. Of a chat agent's folder they see
  "headline": "Deck export works, cleaning up tags",
  "sessions": 2,
  "commits": [{"sha": "4e9e667", "time": 1796216463, "author": "someone", "subject": "Export decks"}],
- "branch": "main", "commit_count": 100, "unpushed": 0,
- "agents": [{"role": "tester", "task": "Run the export suite"}]}
+ "branch": "main", "commit_count": 100, "unpushed": 0, "dirty": 2,
+ "agents": [{"role": "tester", "task": "Run the export suite"}],
+ "repos": [{"name": "api", "branch": "main", "commit_count": 40, "unpushed": 1, "dirty": 0,
+            "commits": [{"sha": "9a1c2f0", "time": 1796216000, "author": "someone", "subject": "Read the shared database"}]}]}
 ```
 
 - `format` is `1`, `name` the project's name (lowercase letters, digits and dashes, as the file is named), `written` the time the file was made, in seconds since 1970.
 - `headline` is one line for a person; `sessions` the number of sessions open; `commits` the last ones, newest first, at most ten.
-- `branch`, `commit_count`, `unpushed` and `agents` are optional. `agents` lists the subagents at work right now, each with a `role` and a short `task`.
+- `branch`, `commit_count`, `unpushed`, `dirty` and `agents` are optional. `dirty` is the number of files changed and not committed. `agents` lists the subagents at work right now, each with a `role` and a short `task`.
+- `repos` is optional: the project's further repositories (see "Several repositories in one project"), at most twenty, each with a `name` (letters, digits, dots, dashes and underscores) and the same `branch`, `commit_count`, `unpushed`, `dirty` and `commits` as the code's. A project that has any is shown with one line per repository, the code's first.
 - A file older than five minutes (`LAB_STATUS_STALE`, in seconds, in the dashboard's environment) is shown as stale, with its age and what it last said: that is not an error. A file that is not valid, larger than 256 kB or a link is ignored, and every field is checked and shown as text.
 - A file named like a project of the lab is ignored: the lab's own projects are not replaced from outside.
 
@@ -228,6 +231,18 @@ For a chat agent the file is `projects/<name>/logs/chat/status.json`. Its headli
 - What the key can do is decided by GitHub: each reaches its one repository, and nothing else of the organization or of your own account.
 - `./lab publish` refuses a project that has a key. Worker containers get no key: a team's code reaches GitHub when the chat agent merges and pushes it.
 - Inside containers, `ssh` runs as your uid. The worker image knows the user with uid 1000 only, and `ssh` refuses to run for a user it cannot name: if your lab user has another uid, add a line for it to `/etc/passwd` in `worker/Dockerfile` and rebuild.
+
+### Several repositories in one project
+
+Some projects are more than one repository: two services and a library, say, each with its own history and its own repository on GitHub, developed together against the same databases. They stay one project in the lab, with one chat agent, one workspace and one folder, so that everything they share is in one place.
+
+- `./lab repo <name> add OWNER/REPO` gives the project a further repository. It is `./lab key <name> --write OWNER/REPO` under another name: a deploy key of its own, added on GitHub by hand or with `--add` (which also creates the repository, private, when it does not exist; `--public` as for `./lab key`). Two repositories of one project need two names, whoever owns them.
+- The agent keeps the code in `/work/repo`, as before, and each further repository in `/work/repos/<REPO>`, named as on GitHub. It is told so, with the address and the key of each, within a minute.
+- Data that the repositories share, such as SQLite databases, lives in `/work/data`: outside every repository, at one path for all of them, in the project's permanent folder. It is in no git and leaves the server only if the agent gives it a repository of its own or commits a dump: the lab does not back it up.
+- `./lab repo <name>` lists the repositories a project has a key for. `./lab status <name>` and the project's page on the dashboard show where each stands, from the agent's status file: branch, number of commits, the last one, commits not pushed and files not committed. The agent's line names the repositories with commits that are not pushed.
+- `./lab repo <name> rm OWNER/REPO` takes the key away again. The agent's folder stays, and so do the repository and the key on GitHub, which you delete there.
+- A workspace made by an earlier version ignores only `/repo/`: its agent is told to add `/repos/` and `/data/` to the workspace's `.gitignore`.
+- Not built: a worker team works on the code's repository only, and `./lab view` shows the control room that one and the workspace.
 
 ### Publishing a project to GitHub
 

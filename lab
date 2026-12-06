@@ -99,6 +99,13 @@ Projects
   lab key <name> --add [--public]   put the project's keys on GitHub with the lab's token instead of
                                     by hand, and create the repository it pushes to when it does
                                     not exist (private unless --public); the same for a --write repository
+  lab repo <name>                   the repositories of a project: its code and any further ones
+  lab repo <name> add OWNER/REPO [--add [--public]]
+                                    a further repository in the same project, with a key of its own
+                                    (as lab key --write): the agent keeps it in /work/repos/REPO,
+                                    beside the code and the data they share (/work/data), and
+                                    lab status shows where each stands
+  lab repo <name> rm OWNER/REPO     take that key away again (the agent's folder and GitHub stay)
   lab publish <name> [--public]     push the project to GitHub (private unless --public), see lab.conf;
                                     for a project without a deploy key
                                     --create: for a copy of another repository, make the new one
@@ -397,7 +404,7 @@ workspace_tree() { # workspace_tree <name> <new folder>: a workspace with its fi
   git init -q "$r"
   git -C "$r" symbolic-ref HEAD refs/heads/main
   sed "s/{{PROJECT}}/$name/g" "$LAB_ROOT/templates/WORKSPACE.md" > "$r/CLAUDE.md"
-  echo '/repo/' > "$r/.gitignore"
+  printf '/repo/\n/repos/\n/data/\n' > "$r/.gitignore"   # the code, further repositories ("lab repo"), the data they share
   mkdir -p "$r/.claude/agents" "$r/.claude/skills" "$r/.claude/scripts" "$r/.agent" "$r/.planning/plans" "$r/.planning/decisions"
   touch "$r/.claude/agents/.gitkeep" "$r/.claude/skills/.gitkeep" "$r/.claude/scripts/.gitkeep" \
     "$r/.planning/plans/.gitkeep" "$r/.planning/decisions/.gitkeep"
@@ -1158,6 +1165,57 @@ cmd_key() {
     say "the chat agent of $name gets the key with its next container: ./lab chat $name (after ./lab chat-stop $name if it is running; that closes its sessions, its work stays)"
   fi
   [ "$(id -u)" = 1000 ] || say "note: you are uid $(id -u), and the worker image only knows the user with uid 1000: ssh inside a container may refuse to run for a user it cannot name. If the agent reports that, see README (Deploy keys)."
+}
+
+# ---- several repositories in one project
+#
+# A project's code is one repository (/work/repo, the "write" key). Further repositories of
+# the same project (a second service, a library, data with a history) are its "push" keys,
+# and the agent keeps each in /work/repos/<REPO>, named as on GitHub. They live in one
+# folder, with one agent and one workspace, so that they share what lies beside them: the
+# databases in /work/data. The lab keeps no list beyond the keys: the status file the
+# container writes tells which repositories are there and where each stands.
+cmd_repo() {
+  local usage="usage: lab repo <name> | lab repo <name> add OWNER/REPO [--add [--public]] | lab repo <name> rm OWNER/REPO"
+  local name="${1:-}"; [ -n "$name" ] || die "$usage"; shift
+  need_project "$name"
+  local d="$KEYS/$name" act="${1:-list}" repo="" r code a f; [ $# -eq 0 ] || shift
+  repo_named() {
+    repo="${1:-}"; [ -n "$repo" ] || die "$usage"
+    [[ "$repo" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] && [[ "$repo" != *.git ]] && [[ "$repo" != */. ]] && [[ "$repo" != */.. ]] \
+      || die "a repository is named OWNER/REPO, without address and without .git: '$repo'"
+  }
+  case "$act" in
+    list)
+      [ $# -eq 0 ] || die "$usage"
+      code="$(key_repo "$name" write)"
+      echo "$name"
+      echo "  repo  ${code:-not on GitHub by a key of its own (./lab key $name)}  (the code)"
+      r="$(awk '$1 == "push" { print $2 }' "$d/repos" 2>/dev/null || true)"
+      for a in $r; do echo "  repos/${a#*/}  $a"; done
+      [ -n "$r" ] || say "$name has one repository, its code. A further one: ./lab repo $name add OWNER/REPO"
+      say "where each stands (branch, commits, what is not pushed or not committed): ./lab status $name"
+      ;;
+    add)
+      repo_named "${1:-}"; shift
+      for a in "$@"; do [ "$a" = --add ] || [ "$a" = --public ] || die "$usage"; done
+      for r in $(awk '$1 == "push" { print $2 }' "$d/repos" 2>/dev/null || true); do
+        [ "$r" = "$repo" ] || [ "${r#*/}" != "${repo#*/}" ] || die "$name already keeps $r in /work/repos/${r#*/}, and $repo would take the same folder: two repositories of one project need two names"
+      done
+      cmd_key "$name" --write "$repo" "$@"
+      say "$repo is a repository of $name: its agent keeps it in /work/repos/${repo#*/}, beside the code (/work/repo) and the data they share (/work/data). ./lab status $name shows it once the agent has cloned it there: tell the agent what it is for (./lab ask $name \"...\")"
+      ;;
+    rm)
+      repo_named "${1:-}"; [ $# -eq 1 ] || die "$usage"
+      grep -qxF "push $repo" "$d/repos" 2>/dev/null || die "$name has no further repository $repo (./lab repo $name lists them; the code's own repository stays with the project)"
+      f="${repo%%/*}.${repo#*/}"
+      { grep -vxF "push $repo" "$d/repos" || true; } > "$d/repos.tmp" && mv -f "$d/repos.tmp" "$d/repos"
+      rm -f "$d/$f" "$d/pub/$f"
+      say "$name no longer has a key for $repo: its agent cannot fetch from it or push to it any more"
+      say "nothing else is touched: the agent's folder /work/repos/${repo#*/} stays as it is, and so does the repository on GitHub, with the key on it (delete that one at https://$(github_host)/$repo/settings/keys)"
+      ;;
+    *) die "$usage" ;;
+  esac
 }
 
 # ---- publishing to GitHub
@@ -2044,6 +2102,7 @@ case "$cmd" in
   rm) cmd_rm "$@" ;;
   publish) cmd_publish "$@" ;;
   key) cmd_key "$@" ;;
+  repo) cmd_repo "$@" ;;
   source) cmd_source "$@" ;;
   origins) cmd_origins "$@" ;;
   list) cmd_list ;;

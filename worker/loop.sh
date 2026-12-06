@@ -431,24 +431,35 @@ if [ "${MODE:-}" = chat ]; then
   # "Status files"). Subagents are those of the sessions here whose transcript moved in the
   # last ten minutes and is not marked finished; the headline is the agent's own line.
   write_status() {
-    local out="$LOGS/status.json" commits agents headline="" sessions count branch ahead f m
-    commits="$(git -C "$WORK" log -n 10 --format='%h%x09%ct%x09%an%x09%s' 2>/dev/null \
-      | jq -R -s -c '[split("\n")[] | select(length > 0) | split("\t") | select(length >= 4) | {sha: .[0], time: (.[1] | tonumber), author: .[2], subject: (.[3:] | join(" "))}]' 2>/dev/null)"
-    count="$(git -C "$WORK" rev-list --count HEAD 2>/dev/null)"
-    branch="$(git -C "$WORK" symbolic-ref -q --short HEAD 2>/dev/null)"
-    ahead="$(git -C "$WORK" rev-list --count '@{upstream}..HEAD' 2>/dev/null)"
+    local out="$LOGS/status.json" commits agents headline="" sessions count branch ahead dirty repos d f m
+    # One repository, as the file tells it: status_repo <folder> <how many commits>
+    status_repo() {
+      git -C "$1" log -n "$2" --format='%h%x09%ct%x09%an%x09%s' 2>/dev/null \
+        | jq -R -s -c --arg branch "$(git -C "$1" symbolic-ref -q --short HEAD 2>/dev/null)" \
+            --arg count "$(git -C "$1" rev-list --count HEAD 2>/dev/null)" \
+            --arg ahead "$(git -C "$1" rev-list --count '@{upstream}..HEAD' 2>/dev/null)" \
+            --arg dirty "$(git -C "$1" status --porcelain 2>/dev/null | wc -l | tr -dc 0-9)" \
+            '{branch: $branch, commit_count: ($count | tonumber? // null), unpushed: ($ahead | tonumber? // null), dirty: ($dirty | tonumber? // null),
+              commits: [split("\n")[] | select(length > 0) | split("\t") | select(length >= 4) | {sha: .[0], time: (.[1] | tonumber), author: .[2], subject: (.[3:] | join(" "))}]}' 2>/dev/null
+    }
+    commits="$(status_repo "$WORK" 10)"; [ -n "$commits" ] || commits='{}'
+    # The project's further repositories, each a folder of /work/repos ("lab repo").
+    repos="$(for d in "$ROOT"/repos/*/; do
+        [ "$ROOT" != "$WORK" ] && [ -e "$d.git" ] || continue
+        d="${d%/}"; status_repo "$d" 3 | jq -c --arg name "${d##*/}" '{name: $name} + .' 2>/dev/null
+      done | jq -s -c '.[:20]' 2>/dev/null)"
     agents="$(find "$HOME/.claude/projects" -path '*/subagents/agent-*.jsonl' -mmin -10 2>/dev/null | while read -r f; do
         m="${f%.jsonl}.meta.json"; [ -f "$m" ] || continue
         jq -c 'select(.finished != true) | {role: (.agentType // "agent" | tostring), task: (.description // "" | tostring)}' "$m" 2>/dev/null
       done | jq -s -c '.[:30]' 2>/dev/null)"
     [ ! -f "$ROOT/.planning/HEADLINE.md" ] || headline="$(grep -m 1 '[^[:space:]]' "$ROOT/.planning/HEADLINE.md" 2>/dev/null | sed 's/^#* *//' | cut -c1-200)"
     sessions="$(tail -c 16384 "$LOGS/remote-control.log" 2>/dev/null | grep -o 'Capacity: [0-9]*/' | tail -n 1 | tr -dc 0-9)"
-    jq -n -c --arg name "$PROJECT" --arg headline "$headline" --arg branch "$branch" \
-      --argjson written "$(date +%s)" --argjson commits "${commits:-[]}" --argjson agents "${agents:-[]}" \
-      --arg sessions "$sessions" --arg count "$count" --arg ahead "$ahead" \
+    jq -n -c --arg name "$PROJECT" --arg headline "$headline" \
+      --argjson written "$(date +%s)" --argjson code "$commits" --argjson agents "${agents:-[]}" \
+      --argjson repos "${repos:-[]}" --arg sessions "$sessions" \
       '{format: 1, name: $name, written: $written, headline: $headline, sessions: ($sessions | tonumber? // null),
-        branch: $branch, commit_count: ($count | tonumber? // null), unpushed: ($ahead | tonumber? // null),
-        commits: $commits, agents: $agents}' > "$out.tmp.$$" 2>/dev/null && mv -f "$out.tmp.$$" "$out" || rm -f "$out.tmp.$$"
+        branch: ($code.branch // ""), commit_count: $code.commit_count, unpushed: $code.unpushed, dirty: $code.dirty,
+        commits: ($code.commits // []), agents: $agents, repos: $repos}' > "$out.tmp.$$" 2>/dev/null && mv -f "$out.tmp.$$" "$out" || rm -f "$out.tmp.$$"
   }
   write_status 2>>"$LOGS/loop.err"
   # A chat agent has no session header: what it must know about its surroundings (what
@@ -482,6 +493,12 @@ $( [ "$ws" = 0 ] || cat <<WS
 - \`/work/repo\` is the **code**, a separate repository inside it: the only thing that is published or upgraded from. $( if [ "$og" = 1 ]; then echo "Its remote \`$ru\` is \`/upstream\`, \`projects/$PROJECT/upstream.git\`."; elif [ -n "$wr" ]; then echo "Its remote is the project's repository on GitHub (see **GitHub** below); the lab keeps no copy of it."; else echo "The lab keeps no repository for it: it is in this folder, and on GitHub once it is published (see **GitHub** below)."; fi ) No agent file goes there (plans, notes, prompts, task lists, locks): whatever is in it gets published with it.
 - The git status shown at the start of a session is the workspace's. For the code: \`git -C /work/repo status\`. Each repository has its own commits and its own push; what is said under Git below holds for both.
 
+### More repositories in this project, and the data they share
+- A project can hold more than one code repository: a second service, a library, anything with a GitHub repository of its own that is developed together with the rest. \`/work/repo\` stays the first; each further one is a clone of its own in \`/work/repos/<REPO>\`, named as on GitHub. $( pu="$(key_repos push)"; if [ -n "$pu" ]; then echo "This project has a key for: $(for r in $pu; do printf '`%s` (in `/work/repos/%s`), ' "$r" "${r#*/}"; done | sed 's/, $//'). See **GitHub** below for the addresses."; else echo "This project has none yet."; fi ) For a new one, ask the human to tell the control room: \`./lab repo $PROJECT add OWNER/REPO --add\` makes its key and, if needed, the repository on GitHub; a minute later this block names it.
+- Databases and other data that several repositories use and improve (SQLite files, datasets) go in \`/work/data\`: outside every repository, so that all of them read and write the same files at one path. Have the code take that path from a setting or an environment variable, never from a copy inside a repository. It is in the permanent folder but in no git: what must have a history or a copy elsewhere gets a repository of its own (\`git init\` in a folder of it, and a key as above) or a dump committed where it belongs. Copy a SQLite file that something may be writing with SQLite's own backup, not with \`cp\`, and remember that subagents working at the same time write to the same files.
+- The workspace must not track either folder: \`/work/.gitignore\` needs the lines \`/repos/\` and \`/data/\` beside \`/repo/\`. Add them, and commit that, if they are missing.
+- What is said under **Git** and **Other sessions in this clone** holds for each repository: its own commits and push, the lab's commit hook (a clone gets it by itself), no branch switching under other sessions, and a tree of its own for a subagent (\`git -C /work/repos/<REPO> worktree add /work/.trees/<REPO>-<branch> -b <branch>\`). Keep in \`/work/CLAUDE.md\` what each repository is for and how they depend on each other: the lab knows their names, not their purpose.
+
 ### You lead the work
 - The work of this project is yours to organize. For separate roles (a builder, a tester, a reviewer, someone to search or to read), start subagents of your own with the Agent tool, as many as the job needs; definitions you want to keep go in \`.agent/agents/\`. They run in this container and share your folders: give each one that writes code a tree of its own (see **Other sessions in this clone**), and merge what it made yourself.
 - A worker team is the other way, and optional: containers that work unattended through many sessions, on the workers' credential. Propose one to the human for a long job with a checkable end; otherwise do without.
@@ -501,7 +518,7 @@ WS
 )
 
 ### What the lab shows of you
-- The lab does not look into \`/work\`. Every minute its loop in this container writes \`/logs/status.json\` from the outside of your work, and \`./lab status\` and the dashboard show that: the last commits of the branch checked out in \`/work/repo\` and how many are not pushed, the sessions open, and the subagents at work with their role. Nothing to do for it.$( [ "$og" = 1 ] || echo " When the control room wants to read your files (\`./lab view\`), it asks git in this container for the \`main\` you have committed, in \`/work/repo\` and in \`/work\`: what is not committed on \`main\` it never sees." )
+- The lab does not look into \`/work\`. Every minute its loop in this container writes \`/logs/status.json\` from the outside of your work, and \`./lab status\` and the dashboard show that: the last commits of the branch checked out in \`/work/repo\` and how many are not pushed, the same for each repository in \`/work/repos\` with the number of files not committed, the sessions open, and the subagents at work with their role. Nothing to do for it.$( [ "$og" = 1 ] || echo " When the control room wants to read your files (\`./lab view\`), it asks git in this container for the \`main\` you have committed, in \`/work/repo\` and in \`/work\`: what is not committed on \`main\` it never sees." )
 - One line is yours: the first line of $( [ "$ws" = 1 ] && echo "\`/work/.planning/HEADLINE.md\`" || echo "\`/work/repo/.planning/HEADLINE.md\`" ) is shown as the project's headline. Keep it to what the human should know at a glance (what is being worked on, what waits for them), and change it when that changes.
 
 ### What lasts and what does not
@@ -544,7 +561,7 @@ fi )
 - The human can give this project a deploy key instead (\`./lab key $PROJECT\` on the server, then one step on GitHub, or \`./lab key $PROJECT --add\`, with which the lab does that step): from then on you push to its GitHub repository yourself, and this block says how.
 NOKEY
 fi
-[ -z "$pu" ] || for r in $pu; do echo "- A deploy key of its own, with write access, for a second repository: \`git@${GH_HOST:-github.com}:$r.git\`. It is not the code's and is no remote of \`/work/repo\` unless you make it one: clone it, or run \`git init\` and \`git remote add origin git@${GH_HOST:-github.com}:$r.git\` in the folder whose content it holds (for a folder inside \`/work/repo\` that the code ignores, that folder is a repository of its own, with its own commits and its own push). Write the address exactly so, with \`.git\`: git then goes through the ssh host \`lab-key-${r%%/*}--${r#*/}\`, which carries that repository's key and no other, and shows the address as \`git@lab-key-${r%%/*}--${r#*/}:$r.git\`. Each key reaches its one repository: the code's key cannot push here, nor this one there. \`Permission denied\` or \`Repository not found\` means the key is not on GitHub yet, or without write access: ask the human for \`./lab key $PROJECT --add\`."; done
+[ -z "$pu" ] || for r in $pu; do echo "- A deploy key of its own, with write access, for a second repository: \`git@${GH_HOST:-github.com}:$r.git\`. It is not the code's and is no remote of \`/work/repo\` unless you make it one: clone it to \`/work/repos/${r#*/}\`, where the lab's status shows it (or, if it is empty, \`git init\` there and \`git remote add origin git@${GH_HOST:-github.com}:$r.git\`). When it holds the content of a folder that lies elsewhere (one inside \`/work/repo\` that the code ignores, or \`/work/data\`), that folder is the repository instead, with its own commits and its own push. Write the address exactly so, with \`.git\`: git then goes through the ssh host \`lab-key-${r%%/*}--${r#*/}\`, which carries that repository's key and no other, and shows the address as \`git@lab-key-${r%%/*}--${r#*/}:$r.git\`. Each key reaches its one repository: the code's key cannot push here, nor this one there. \`Permission denied\` or \`Repository not found\` means the key is not on GitHub yet, or without write access: ask the human for \`./lab key $PROJECT --add\`."; done
 [ -z "$rd" ] || echo "- Read-only deploy keys: $rd. Fetch or clone from these addresses, written exactly so; a push there is refused." )
 - Nothing brings commits from GitHub into your clone by itself. To take newer commits from a repository you can read, fetch its address, merge and push.
 - The keys work for git over ssh and nothing else: this container has no GitHub token and no \`gh\`, so no pull requests, issues, releases or Actions. Public pages and repositories can be read without a key. Never ask for a token in the chat. What needs an account on GitHub, the human does there.

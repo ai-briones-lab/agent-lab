@@ -14,6 +14,7 @@
       "Bash(./lab publish *--public*)",
       "Bash(./lab publish *--create*)",
       "Bash(./lab key *--add*)",
+      "Bash(./lab repo *--add*)",
       "Bash(./lab origins *--retire*)",
       "Bash(./lab chat-stop *--force*)",
       "Bash(./lab upgrade --*)",

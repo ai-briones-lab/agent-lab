@@ -20,6 +20,7 @@ LAB_ROOT = Path(os.environ.get("LAB_ROOT") or Path(__file__).resolve().parent)
 PROJECTS = LAB_ROOT / "projects"
 DOCKER = os.environ.get("LAB_DOCKER", "docker")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")   # a folder of /work/repos, named as its GitHub repository
 REF = "refs/heads/main"  # the shared repo's HEAD is parked on an unused branch (see ./lab)
 STALE_SECONDS = 20 * 60  # running, but no log output for this long
 BIG_CONTEXT = 120_000    # tokens: a session this large pays several times more per step than a fresh one
@@ -471,13 +472,22 @@ def read_status(path, now):
     def text(v, n):
         return short(v, n) if isinstance(v, str) else ""
 
-    written = num(raw.get("written")) or int(mtime)
-    commits = []
-    for c in raw.get("commits") if isinstance(raw.get("commits"), list) else []:
-        if isinstance(c, dict) and num(c.get("time")) is not None and re.fullmatch(r"[0-9a-f]{4,40}", str(c.get("sha"))):
-            commits.append({"sha": c["sha"][:12], "time": c["time"], "author": text(c.get("author"), 60),
+    def commit_list(v):
+        out = []
+        for c in v if isinstance(v, list) else []:
+            if isinstance(c, dict) and num(c.get("time")) is not None and re.fullmatch(r"[0-9a-f]{4,40}", str(c.get("sha"))):
+                out.append({"sha": c["sha"][:12], "time": c["time"], "author": text(c.get("author"), 60),
                             "subject": text(c.get("subject"), 200)})
-    commits = sorted(commits, key=lambda c: -c["time"])[:10]
+        return sorted(out, key=lambda c: -c["time"])[:10]
+
+    written = num(raw.get("written")) or int(mtime)
+    commits = commit_list(raw.get("commits"))
+    # The project's further repositories ("lab repo"): each told like the code's, by its folder's name.
+    repos = []
+    for r in (raw.get("repos") if isinstance(raw.get("repos"), list) else [])[:20]:
+        if isinstance(r, dict) and isinstance(r.get("name"), str) and REPO_RE.match(r["name"]):
+            repos.append({"name": r["name"], "branch": text(r.get("branch"), 60), "commit_count": num(r.get("commit_count")),
+                          "unpushed": num(r.get("unpushed")), "dirty": num(r.get("dirty")), "commits": commit_list(r.get("commits"))})
     agents = [{"role": text(a.get("role"), 40) or "agent", "task": text(a.get("task"), 100)}
               for a in (raw.get("agents") if isinstance(raw.get("agents"), list) else [])[:30] if isinstance(a, dict)]
     name = raw.get("name") if isinstance(raw.get("name"), str) and NAME_RE.match(raw["name"]) else ""
@@ -485,7 +495,40 @@ def read_status(path, now):
     return {"name": name, "written": written, "age": age, "stale": age > STATUS_STALE,
             "headline": text(raw.get("headline"), 200), "sessions": num(raw.get("sessions"), 1000),
             "commits": commits, "commit_count": num(raw.get("commit_count")), "branch": text(raw.get("branch"), 60),
-            "unpushed": num(raw.get("unpushed")), "agents": agents}
+            "unpushed": num(raw.get("unpushed")), "dirty": num(raw.get("dirty")), "agents": agents, "repos": repos}
+
+
+def repo_text(r, now):
+    """One repository of a status file in a line: where it stands, and what is not safe yet."""
+    bits = [r["branch"] or "no branch"]
+    if r["commit_count"] is not None:
+        bits.append(plural(r["commit_count"], "commit"))
+    if r["commits"]:
+        bits.append(f"last {ago(r['commits'][0]['time'], now)} ago")
+    if r["unpushed"]:
+        bits.append(f"{r['unpushed']} not pushed")
+    if r["dirty"]:
+        bits.append(f"{plural(r['dirty'], 'file')} not committed")
+    return " · ".join(bits)
+
+
+def code_repo(st):
+    """The code's repository of a status file, in the shape of one of its further repositories."""
+    return {"name": "repo", "branch": st["branch"], "commit_count": st["commit_count"], "commits": st["commits"],
+            "unpushed": st["unpushed"], "dirty": st["dirty"]}
+
+
+def repo_lines(st, now):
+    """The lines ./lab status gives a project with more than one repository."""
+    if not st or not st["repos"]:
+        return []
+    width = max(len("repos/" + r["name"]) for r in st["repos"])
+    out = [f"  {'repo':<{width}}  {repo_text(code_repo(st), now)}"]
+    for r in st["repos"]:
+        out.append(f"  {'repos/' + r['name']:<{width}}  {repo_text(r, now)}")
+        if r["commits"]:
+            out.append(f"  {'':<{width}}  {r['commits'][0]['sha']} {short(r['commits'][0]['subject'], 70)}")
+    return out
 
 
 def status_text(st, now):
@@ -499,6 +542,9 @@ def status_text(st, now):
                     + ", ".join(r if n == 1 else f"{n} {r}" for r, n in sorted(roles.items())) + ")")
     if st["unpushed"]:
         bits.append(f"{plural(st['unpushed'], 'commit')} not pushed")
+    behind = [r["name"] for r in st["repos"] if r["unpushed"]]
+    if behind:
+        bits.append("not pushed in " + ", ".join(behind))
     if st["stale"]:
         bits.append(f"as of {ago(st['written'], now)} ago (stale)")
     return " · ".join(bits)
@@ -552,6 +598,7 @@ def outside_text(p, now):
     extra = status_text({**st, "stale": False}, now)
     if extra:
         out.append(f"  {extra}")
+    out += repo_lines(st, now)
     for c in p["commits"][:3]:
         out.append(f"  {c['sha']} {ago(c['time'], now):>6} {c['author']}: {short(c['subject'], 70)}")
     return out
@@ -950,6 +997,7 @@ def render_text(projects, now):
                        f" ./lab stop {p['name']} and ./lab start {p['name']}")
         if p["chat"]:
             out.append(f"  chat agent {chat_text(p['chat'], now)}")
+            out += repo_lines(p["chat"].get("status"), now)
             for s in p["chat"].get("open_sessions") or []:
                 out.append(f"    session {s['id']} \"{s['title']}\" {s['url']}".rstrip()
                            + f"  (close: ./lab chat-close {p['name']} {s['id']})")
