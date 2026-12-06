@@ -238,10 +238,10 @@ Some projects are more than one repository: two services and a library, say, eac
 
 - `./lab repo <name> add OWNER/REPO` gives the project a further repository. It is `./lab key <name> --write OWNER/REPO` under another name: a deploy key of its own, added on GitHub by hand or with `--add` (which also creates the repository, private, when it does not exist; `--public` as for `./lab key`). Two repositories of one project need two names, whoever owns them.
 - The agent keeps the code in `/work/repo`, as before, and each further repository in `/work/repos/<REPO>`, named as on GitHub. It is told so, with the address and the key of each, within a minute.
-- Data that the repositories share, such as SQLite databases, lives in `/work/data`: outside every repository, at one path for all of them, in the project's permanent folder. It is in no git and leaves the server only if the agent gives it a repository of its own or commits a dump: the lab does not back it up.
+- Data that the repositories share, such as SQLite databases, lives in `/work/data`: outside every code repository, at one path for all of them. The agent's workspace, the private repository at `/work`, tracks it: the agent commits the databases there at each state worth keeping, which gives them a history to go back to without publishing anything. That history is on the server only (the workspace of a project without a worker team has no remote), so it is not a backup: data that must exist elsewhere gets a repository of its own on GitHub, or a backup of the server.
 - `./lab repo <name>` lists the repositories a project has a key for. `./lab status <name>` and the project's page on the dashboard show where each stands, from the agent's status file: branch, number of commits, the last one, commits not pushed and files not committed. The agent's line names the repositories with commits that are not pushed.
 - `./lab repo <name> rm OWNER/REPO` takes the key away again. The agent's folder stays, and so do the repository and the key on GitHub, which you delete there.
-- A workspace made by an earlier version ignores only `/repo/`: its agent is told to add `/repos/` and `/data/` to the workspace's `.gitignore`.
+- A workspace made by an earlier version ignores only `/repo/`: its agent is told to add `/repos/` to the workspace's `.gitignore`.
 - Not built: a worker team works on the code's repository only, and `./lab view` shows the control room that one and the workspace.
 
 ### Publishing a project to GitHub

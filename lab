@@ -404,7 +404,9 @@ workspace_tree() { # workspace_tree <name> <new folder>: a workspace with its fi
   git init -q "$r"
   git -C "$r" symbolic-ref HEAD refs/heads/main
   sed "s/{{PROJECT}}/$name/g" "$LAB_ROOT/templates/WORKSPACE.md" > "$r/CLAUDE.md"
-  printf '/repo/\n/repos/\n/data/\n' > "$r/.gitignore"   # the code, further repositories ("lab repo"), the data they share
+  # The code and further repositories ("lab repo") have their own git. The data they share
+  # (data/) is not ignored: the workspace is where it gets its history.
+  printf '/repo/\n/repos/\n' > "$r/.gitignore"
   mkdir -p "$r/.claude/agents" "$r/.claude/skills" "$r/.claude/scripts" "$r/.agent" "$r/.planning/plans" "$r/.planning/decisions"
   touch "$r/.claude/agents/.gitkeep" "$r/.claude/skills/.gitkeep" "$r/.claude/scripts/.gitkeep" \
     "$r/.planning/plans/.gitkeep" "$r/.planning/decisions/.gitkeep"

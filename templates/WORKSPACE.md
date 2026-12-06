@@ -4,7 +4,7 @@ This folder is the agents' workspace: a git repository of its own, where the age
 
 ## Layout
 - `repo/`: the project's code, a separate git repository. Only its `main` branch is published. No agent file goes in there: no plans, notes, prompts, task lists or locks.
-- `repos/<name>/` and `data/`, when the project has them: further code repositories, each with its own git and its own repository on GitHub, and the databases and other data that the repositories share. Neither is tracked here. Say below what each repository is for.
+- `repos/<name>/` and `data/`, when the project has them: further code repositories, each with its own git and its own repository on GitHub (not tracked here), and the databases and other data that the repositories share, which this repository tracks: commit them here at each state worth keeping. Say below what each repository is for.
 - `CLAUDE.md` (this file): what every agent of this project must know. A `CLAUDE.md` inside `repo/` is part of the code, for whoever works on it later.
 - `.planning/`: `STATE.md` (done, in progress, blocked, next), `plans/<slug>.md`, `decisions/NNN-<slug>.md`.
 - `.claude/`: skills, agent definitions and scripts of this project. Claude Code asks before each write under `.claude/`: write through the links in `.agent/` (`.agent/skills/...`, `.agent/agents/...`, `.agent/scripts/...`), which need no prompt.
