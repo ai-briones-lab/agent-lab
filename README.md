@@ -155,12 +155,14 @@ agent-lab/
   secrets/worker.mode           which of the two workers get: plan or api (./lab auth)
   secrets/github.env            optional GitHub token for ./lab publish (chmod 600)
   secrets/chat-login/           claude.ai login shared by all chat agents (./lab chat-login, once)
+  secrets/services/<name>/      host, port, user and password of a project's services (./lab service)
   projects/<name>/
     upstream.git                the code, shared by a worker team (only in a project that has, or had, one)
     workspace.git               the agents' workspace, shared likewise: their CLAUDE.md, plans, a team's board and locks
     retired-<time>/             the two repositories of a project that gave them up (./lab origins --retire)
     tools                       Debian packages its agents get on top of the worker image (./lab tools)
     files/                      documents you give the agents outside git (./lab files), read-only in /files
+    services/<service>/data/    the data of a service beside the chat agent (./lab service): a database's files
     view/                       a copy of the code's main for you to read (./lab view)
     workspace/                  a copy of the workspace to read; ./lab steer pushes from here
     logs/agent-N/               session logs (stream-json), sessions.tsv, state.json
@@ -168,7 +170,7 @@ agent-lab/
     chat-home/                  the chat agent's home: its settings, memory and session transcripts
     work/                       the chat agent's folder (/work): the workspace and, in repo/, the code, as it left them
     control/PAUSE               present = paused
-    project.env                 agent count, roles, model, where it was published
+    project.env                 agent count, roles, model, where it was published, its own cores and memory
 ```
 
 ### Who pays for the workers
@@ -243,6 +245,31 @@ Some projects are more than one repository: two services and a library, say, eac
 - `./lab repo <name> rm OWNER/REPO` takes the key away again. The agent's folder stays, and so do the repository and the key on GitHub, which you delete there.
 - A workspace made by an earlier version ignores only `/repo/`: its agent is told to add `/repos/` to the workspace's `.gitignore`.
 - Not built: a worker team works on the code's repository only, and `./lab view` shows the control room that one and the workspace.
+
+### A database beside the agent
+
+An agent's container has no Docker, so it cannot start a database server itself. `./lab service <name> add sqlserver` has the lab run one beside it:
+
+- **What runs:** Microsoft SQL Server (`mcr.microsoft.com/mssql/server:2022-latest`; another tag with `LAB_SQLSERVER_IMAGE` in `lab.conf.local`), Developer edition. Starting it accepts Microsoft's license terms for you; that edition is for development and testing, not for production data. It may use up to 2 cores and 3 GB of memory, and SQL Server is told to stay under 2 GB.
+- **Who reaches it:** the project's chat agent, as `sqlserver:1433`, and nobody else. Each project gets a Docker network of its own without Internet and without a way to the machine, the service is on that network only, no port is published, and no other project is connected. Worker agents are not connected either.
+- **The password** is generated, kept in `secrets/services/<name>/sqlserver.env` with host, port and user, and read by the agent as `/services/sqlserver.env`. The agent is meant to know it: it is `sa`, the administrator, so it creates, drops and resets databases itself.
+- **The data** is the folder `projects/<name>/services/sqlserver/data`, not a Docker volume under `/var/lib/docker`: whatever backs up the lab's folder backs it up, and the server runs as your user so that the files are yours. A copy taken while the server is writing may not open cleanly; for a copy to rely on, have the agent write a backup with SQL into that same folder (`BACKUP DATABASE ... TO DISK = '/var/opt/mssql/backup/...'`).
+- `./lab service <name>` lists a project's services with their state and data folder, and `./lab status` and the dashboard show a line for each: running, stopped, killed for using more than its memory, started again by Docker after it ended by itself.
+- `./lab service <name> restart sqlserver` restarts it. `./lab service <name> rm sqlserver` removes the container and keeps data and password, so that `add` comes back to them; `rm sqlserver --purge` deletes both.
+- `./lab stop`, `start`, `chat-stop` and an upgrade leave a service alone, it comes back after a reboot, and `./lab rm` removes it with the project. A chat agent that was running when the service was added is connected at once; one created before the lab knew services gets the password with its next container.
+
+The mechanism is a preset in `lab` (`service_preset`): an image, a port, where its data lies and what it is told. Another database is another preset.
+
+### Cores and memory
+
+The lab is made for one or two projects at work at a time, so a container is not kept to a small slice of the machine:
+
+- **Cores:** no limit. When containers want more cores than there are, the kernel shares them out, equally among agents and with twice an agent's weight for a service.
+- **Memory:** each agent container may use the machine's memory less a reserve (`LAB_MEMORY_RESERVE`, 5 GB: about 2 for the machine itself, the dashboard and the control room, 3 for a service). The machine's memory is read when a container is created, so the limit follows a VM whose memory changes; `./lab limits --apply` brings containers that already exist along. A container has no swap: a process that runs away is ended inside its container instead of slowing the whole machine through its swap.
+- **Two heavy projects at once:** limits are ceilings, nothing is set aside, and together they exceed the machine. If the containers do fill it, the kernel chooses a process to end, and agent containers are marked as the first to go, before a service, Docker and the lab's own processes. So the machine stays up and an agent loses a build or a job. `./lab limits` says when the running containers' limits add up to more than the machine has, and `./lab status` and the dashboard show when a container had a process killed for memory.
+- `./lab limits` shows what the machine has, what is free right now and what every container may use; `./lab limits <name>` the same for one project.
+- `./lab limits <name> --cpus 8 --memory 12g` gives one project its own values (`--cpus all` for no limit, `--default` to go back). They apply to its running containers at once, without a restart, and to every container it gets later. This is also how to keep a second project small while another one works.
+- For the whole lab, set `LAB_CPUS` (a number, empty for no limit), `LAB_MEMORY` (`auto`, or a size such as `8g`) and `LAB_MEMORY_RESERVE` in `lab.conf.local`.
 
 ### Publishing a project to GitHub
 

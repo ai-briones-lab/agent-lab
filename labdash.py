@@ -438,6 +438,17 @@ def attention(p, now):
             out.append(("warn", f"Agent {a['id']} still runs on {was}: it keeps it until the project is restarted."))
     if p["chat"] and p["chat"]["state"] == "needs-login":
         out.append(("warn", "The chat agent is not signed in" + (f" ({p['chat']['detail']})" if p["chat"]["detail"] else "") + "."))
+    for s in p.get("services") or []:
+        if s["state"] not in ("running", "unknown"):
+            out.append(("bad", f"The service {s['name']} is not running" + (": it was killed for using more than its memory" if s["oom"] else "")
+                        + f" (./lab service {p['name']} restart {s['name']})."))
+        elif s["oom"] or s["restarts"]:
+            out.append(("warn", f"The service {s['name']} ended by itself and was started again ({plural(s['restarts'], 'time')})"
+                        + (", last time killed for using more than its memory." if s["oom"] else ".")))
+    kills = ((p.get("chat") or {}).get("status") or {}).get("oom_kills")
+    if kills:
+        out.append(("warn", f"The chat agent's container reached its memory limit: {plural(kills, 'process')} killed since it started"
+                    f" (./lab limits {p['name']}).".replace("processs", "processes")))
     if p["workers"] and active and not p["auth"][p["auth"]["mode"]]:
         out.append(("bad", "No credential is stored for the workers (./lab auth status)."))
     if p["tasks"] and "error" in p["tasks"]:
@@ -834,15 +845,19 @@ def messages_card(p):
 
 
 def resources_card(p):
-    tools, files = p.get("tools") or [], p.get("files") or []
-    if not tools and not files:
+    tools, files, services = p.get("tools") or [], p.get("files") or [], p.get("services") or []
+    if not tools and not files and not services and not p.get("limits"):
         return ""
     rows = ""
+    for s in services:
+        rows += "<div class=msg><b>Service</b> " + e(labstat.service_text(s, p["name"])[len("service "):]) + "</div>"
+    if p.get("limits"):
+        rows += "<div class=msg><b>Limits per agent container</b> " + e(p["limits"]) + "</div>"
     if tools:
         rows += "<div class=msg><b>Extra tools</b> " + ", ".join(e(t) for t in tools) + "</div>"
     if files:
         rows += "<div class=msg><b>Files in /files</b> " + ", ".join(e(f) for f in files) + "</div>"
-    return f"<section class=card><h3>Tools and files</h3>{rows}</section>"
+    return f"<section class=card><h3>{'Services, tools and files' if services else 'Tools and files'}</h3>{rows}</section>"
 
 
 def html_project(p, now):

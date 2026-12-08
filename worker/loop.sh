@@ -431,7 +431,9 @@ if [ "${MODE:-}" = chat ]; then
   # "Status files"). Subagents are those of the sessions here whose transcript moved in the
   # last ten minutes and is not marked finished; the headline is the agent's own line.
   write_status() {
-    local out="$LOGS/status.json" commits agents headline="" sessions count branch ahead dirty repos d f m
+    local out="$LOGS/status.json" commits agents headline="" sessions count branch ahead dirty repos d f m oom
+    # How often the kernel ended a process here because the container was at its memory limit.
+    oom="$(awk '$1 == "oom_kill" { print $2 }' "${CGROUP:-/sys/fs/cgroup}/memory.events" 2>/dev/null)"
     # One repository, as the file tells it: status_repo <folder> <how many commits>
     status_repo() {
       git -C "$1" log -n "$2" --format='%h%x09%ct%x09%an%x09%s' 2>/dev/null \
@@ -456,10 +458,10 @@ if [ "${MODE:-}" = chat ]; then
     sessions="$(tail -c 16384 "$LOGS/remote-control.log" 2>/dev/null | grep -o 'Capacity: [0-9]*/' | tail -n 1 | tr -dc 0-9)"
     jq -n -c --arg name "$PROJECT" --arg headline "$headline" \
       --argjson written "$(date +%s)" --argjson code "$commits" --argjson agents "${agents:-[]}" \
-      --argjson repos "${repos:-[]}" --arg sessions "$sessions" \
+      --argjson repos "${repos:-[]}" --arg sessions "$sessions" --arg oom "$oom" \
       '{format: 1, name: $name, written: $written, headline: $headline, sessions: ($sessions | tonumber? // null),
         branch: ($code.branch // ""), commit_count: $code.commit_count, unpushed: $code.unpushed, dirty: $code.dirty,
-        commits: ($code.commits // []), agents: $agents, repos: $repos}' > "$out.tmp.$$" 2>/dev/null && mv -f "$out.tmp.$$" "$out" || rm -f "$out.tmp.$$"
+        commits: ($code.commits // []), agents: $agents, repos: $repos, oom_kills: ($oom | tonumber? // null)}' > "$out.tmp.$$" 2>/dev/null && mv -f "$out.tmp.$$" "$out" || rm -f "$out.tmp.$$"
   }
   write_status 2>>"$LOGS/loop.err"
   # A chat agent has no session header: what it must know about its surroundings (what
@@ -528,6 +530,11 @@ WS
 - \`/home/chat\`: your home (memory, settings, the login). It is on the server and stays, but it is not versioned, and it is deleted with the project.$( [ "$ws" = 0 ] || echo " What should be versioned belongs in the workspace." )
 $( [ ! -d "${FILES:-/files}" ] || echo "- \`${FILES:-/files}\`: documents the human gives this project without putting them in git (read-only, filled on the server, see \`./lab files\`). Look there when they mention a document." )
 
+$( sv="$(for f in "${SERVICES:-/services}"/*.env; do [ -r "$f" ] || continue; f="${f##*/}"; echo "${f%.env}"; done)"
+[ -z "$sv" ] || { echo; echo "### Services"; for n in $sv; do
+  echo "- The lab runs \`$n\` beside this container, for this project alone: reach it as \`$(sed -n 's/^HOST=//p' "${SERVICES:-/services}/$n.env" | head -n 1):$(sed -n 's/^PORT=//p' "${SERVICES:-/services}/$n.env" | head -n 1)\`. Host, port, user and password are the lines \`HOST=\`, \`PORT=\`, \`USER=\` and \`PASSWORD=\` of \`${SERVICES:-/services}/$n.env\` (read-only). Read the file where the password is needed, and keep it out of every repository.$( [ "$n" != sqlserver ] || echo " It is SQL Server, Developer edition (for development and testing, not production data), with at most 3 GB of memory; \`sa\` is its administrator, so creating, dropping and resetting databases is yours to do in SQL. It has no client tools for you: install a driver or \`sqlcmd\` yourself (under \`/home/chat\`, which stays)." )"
+done
+echo "- A service is a container of its own that the lab starts, not yours: you cannot start, stop or restart it, it keeps running between your sessions and when your container is recreated, and only this container reaches it (no port on the server, no Internet for it, no other project). Its data is on the server (\`projects/$PROJECT/services/<service>/data\`), stays through restarts and upgrades, and is deleted only when the human asks for that. If it does not answer, ask the human to tell the control room: \`./lab service $PROJECT\` shows its state (also when it was killed for memory), \`./lab service $PROJECT restart <service>\` restarts it."; } )
 ### Git
 - Git here is yours: commit, branch, merge and push when you decide$( [ "$ws" = 0 ] || echo ", in both repositories" ). Nobody pushes for you, and nothing of the lab stands between you and $( [ "$og" = 1 ] && echo origin || echo "your remotes" ). $( if [ "$og" = 0 ] && [ -z "$wr" ]; then echo "What others see is the \`main\` you have committed in \`/work/repo\`: the control room (\`./lab view\`), \`./lab publish\` and \`./lab upgrade\` read it from this folder, through this container. So finished work goes on \`main\`, committed"; elif [ -n "$wr" ]; then echo "What others see is \`main\` on GitHub, where the code is published (see **GitHub** below; in the lab's own project, \`./lab upgrade\` installs from there). So finished work goes to \`main\` and is pushed"; else echo "What others see is \`main\` of $( [ "$ws" = 1 ] && echo "the code's origin" || echo origin ): the human, the control room (\`./lab view\`), \`./lab publish\` and \`./lab upgrade\` read that and nothing else. So finished work goes there (\`git push origin HEAD:main\`)"; fi ); other branches are for you, pushed or not.
 - $( if [ "$og" = 1 ]; then echo "While the project has no worker team, the repositories on the server take force-pushes and deletions too: rewrite or remove branches of your own as you see fit."; else echo "Branches of your own are yours to rewrite or remove."; fi ) Leave alone what has left the lab: a \`main\` that is on GitHub is what others cloned, \`./lab publish\` is a plain push, which fails once GitHub has commits it is not given, and \`./lab upgrade\` only moves forward.$( [ "$og" = 0 ] || echo " While a worker team's containers exist (until \`./lab stop\`), the server refuses force-pushes and deletions in both repositories, because the workers build on what is pushed: a rejected \`--force\` then means exactly that." )
@@ -573,6 +580,7 @@ fi
 
 ### Tools
 - $(tools_text)
+- This container may use the cores and the memory the lab gives it: \`nproc\` and \`cat /sys/fs/cgroup/memory.max\` (bytes) tell them as they are now. It has no swap: a process that takes the container past its memory is ended by the kernel (a build or a job that dies with "Killed"), and the lab's status shows that it happened. More, or less, is the human's to give: \`./lab limits $PROJECT --cpus N --memory SIZE\` through the control room, which applies without a restart.
 - What installs without root (\`python3 -m venv\`, \`pip\`, \`npm\`) works, and is gone with the container unless it is under \`/home/chat\`. A browser does not install that way: it needs system packages.
 - For a system package, ask the human to tell the control room: \`./lab tools $PROJECT add <debian package...>\` (\`chromium\`, \`ffmpeg\`, ...). Your container is then recreated (\`./lab chat-stop $PROJECT\`, \`./lab chat $PROJECT\`): every session with you closes, and \`/work\` stays as it is. What no Debian package provides has to go into the worker image, in the lab's own project.
 <!-- lab:end -->

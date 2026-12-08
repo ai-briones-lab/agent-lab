@@ -15,8 +15,9 @@ if [ -f "$LAB_ROOT/lab.conf.local" ]; then
   . "$LAB_ROOT/lab.conf.local"
 fi
 : "${LAB_IMAGE:=lab-worker:latest}"
-: "${LAB_CPUS:=2}"
-: "${LAB_MEMORY:=4g}"
+: "${LAB_CPUS:=}"                # cores per agent container; empty = no limit
+: "${LAB_MEMORY:=auto}"         # memory per agent container: a size (8g), or auto = the machine's less the reserve
+: "${LAB_MEMORY_RESERVE:=5g}"   # what auto leaves to the machine itself and a service
 : "${LAB_SESSION_TIMEOUT:=3h}"
 : "${LAB_MAX_BUDGET_USD:=}"
 : "${LAB_MODEL:=}"
@@ -41,6 +42,8 @@ if [ -n "$LAB_GIT_COAUTHOR" ] && { [[ "$LAB_GIT_COAUTHOR" == *$'\n'* ]] || ! [[ 
 fi
 : "${LAB_UPGRADE_TEST_TIMEOUT:=900}"
 : "${LAB_ASK_TIMEOUT:=30m}"
+: "${LAB_SQLSERVER_IMAGE:=mcr.microsoft.com/mssql/server:2022-latest}"   # what "lab service <name> add sqlserver" runs
+: "${LAB_SERVICE_WAIT:=20}"   # seconds "lab service add" watches a new service before it calls it started
 : "${LAB_NEW_WAIT:=45}"   # seconds "lab chat --new" waits for the new session's link
 DOCKER="${LAB_DOCKER:-docker}"   # override only for testing
 CURL="${LAB_CURL:-curl}"         # override only for testing
@@ -51,6 +54,8 @@ AUTH_RUN_ENV="$LAB_ROOT/secrets/worker.run.env"    # what new containers receive
 CHAT_LOGIN="$LAB_ROOT/secrets/chat-login"   # the chat agents' shared claude.ai login
 GH_SECRETS="$LAB_ROOT/secrets/github.env"
 KEYS="$LAB_ROOT/secrets/keys"               # a project's deploy keys: secrets/keys/<name>/ (see "lab key")
+SVC_SECRETS="$LAB_ROOT/secrets/services"    # the credentials of a project's services: secrets/services/<name>/ (see "lab service")
+MEMINFO="${LAB_MEMINFO:-/proc/meminfo}"     # override only for testing
 STAT=(python3 "$LAB_ROOT/labstat.py")
 HUMAN=(-c user.name=human -c user.email=human@lab.local)
 # The message of a commit the lab makes for the human, credited like the agents' commits.
@@ -83,6 +88,20 @@ Projects
   lab tools <name> [list | add <package...> | remove <package...>]
                                     Debian packages this project's agents get on top of the worker
                                     image; a change recreates its worker containers
+  lab service <name>                the services the lab runs beside a project's chat agent (a database
+                                    server), with their state and where their data lies
+  lab service <name> add sqlserver  start one: only the project's agent reaches it (sqlserver:1433), on
+                                    a network without Internet; its data is in projects/<name>/services/
+  lab service <name> restart <service>
+  lab service <name> rm <service> [--purge]
+                                    stop and remove it; its data stays unless --purge deletes it
+  lab limits [name]                 cores and memory of this machine, and what each container may use
+                                    (default: all cores, and the machine's memory less a reserve)
+  lab limits <name> [--cpus N|all] [--memory SIZE] | --default
+                                    what each agent container of one project may use instead; SIZE
+                                    as 8g or 512m. Applies to its containers at once, without a restart
+  lab limits [name] --apply         give existing agent containers the limits in force now (after
+                                    the machine's memory or lab.conf.local changed)
   lab files <name>                  where to put documents for the agents that are not in git, and
                                     which ones are there (the agents read them in /files)
   lab origins <name> [--retire]     whether the project has the two shared repositories a worker
@@ -719,11 +738,12 @@ cmd_start() {
     mkdir -p "$p/logs/agent-$i"
     upstream_mounts "$p" team
     project_image "$name"
+    project_limits "$name"
     "$DOCKER" run -d --init --name "$c" \
       --restart unless-stopped --stop-timeout 60 \
       --user "$(id -u):$(id -g)" \
       --label "lab.project=$name" --label "lab.agent=$i" --label "lab.auth=$mode" --label "lab.version=$(lab_version)" \
-      --cpus "$LAB_CPUS" --memory "$LAB_MEMORY" \
+      "${LIMIT_ARGS[@]}" \
       --env-file "$AUTH_RUN_ENV" -e "LAB_AUTH=$mode" \
       -e "AGENT_ID=$i" -e "AGENT_COUNT=$AGENTS" -e "ROLE=$role" -e "PROJECT=$name" \
       -e "MODEL=$MODEL" -e "BRANCH=$BRANCH" -e "SESSION_TIMEOUT=$LAB_SESSION_TIMEOUT" \
@@ -954,7 +974,8 @@ cmd_rm() {
   mapfile -t ids < <(agent_containers "$name")
   if [ "${#ids[@]}" -gt 0 ]; then "$DOCKER" rm -f "${ids[@]}" >/dev/null || true; fi
   "$DOCKER" rmi "$(tools_image "$name")" >/dev/null 2>&1 || true
-  rm -rf "$(pdir "$name")" "$KEYS/$name"
+  [ ! -d "$(pdir "$name")/services" ] || "$DOCKER" network rm "$(svc_net "$name")" >/dev/null 2>&1 || true
+  rm -rf "$(pdir "$name")" "$KEYS/$name" "$SVC_SECRETS/$name"
   say "deleted $name"
 }
 
@@ -1220,6 +1241,328 @@ cmd_repo() {
   esac
 }
 
+# ---- services: a database server beside a project's chat agent
+#
+# An agent's container has no Docker, so what its project needs running beside it (a
+# database server) is a container the lab starts, from a preset below. Each project gets a
+# network of its own, created --internal: no Internet, no way to the host, no published
+# port. The service is on that network only; the chat container keeps its own network and
+# is connected to this one as well, so the agent reaches the service by its name
+# (sqlserver:1433) and nobody else does. Worker containers are not connected.
+#   projects/<name>/services/<service>/data      its data: a folder of this machine, in the
+#                                                project's folder, and no Docker volume, so
+#                                                that whatever backs up the lab backs it up
+#   projects/<name>/services/<service>/enabled   it should be running ("rm" takes this away)
+#   secrets/services/<name>/<service>.env        HOST, PORT, USER, PASSWORD: the chat
+#                                                container reads the folder as /services
+# The service runs as the lab's user, like the agents, so that its files belong to that user.
+# "lab stop", "start" and "chat-stop" never touch it; "lab rm" removes it with the project.
+svc_name() { echo "lab-$1-svc-$2"; }
+svc_net() { echo "lab-$1-net"; }
+SVC_PRESETS="sqlserver"
+service_preset() { # service_preset <service>: sets SVC_*; fails when there is no such preset
+  SVC_ENV=()
+  case "$1" in
+    sqlserver)
+      SVC_IMAGE="$LAB_SQLSERVER_IMAGE"; SVC_PORT=1433; SVC_MOUNT=/var/opt/mssql; SVC_USER=sa; SVC_PWVAR=MSSQL_SA_PASSWORD
+      SVC_CPUS=2; SVC_MEMORY=3g   # SQL Server itself is told to stay under 2 GB of the 3
+      SVC_ENV=(-e ACCEPT_EULA=Y -e MSSQL_PID=Developer -e MSSQL_MEMORY_LIMIT_MB=2048)
+      SVC_TERMS="SQL Server, Developer edition: starting it accepts Microsoft's license terms for you (ACCEPT_EULA=Y). That edition is for development and testing, not for production data" ;;
+    *) return 1 ;;
+  esac
+}
+services_of() { # services_of <name>: the services the project should have running, one per line
+  local d s
+  for d in "$(pdir "$1")"/services/*/; do
+    s="${d%/}"; s="${s##*/}"
+    [ -f "$d/enabled" ] && [[ " $SVC_PRESETS " == *" $s "* ]] && echo "$s"
+  done
+  return 0
+}
+svc_state() { "$DOCKER" inspect -f '{{.State.Status}}' "$(svc_name "$1" "$2")" 2>/dev/null || true; }   # svc_state <name> <service>
+chat_mounts_services() { has_mount "$(cname "$1" chat)" /services; }
+# service_join <name>: put the chat container on the project's network, if the project has a
+# service and the container exists. Works on a running container, and survives its restarts.
+service_join() {
+  local c net; c="$(cname "$1" chat)"; net="$(svc_net "$1")"
+  [ -n "$(services_of "$1")" ] || return 0
+  [ -n "$("$DOCKER" inspect -f '{{.State.Status}}' "$c" 2>/dev/null || true)" ] || return 0
+  ! "$DOCKER" inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{println $k}}{{end}}' "$c" 2>/dev/null | grep -qxF "$net" || return 0
+  "$DOCKER" network connect "$net" "$c" >/dev/null 2>&1 \
+    || echo "lab: couldn't connect the chat container of $1 to its services' network ($net): the agent does not reach them until that works (docker network connect $net $c)" >&2
+}
+service_run() { # service_run <name> <service>: create its container on its data; dies, with the reason, when it does not stay up
+  local name="$1" svc="$2" p c net d sec f pw st; p="$(pdir "$name")"; c="$(svc_name "$name" "$svc")"; net="$(svc_net "$name")"
+  service_preset "$svc"
+  d="$p/services/$svc/data"; sec="$SVC_SECRETS/$name"; f="$sec/$svc.env"
+  (umask 077; mkdir -p "$sec"); chmod 700 "$LAB_ROOT/secrets" "$SVC_SECRETS" "$sec" 2>/dev/null || true
+  [ -s "$f" ] || [ ! -s "$f.off" ] || mv -f "$f.off" "$f"   # set aside by "rm": the password its data was made with
+  if [ ! -s "$f" ]; then
+    # The password is set when the data is first made: new data, or none that could be opened.
+    [ -z "$(ls -A "$d" 2>/dev/null)" ] || die "$name has data of an earlier $svc ($d) but its password is gone (secrets/services/$name/$svc.env): the lab can't make that one usable. To start empty: ./lab service $name rm $svc --purge, then add it again"
+    pw="$(head -c 48 /dev/urandom | base64 -w0 | tr -dc 'A-Za-z0-9')"; pw="Lab1${pw:0:28}"
+    (umask 077; printf 'HOST=%s\nPORT=%s\nUSER=%s\nPASSWORD=%s\n' "$svc" "$SVC_PORT" "$SVC_USER" "$pw" > "$f.tmp") && mv -f "$f.tmp" "$f"
+  fi
+  pw="$(sed -n 's/^PASSWORD=//p' "$f" | head -n 1)"
+  [ -n "$pw" ] || die "secrets/services/$name/$svc.env has no PASSWORD line: nothing was started"
+  mkdir -p "$d"
+  "$DOCKER" network inspect "$net" >/dev/null 2>&1 \
+    || "$DOCKER" network create --internal --label "lab.project=$name" "$net" >/dev/null \
+    || die "couldn't make the network of $name's services ($net): nothing was started"
+  if ! "$DOCKER" image inspect "$SVC_IMAGE" >/dev/null 2>&1; then
+    say "fetching $SVC_IMAGE (once, it can take minutes) ..."
+    "$DOCKER" pull -q "$SVC_IMAGE" >/dev/null || die "couldn't fetch $SVC_IMAGE: nothing was started"
+  fi
+  # The password reaches docker through the environment, never on a command line.
+  env "$SVC_PWVAR=$pw" "$DOCKER" run -d --name "$c" --hostname "$svc" \
+    --network "$net" --network-alias "$svc" \
+    --restart unless-stopped --stop-timeout 30 \
+    --user "$(id -u):$(id -g)" \
+    --label "lab.project=$name" --label "lab.service=$svc" --label "lab.version=$(lab_version)" \
+    --cpus "$SVC_CPUS" --cpu-shares 2048 --memory "$SVC_MEMORY" --memory-swap "$SVC_MEMORY" \
+    "${SVC_ENV[@]}" -e "$SVC_PWVAR" \
+    -v "$d:$SVC_MOUNT" \
+    "$SVC_IMAGE" >/dev/null || die "couldn't start $svc for $name (docker run failed)"
+  touch "$p/services/$svc/enabled"
+  # A server that can't use its data folder or its memory gives up within seconds, and
+  # docker then starts it again and again: look before calling it started.
+  sleep "$LAB_SERVICE_WAIT"
+  st="$("$DOCKER" inspect -f '{{.State.Status}} {{.RestartCount}}' "$c" 2>/dev/null || true)"
+  if [ "$st" != "running 0" ]; then
+    "$DOCKER" logs --tail 20 "$c" >&2 2>&1 || true
+    die "$svc of $name did not stay up (${st:-no container}); the end of its output is above. Its container is left as it is, for docker logs $c. Remove it with: ./lab service $name rm $svc"
+  fi
+}
+
+cmd_service() {
+  local usage="usage: lab service <name> | lab service <name> add <$SVC_PRESETS> | lab service <name> restart <service> | lab service <name> rm <service> [--purge]"
+  local name="${1:-}"; [ -n "$name" ] || die "$usage"; shift
+  need_project "$name"
+  local p act="${1:-list}" svc="" c st d s info purge=0; p="$(pdir "$name")"; [ $# -eq 0 ] || shift
+  if [ "$act" != list ]; then
+    svc="${1:-}"; [ -n "$svc" ] || die "$usage"; shift
+    service_preset "$svc" || die "no such service: '$svc' (there is: $SVC_PRESETS)"
+    c="$(svc_name "$name" "$svc")"; d="$p/services/$svc/data"
+    st="$(svc_state "$name" "$svc")"
+  fi
+  case "$act" in
+    list)
+      [ $# -eq 0 ] || die "$usage"
+      echo "$name"
+      for d in "$p"/services/*/; do
+        s="${d%/}"; s="${s##*/}"
+        service_preset "$s" || continue
+        if [ -f "$d/enabled" ]; then
+          info="$("$DOCKER" inspect -f '{{.State.Status}} {{.State.OOMKilled}} {{.RestartCount}}' "$(svc_name "$name" "$s")" 2>/dev/null || true)"
+          st="${info%% *}"
+          case "$info" in
+            "") st="no container (./lab service $name restart $s creates it again)" ;;
+            *" true "*) st="$st, killed for using more than its memory ($SVC_MEMORY)" ;;
+          esac
+          [[ ! "$info" =~ \ ([1-9][0-9]*)$ ]] || st="$st, started again ${BASH_REMATCH[1]} time(s) by docker after it ended by itself"
+          echo "  $s  $st  ·  $s:$SVC_PORT for the chat agent  ·  up to $SVC_CPUS cores, $SVC_MEMORY"
+        else
+          echo "  $s  removed, its data is kept (./lab service $name add $s starts it on that data; rm $s --purge deletes it)"
+        fi
+        echo "    data: ${d}data ($(du -sh "${d}data" 2>/dev/null | cut -f1 || true))"
+      done
+      [ -d "$p/services" ] && [ -n "$(ls -A "$p/services" 2>/dev/null)" ] || say "$name has no services. A database server beside its agent: ./lab service $name add sqlserver"
+      ;;
+    add)
+      [ $# -eq 0 ] || die "$usage"
+      [ -z "$st" ] || die "$name already has $svc ($st): ./lab service $name restart $svc starts it again, ./lab service $name shows it"
+      service_run "$name" "$svc"
+      service_join "$name"
+      say "started $svc for $name ($SVC_IMAGE, up to $SVC_CPUS cores and $SVC_MEMORY of memory). It takes about half a minute more until it accepts connections"
+      say "$SVC_TERMS"
+      say "its data is $d: a folder of this machine inside the project's folder, not a Docker volume, so it is backed up with the rest of the lab. A copy taken while the server writes may not open cleanly: for a copy to rely on, the agent writes a backup with SQL into that same folder (BACKUP DATABASE ... TO DISK = '$SVC_MOUNT/backup/...')"
+      say "only the chat agent of $name reaches it, as $svc:$SVC_PORT: no port is published on this machine, and the service has no Internet. User $SVC_USER, password in secrets/services/$name/$svc.env, which the agent reads as /services/$svc.env"
+      if [ -z "$("$DOCKER" inspect -f '{{.State.Status}}' "$(cname "$name" chat)" 2>/dev/null || true)" ]; then
+        say "$name has no chat container now: ./lab chat $name starts one that reaches the service"
+      elif chat_mounts_services "$name"; then
+        say "the chat agent of $name is connected to it and told about it within a minute: nothing to restart. Its sessions open now learn it from their next start; tell it (./lab ask $name \"...\")"
+      else
+        say "the chat agent of $name is from before services: it is connected, but gets the password only with its next container (./lab chat-stop $name, then ./lab chat $name; that closes its sessions, its work stays)"
+      fi
+      ;;
+    restart)
+      [ $# -eq 0 ] || die "$usage"
+      if [ -n "$st" ]; then
+        "$DOCKER" restart -t 30 "$c" >/dev/null || die "couldn't restart $svc of $name (docker restart failed)"
+        say "restarted $svc of $name (it was: $st). Connections open to it were cut; its data is as it was"
+      elif [ -f "$p/services/$svc/enabled" ]; then
+        service_run "$name" "$svc"
+        service_join "$name"
+        say "$svc of $name had no container: made a new one on its data ($d)"
+      else
+        die "$name has no $svc: ./lab service $name add $svc"
+      fi
+      ;;
+    rm)
+      [ "${1:-}" != --purge ] || { purge=1; shift; }
+      [ $# -eq 0 ] || die "$usage"
+      [ -n "$st" ] || [ -d "$p/services/$svc" ] || die "$name has no $svc (./lab service $name lists what it has)"
+      if [ -n "$st" ]; then
+        "$DOCKER" stop -t 30 "$c" >/dev/null 2>&1 || true
+        "$DOCKER" rm -f "$c" >/dev/null || die "couldn't remove the container of $svc ($c): nothing else was changed"
+      fi
+      rm -f "$p/services/$svc/enabled"
+      s="$SVC_SECRETS/$name/$svc.env"
+      if [ "$purge" = 1 ]; then
+        rm -rf "$p/services/$svc" "$s" "$s.off"
+        rmdir "$p/services" 2>/dev/null || true
+        say "removed $svc of $name and deleted its data and its password"
+      else
+        [ ! -f "$s" ] || mv -f "$s" "$s.off"   # the agent is no longer told of it; "add" brings it back
+        say "removed $svc of $name. Its data is kept ($d): ./lab service $name add $svc starts it again on that data, ./lab service $name rm $svc --purge deletes it"
+      fi
+      if [ -z "$(services_of "$name")" ]; then
+        "$DOCKER" network disconnect "$(svc_net "$name")" "$(cname "$name" chat)" >/dev/null 2>&1 || true
+        "$DOCKER" network rm "$(svc_net "$name")" >/dev/null 2>&1 || true
+      fi
+      ;;
+    *) die "$usage" ;;
+  esac
+}
+
+# ---- cores and memory per container
+#
+# The lab is used with one or two projects at work at a time, so an agent container gets
+# nearly the whole machine rather than a small slice of it:
+# - Cores: no limit (LAB_CPUS empty). Containers that want more cores than there are share
+#   them by weight, agents equal among themselves and a service with twice an agent's.
+# - Memory: LAB_MEMORY=auto is the machine's memory less LAB_MEMORY_RESERVE (what the
+#   machine itself, the dashboard, the control room and one service need), read when a
+#   container is created and again by "lab limits --apply": the memory of a VM may change.
+#   A container gets no swap of its own (--memory-swap = --memory): a runaway process is
+#   killed inside its container instead of grinding the machine through its swap.
+# - The limits of several containers add up to more than the machine has. When they fill
+#   it together, the kernel chooses what to kill: agent containers are marked as the first
+#   to go (--oom-score-adj), before a service, docker and the lab's own processes.
+# A project has its own values as CPUS and MEMORY in its project.env ("lab limits <name>
+# --cpus N --memory SIZE"), which is also how a second heavy project is kept small.
+CPUS_RE='^[0-9]+(\.[0-9]+)?$'
+MEM_RE='^[1-9][0-9]*[mg]$'
+mem_bytes() { local n="${1%[mg]}"; case "$1" in *g) echo $((n * 1073741824)) ;; *) echo $((n * 1048576)) ;; esac; }   # mem_bytes 8g
+gb() { awk -v b="$1" 'BEGIN { printf "%.1f GB", b / 1073741824 }'; }
+machine() { # sets M_CPUS, M_MEM and M_FREE (bytes; M_FREE is what is free right now); M_MEM and M_FREE empty when unknown
+  M_CPUS="${LAB_NCPU:-$(nproc 2>/dev/null || echo 1)}"
+  M_MEM="$(awk '$1 == "MemTotal:" { printf "%.0f", $2 * 1024 }' "$MEMINFO" 2>/dev/null || true)"
+  M_FREE="$(awk '$1 == "MemAvailable:" { printf "%.0f", $2 * 1024 }' "$MEMINFO" 2>/dev/null || true)"
+}
+auto_memory() { # the machine's memory less the reserve, in whole megabytes (as 14900m); half of a machine too small for the reserve
+  local M_CPUS M_MEM M_FREE r=5g t
+  machine
+  [[ ! "$LAB_MEMORY_RESERVE" =~ $MEM_RE ]] || r="$LAB_MEMORY_RESERVE"
+  [ -n "$M_MEM" ] || { echo 4g; return 0; }   # a machine that does not tell: the lab's earlier limit
+  t=$(( (M_MEM - $(mem_bytes "$r")) / 1048576 ))
+  [ "$t" -ge 2048 ] || t=$(( M_MEM / 2097152 ))
+  echo "${t}m"
+}
+# project_limits <name>: sets CPUS (empty: no limit) and MEMORY to what the project's agent
+# containers get, and LIMIT_ARGS to the options that give a new container exactly that.
+project_limits() {
+  local f v; f="$(pdir "$1")/project.env"
+  CPUS="$LAB_CPUS"; MEMORY="$LAB_MEMORY"
+  v="$(sed -n 's/^CPUS=//p' "$f" 2>/dev/null | tail -n 1 || true)"; [[ ! "$v" =~ $CPUS_RE ]] && [ "$v" != all ] || CPUS="$v"
+  v="$(sed -n 's/^MEMORY=//p' "$f" 2>/dev/null | tail -n 1 || true)"; [[ ! "$v" =~ $MEM_RE ]] || MEMORY="$v"
+  [[ "$CPUS" =~ $CPUS_RE ]] && awk -v c="$CPUS" 'BEGIN { exit !(c > 0) }' || CPUS=""
+  [[ "$MEMORY" =~ $MEM_RE ]] || MEMORY="$(auto_memory)"
+  LIMIT_ARGS=(--memory "$MEMORY" --memory-swap "$MEMORY" --oom-score-adj 500)
+  [ -z "$CPUS" ] || LIMIT_ARGS+=(--cpus "$CPUS")
+}
+own_limits() { grep -q -e '^CPUS=' -e '^MEMORY=' "$(pdir "$1")/project.env" 2>/dev/null; }
+limits_text() { echo "$( [ -n "$CPUS" ] && echo "up to $CPUS cores" || echo "all cores" ) and $( [[ "$MEMORY" == *g ]] && echo "${MEMORY%g} GB" || gb "$(mem_bytes "$MEMORY")" ) of memory"; }   # after project_limits
+# limits_apply <name>: give the project's existing agent containers what project_limits says
+# now. Docker changes both on a running container; a service keeps its preset. "docker
+# update" reads 0 cores as "leave it", so no limit is written as every core there is.
+limits_apply() {
+  local name="$1" c n M_CPUS M_MEM M_FREE CPUS MEMORY LIMIT_ARGS
+  machine; project_limits "$name"
+  while IFS=$'\t' read -r c n; do
+    [[ "$n" =~ ^([0-9]+|chat)$ ]] || continue
+    if "$DOCKER" update --cpus "${CPUS:-$M_CPUS}" --memory "$MEMORY" --memory-swap "$MEMORY" "$c" >/dev/null 2>&1; then
+      say "$c: $(limits_text), without a restart"
+    else
+      say "$c could not be changed as it is (docker update failed; a limit below the memory it uses now does that): it gets $(limits_text) when it is recreated ($( [ "$n" = chat ] && echo "./lab chat-stop $name, then ./lab chat $name" || echo "./lab stop $name, then ./lab start $name" ))"
+    fi
+  done < <("$DOCKER" ps -a --filter "label=lab.project=$name" --format '{{.Names}}\t{{.Label "lab.agent"}}' 2>/dev/null)
+}
+limits_containers() { # limits_containers [name]: a line per container, and what the running ones may use together; after machine
+  local names=()
+  mapfile -t names < <("$DOCKER" ps -a --filter "label=lab.project${1:+=$1}" --format '{{.Names}}' 2>/dev/null | sort)
+  [ "${#names[@]}" -gt 0 ] || { say "no containers${1:+ of $1}"; return 0; }
+  "$DOCKER" inspect -f '{{.Name}} {{.State.Status}} {{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}' "${names[@]}" 2>/dev/null \
+    | awk -v total="${M_MEM:-0}" '
+        NF == 4 && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ {
+          sub("^/", "", $1); n++
+          printf "  %-34s %-9s %s, %s\n", $1, $2, ($3 > 0 ? sprintf("up to %g cores", $3 / 1e9) : "all cores"), ($4 > 0 ? sprintf("%.1f GB", $4 / 1073741824) : "no memory limit")
+          if ($2 == "running") { m += $4; if ($4 == 0) open = 1 }
+        }
+        END {
+          if (!n) exit
+          if (open) print "lab: a running container has no memory limit: nothing keeps it from taking all the machine has"
+          else if (total > 0 && m > total) printf "lab: the running containers may use %.1f GB together, %.1f GB more than the machine has. Limits are ceilings, nothing is set aside; if they do fill it at once, the kernel ends a process of an agent first, never the machine. To keep one project small: ./lab limits <name> --memory SIZE\n", m / 1073741824, (m - total) / 1073741824
+          else if (total > 0) printf "lab: the running containers may use %.1f GB together, which the machine has\n", m / 1073741824
+        }'
+}
+cmd_limits() {
+  local usage="usage: lab limits [name] [--apply] | lab limits <name> [--cpus N|all] [--memory SIZE] | lab limits <name> --default"
+  local name="" cpus="" mem="" default=0 apply=0 p n M_CPUS M_MEM M_FREE CPUS MEMORY LIMIT_ARGS
+  if [ $# -gt 0 ] && [[ "$1" != -* ]]; then name="$1"; shift; fi
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --cpus) cpus="${2:?--cpus needs a number of cores, or all}"; shift 2 ;;
+      --memory) mem="${2:?--memory needs a size, as 8g or 512m}"; shift 2 ;;
+      --default) default=1; shift ;;
+      --apply) apply=1; shift ;;
+      *) die "$usage" ;;
+    esac
+  done
+  [ -n "$name" ] || { [ -z "$cpus$mem" ] && [ "$default" = 0 ]; } || die "$usage"
+  [ "$((default + apply))" = 0 ] || { [ -z "$cpus$mem" ] && [ "$((default + apply))" = 1 ]; } || die "--default and --apply each go alone. $usage"
+  [ -z "$name" ] || need_project "$name"
+  machine
+  if [ "$apply" = 1 ]; then
+    for p in ${name:-$(cmd_list)}; do ! is_project "$p" || limits_apply "$p"; done
+    return 0
+  fi
+  if [ -n "$cpus$mem" ] || [ "$default" = 1 ]; then
+    p="$(pdir "$name")"
+    if [ -n "$cpus" ] && [ "$cpus" != all ]; then
+      [[ "$cpus" =~ $CPUS_RE ]] && awk -v c="$cpus" 'BEGIN { exit !(c >= 0.1) }' || die "--cpus is a number of cores, as 8 or 1.5, or all: '$cpus'"
+      awk -v c="$cpus" -v m="$M_CPUS" 'BEGIN { exit !(c <= m) }' || die "this machine has $M_CPUS cores: a container cannot be given $cpus (all of them: --cpus all). Nothing was changed"
+    fi
+    if [ -n "$mem" ]; then
+      [[ "$mem" =~ $MEM_RE ]] && [ "$(mem_bytes "$mem")" -ge 268435456 ] || die "--memory is a size in whole gigabytes or megabytes, as 8g or 512m, and at least 256m: '$mem'"
+      [ -z "$M_MEM" ] || [ "$(mem_bytes "$mem")" -le "$M_MEM" ] || die "this machine has $(gb "$M_MEM") of memory: a container cannot be given $mem. Nothing was changed"
+    fi
+    if [ "$default" = 1 ]; then
+      { grep -v -e '^CPUS=' -e '^MEMORY=' "$p/project.env" 2>/dev/null || true; } > "$p/project.env.tmp" && mv -f "$p/project.env.tmp" "$p/project.env"
+    else
+      [ -z "$cpus" ] || set_env "$p" CPUS "$cpus"
+      [ -z "$mem" ] || set_env "$p" MEMORY "$mem"
+    fi
+    project_limits "$name"
+    say "$name: each agent container may now use $(limits_text)$( [ "$default" = 0 ] || echo " (the lab's default)")"
+    limits_apply "$name"
+    return 0
+  fi
+  say "this machine has $M_CPUS cores${M_MEM:+ and $(gb "$M_MEM") of memory}${M_FREE:+, of which $(gb "$M_FREE") are free right now}"
+  if [ -n "$name" ]; then
+    project_limits "$name"
+    say "$name: each agent container may use $(limits_text) ($(own_limits "$name" && echo "its own setting" || echo "the lab's default")). Change: ./lab limits $name --cpus N --memory SIZE (as 8g); back to the default: ./lab limits $name --default"
+  else
+    project_limits ""
+    say "default for each agent container: $(limits_text)$( [[ "$LAB_MEMORY" =~ $MEM_RE ]] || echo " (the machine's less a reserve of $LAB_MEMORY_RESERVE for the machine itself and a service)"). In lab.conf.local: LAB_CPUS, LAB_MEMORY, LAB_MEMORY_RESERVE. For one project: ./lab limits <name> --cpus N --memory SIZE"
+    for p in "$PROJECTS"/*/; do
+      n="$(basename "$p")"; is_project "$n" && own_limits "$n" || continue
+      project_limits "$n"; say "$n has its own: $(limits_text)"
+    done
+  fi
+  limits_containers "$name"
+}
+
 # ---- publishing to GitHub
 
 gh_token() { # sets the caller's GITHUB_TOKEN from secrets/github.env, which only ./lab reads
@@ -1355,7 +1698,7 @@ start_chat() { # start_chat <name> <model>
     st=""
   fi
   if [ "$st" = running ]; then say "chat agent already running"; return 0; fi
-  if [ -n "$st" ]; then "$DOCKER" start "$c" >/dev/null; say "restarted the chat agent"; return 0; fi
+  if [ -n "$st" ]; then "$DOCKER" start "$c" >/dev/null; service_join "$name"; say "restarted the chat agent"; return 0; fi
   mkdir -p "$p/logs/chat" "$p/chat-home" "$p/work" "$CHAT_LOGIN"; chmod 700 "$p/chat-home" "$CHAT_LOGIN"
   # The project's deploy keys ("lab key"). The folder is mounted even when empty, so that a
   # key made later reaches the running container.
@@ -1369,24 +1712,30 @@ start_chat() { # start_chat <name> <model>
   has_origins "$name" || create_work "$name" "" || die "couldn't make the folder of $name's chat agent"
   upstream_mounts "$p"
   project_image "$name"
+  project_limits "$name"
+  # The credentials of the project's services ("lab service"), mounted even when there are
+  # none, so that a service added later reaches the running container.
+  (umask 077; mkdir -p "$SVC_SECRETS/$name"); chmod 700 "$SVC_SECRETS" "$SVC_SECRETS/$name" 2>/dev/null || true
   # The hostname shows up in the name of the agent's environment in the Claude app
   # ("<hostname>:repo:..."): with the project's name, its sessions can be told apart.
   "$DOCKER" run -d -t --init --name "$c" --hostname "$name" \
     --restart unless-stopped --stop-timeout 30 \
     --user "$(id -u):$(id -g)" \
     --label "lab.project=$name" --label "lab.agent=chat" --label "lab.version=$(lab_version)" \
-    --cpus "$LAB_CPUS" --memory "$LAB_MEMORY" \
+    "${LIMIT_ARGS[@]}" \
     -e MODE=chat -e AGENT_ID=0 -e ROLE=chat -e "PROJECT=$name" -e "MODEL=$model" \
     -e "LAB_TOOLS=$(tools_list "$name" | tr '\n' ' ' | sed 's/ $//')" \
     -e "LAB_GIT_COAUTHOR=$LAB_GIT_COAUTHOR" -e "LAB_GITHUB_HOST=$(github_host)" \
     "${UPSTREAM_MOUNTS[@]}" \
     -v "$KEYS/$name:/keys:ro" \
+    -v "$SVC_SECRETS/$name:/services:ro" \
     -v "$p/logs/chat:/logs" \
     -v "$p/control:/control:ro" \
     -v "$p/chat-home:/home/chat" \
     -v "$p/work:/work" \
     -v "$CHAT_LOGIN:/login" \
     "$IMAGE" >/dev/null
+  service_join "$name"
   say "started the chat agent ($model)"
 }
 
@@ -2105,6 +2454,8 @@ case "$cmd" in
   publish) cmd_publish "$@" ;;
   key) cmd_key "$@" ;;
   repo) cmd_repo "$@" ;;
+  service) cmd_service "$@" ;;
+  limits) cmd_limits "$@" ;;
   source) cmd_source "$@" ;;
   origins) cmd_origins "$@" ;;
   list) cmd_list ;;

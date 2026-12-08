@@ -392,6 +392,64 @@ def project_tools(pdir):
     return sorted({l for l in lines if re.fullmatch(r"[a-z0-9][a-z0-9+.-]{0,63}", l)})
 
 
+SERVICES = {"sqlserver": 1433}   # the presets of "lab service", and the port each answers on
+
+
+def project_services(pdir, docker_ok=True):
+    """The services the lab runs beside the project's chat agent (./lab service): one
+    container each, asked for only in a project that has any."""
+    d = pdir / "services"
+    try:
+        if d.is_symlink():
+            return []
+        names = sorted(x.name for x in d.iterdir() if x.name in SERVICES and not x.is_symlink() and (x / "enabled").is_file())
+    except OSError:
+        return []
+    found = []
+    for s in names:
+        info = {"name": s, "address": f"{s}:{SERVICES[s]}", "state": "unknown", "oom": False, "restarts": 0, "memory": 0}
+        if docker_ok:
+            rc, out = run([DOCKER, "inspect", "-f", "{{.State.Status}}\t{{.State.OOMKilled}}\t{{.RestartCount}}\t{{.HostConfig.Memory}}",
+                           f"lab-{pdir.name}-svc-{s}"])
+            parts = out.strip().split("\t") if rc == 0 else []
+            if len(parts) == 4 and re.fullmatch(r"[a-z]{1,20}", parts[0]):
+                info.update(state=parts[0], oom=parts[1] == "true", restarts=int(parts[2]) if parts[2].isdigit() else 0,
+                            memory=int(parts[3]) if parts[3].isdigit() else 0)
+            else:
+                info["state"] = "missing"
+        found.append(info)
+    return found
+
+
+def service_text(s, project):
+    """One service in a line of ./lab status: its state, and what went wrong with it."""
+    if s["state"] == "missing":
+        return f"service {s['name']} has no container: ./lab service {project} restart {s['name']} creates it again"
+    bits = [f"service {s['name']} {'stopped (' + s['state'] + ')' if s['state'] in ('exited', 'created', 'dead') else s['state']}"]
+    if s["oom"]:
+        bits.append("killed for using more than its memory")
+    if s["restarts"]:
+        bits.append(f"started again {s['restarts']} time{'' if s['restarts'] == 1 else 's'} after it ended by itself")
+    if s["state"] != "running" and s["state"] != "unknown":
+        bits.append(f"./lab service {project} restart {s['name']}")
+    else:
+        bits.append(s["address"] + (f", up to {s['memory'] / 2 ** 30:.0f} GB" if s["memory"] else ""))
+    return " · ".join(bits)
+
+
+def project_limits(env):
+    """The project's own limits per agent container (./lab limits), as text, or ""."""
+    cpus, mem = env.get("CPUS", ""), env.get("MEMORY", "")
+    bits = []
+    if cpus == "all":
+        bits.append("all cores")
+    elif re.fullmatch(r"[0-9]+(\.[0-9]+)?", cpus):
+        bits.append(f"up to {cpus} cores")
+    if re.fullmatch(r"[1-9][0-9]*[mg]", mem):
+        bits.append(f"{mem[:-1]} {'GB' if mem.endswith('g') else 'MB'} of memory")
+    return ", ".join(bits)
+
+
 def project_files(pdir):
     """Names of the documents in the project's /files folder (./lab files), at most 50."""
     d = pdir / "files"
@@ -495,7 +553,8 @@ def read_status(path, now):
     return {"name": name, "written": written, "age": age, "stale": age > STATUS_STALE,
             "headline": text(raw.get("headline"), 200), "sessions": num(raw.get("sessions"), 1000),
             "commits": commits, "commit_count": num(raw.get("commit_count")), "branch": text(raw.get("branch"), 60),
-            "unpushed": num(raw.get("unpushed")), "dirty": num(raw.get("dirty")), "agents": agents, "repos": repos}
+            "unpushed": num(raw.get("unpushed")), "dirty": num(raw.get("dirty")), "agents": agents, "repos": repos,
+            "oom_kills": num(raw.get("oom_kills"))}
 
 
 def repo_text(r, now):
@@ -545,6 +604,8 @@ def status_text(st, now):
     behind = [r["name"] for r in st["repos"] if r["unpushed"]]
     if behind:
         bits.append("not pushed in " + ", ".join(behind))
+    if st.get("oom_kills"):
+        bits.append(f"{plural(st['oom_kills'], 'process')} killed for memory since its container started".replace("processs", "processes"))
     if st["stale"]:
         bits.append(f"as of {ago(st['written'], now)} ago (stale)")
     return " · ".join(bits)
@@ -575,7 +636,7 @@ def outside_info(name, now=None):
         "done": False, "paused": False, "bootstrapped": False, "tasks": None,
         "commits": st["commits"], "commit_count": st["commit_count"] if st["commit_count"] is not None else len(st["commits"]),
         "locks": [], "pending_messages": 0, "notes_tail": "", "agents": [], "workers": 0, "chat": None,
-        "tools": [], "files": [], "docker_ok": True, "cost": 0, "cost_24h": 0, "cost_plan": 0, "cost_plan_24h": 0,
+        "tools": [], "files": [], "services": [], "limits": "", "docker_ok": True, "cost": 0, "cost_24h": 0, "cost_plan": 0, "cost_plan_24h": 0,
         "auth": auth_info(), "model": "", "branch": st["branch"] or "main", "workspace": False, "created": None,
         "history": [], "tasks_per_hour": None, "eta_seconds": None, "messages": [],
         "activity": [{"time": c["time"], "author": c["author"]} for c in st["commits"] if now - c["time"] < 86400],
@@ -867,6 +928,8 @@ def project_info(pdir, now=None, rich=False):
         "workers": n_agents,
         "chat": chat,
         "tools": project_tools(pdir),
+        "services": project_services(pdir, dock is not None),
+        "limits": project_limits(env),
         "files": project_files(pdir),
         "docker_ok": dock is not None,
         # Claude Code's estimates at API prices. The plan part is usage of the subscription, not a bill.
@@ -1008,6 +1071,10 @@ def render_text(projects, now):
                 # The Claude app files the control room under its folder's name, which is this project's.
                 out.append(f"      in the Claude app: this agent's sessions are titled \"{p['name']}...\" (environment"
                            f" {p['name']}:repo); the control room's are titled \"Control room\" or \"control-room-...\"")
+        for s in p.get("services") or []:
+            out.append("  " + service_text(s, p["name"]))
+        if p.get("limits"):
+            out.append(f"  limits of its own, per agent container: {p['limits']}")
         if p["tools"]:
             out.append("  tools: " + ", ".join(p["tools"]))
         if p["files"]:
