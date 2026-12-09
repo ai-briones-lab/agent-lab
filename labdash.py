@@ -449,6 +449,9 @@ def attention(p, now):
     if kills:
         out.append(("warn", f"The chat agent's container reached its memory limit: {plural(kills, 'process')} killed since it started"
                     f" (./lab limits {p['name']}).".replace("processs", "processes")))
+    heavy = labstat.steering_text((p.get("chat") or {}).get("status") or {})
+    if heavy:
+        out.append(("warn", f"The chat agent's own files have grown ({heavy}): ask it to run /tidy, which reports what is finished or outdated in them."))
     if p["workers"] and active and not p["auth"][p["auth"]["mode"]]:
         out.append(("bad", "No credential is stored for the workers (./lab auth status)."))
     if p["tasks"] and "error" in p["tasks"]:

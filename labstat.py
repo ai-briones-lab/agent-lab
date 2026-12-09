@@ -554,7 +554,24 @@ def read_status(path, now):
             "headline": text(raw.get("headline"), 200), "sessions": num(raw.get("sessions"), 1000),
             "commits": commits, "commit_count": num(raw.get("commit_count")), "branch": text(raw.get("branch"), 60),
             "unpushed": num(raw.get("unpushed")), "dirty": num(raw.get("dirty")), "agents": agents, "repos": repos,
-            "oom_kills": num(raw.get("oom_kills"))}
+            "oom_kills": num(raw.get("oom_kills")),
+            "steering_bytes": num(raw.get("steering_bytes"), 10 ** 8), "state_lines": num(raw.get("state_lines"), 10 ** 6)}
+
+
+# Past these, a project's steering files hold more than what is open and true in every
+# session: every session of the agent reads them, and old lines in them mislead it.
+STEERING_MAX = 12000   # bytes of the workspace's CLAUDE.md, rules without paths and memory index
+STATE_MAX = 40         # lines of .planning/STATE.md (the workspace's template says under 20)
+
+
+def steering_text(st):
+    """What to say when a chat agent's steering files have grown, or ''."""
+    bits = []
+    if (st.get("steering_bytes") or 0) > STEERING_MAX:
+        bits.append(f"reads {st['steering_bytes'] // 1000} KB of its own instructions at each start")
+    if (st.get("state_lines") or 0) > STATE_MAX:
+        bits.append(f"state file of {st['state_lines']} lines")
+    return ", ".join(bits)
 
 
 def repo_text(r, now):
@@ -606,6 +623,9 @@ def status_text(st, now):
         bits.append("not pushed in " + ", ".join(behind))
     if st.get("oom_kills"):
         bits.append(f"{plural(st['oom_kills'], 'process')} killed for memory since its container started".replace("processs", "processes"))
+    heavy = steering_text(st)
+    if heavy:
+        bits.append(heavy)
     if st["stale"]:
         bits.append(f"as of {ago(st['written'], now)} ago (stale)")
     return " · ".join(bits)

@@ -62,6 +62,28 @@ out="$(lab status demo 2>&1)" || fail "lab status failed: $out"
 [[ "$out" == *"  Parser half done"* ]] || fail "status does not show the headline: $out"
 [[ "$out" == *"3 subagents at work (reviewer, 2 tester)"* && "$out" == *"2 commits not pushed"* ]] || fail "status does not show the subagents and what is not pushed: $out"
 [[ "$out" != *stale* ]] || fail "a fresh file is called stale: $out"
+# What the agent reads at each start beyond the lab's block, and how long its state file is:
+# counted in the container, shown by the lab only when they have grown.
+mkdir -p "$T/work/.claude/rules" "$T/work/.planning" "$H/.claude/projects/${T//\//-}-work/memory"
+printf '%0100d' 0 > "$T/work/CLAUDE.md"; printf '%030d' 0 > "$T/work/.claude/rules/always.md"
+printf -- '---\npaths:\n  - "repo/**"\n---\n%0500d' 0 > "$T/work/.claude/rules/part.md"
+printf '%07d' 0 > "$H/.claude/projects/${T//\//-}-work/memory/MEMORY.md"; printf 'a\nb\nc\n' > "$T/work/.planning/STATE.md"
+box write_status
+[ "$(jq -c '[.steering_bytes, .state_lines]' "$F")" = '[137,3]' ] || fail "the status file does not count CLAUDE.md, rules without paths and the memory index, or the state's lines: $(jq -c '[.steering_bytes, .state_lines]' "$F")"
+status_file "$P/logs/chat/status.json" "$NOW"
+out="$(lab status demo 2>&1)"; [[ "$out" != *"instructions at each start"* && "$out" != *"state file of"* ]] || fail "small steering files are reported: $out"
+status_file "$P/logs/chat/status.json" "$NOW" '.steering_bytes = 31000 | .state_lines = 212'
+out="$(lab status demo 2>&1)"
+[[ "$out" == *"reads 31 KB of its own instructions at each start, state file of 212 lines"* ]] || fail "status does not show steering files that have grown: $out"
+out="$(cd "$L" && LAB_ROOT="$L" python3 -c 'import time, labstat, labdash
+print(labdash.attention(labstat.project_info(labstat.project_dir("demo")), time.time()))')"
+[[ "$out" == *"own files have grown"*"/tidy"* ]] || fail "the dashboard does not point out steering files that have grown: $out"
+status_file "$P/logs/chat/status.json" "$NOW" '.steering_bytes = "<b>" | .state_lines = -3'
+out="$(lab status demo 2>&1)" || fail "bad sizes break lab status: $out"
+[[ "$out" != *"<b>"* && "$out" != *"state file of"* ]] || fail "sizes that are no numbers are shown: $out"
+rm -rf "$T/work/.claude" "$T/work/.planning" "$T/work/CLAUDE.md"
+ok "the status file counts what the agent reads at each start and its state's lines; the lab says so when they have grown"
+
 status_file "$P/logs/chat/status.json" "$((NOW - 3600))"
 out="$(lab status demo 2>&1)"
 [[ "$out" == *"as of 1h00m ago (stale)"* && "$out" == *"Second thing"* ]] || fail "an old file is not shown as stale, with what it told: $out"
