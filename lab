@@ -426,12 +426,15 @@ workspace_tree() { # workspace_tree <name> <new folder>: a workspace with its fi
   # The code and further repositories ("lab repo") have their own git. The data they share
   # (data/) is not ignored: the workspace is where it gets its history.
   printf '/repo/\n/repos/\n' > "$r/.gitignore"
-  mkdir -p "$r/.claude/agents" "$r/.claude/skills" "$r/.claude/scripts" "$r/.agent" "$r/.planning/plans" "$r/.planning/decisions"
-  touch "$r/.claude/agents/.gitkeep" "$r/.claude/skills/.gitkeep" "$r/.claude/scripts/.gitkeep" \
-    "$r/.planning/plans/.gitkeep" "$r/.planning/decisions/.gitkeep"
+  mkdir -p "$r/.claude/agents" "$r/.claude/skills" "$r/.claude/scripts" "$r/.claude/rules" "$r/.agent" "$r/.planning/plans"
+  touch "$r/.claude/agents/.gitkeep" "$r/.claude/skills/.gitkeep" "$r/.claude/scripts/.gitkeep" "$r/.claude/rules/.gitkeep" \
+    "$r/.planning/plans/.gitkeep"
+  # What is open, and nothing else (templates/WORKSPACE.md): the agent rewrites both.
+  printf '# State\n\n## Waits for the human\n- Nothing.\n\n## In progress\n- Nothing yet.\n\n## Next\n- Nothing yet.\n' > "$r/.planning/STATE.md"
+  : > "$r/.planning/HEADLINE.md"
   # Claude Code asks before every write under .claude/, in any mode: through these links
-  # agents save skills, scripts and agent definitions without a prompt.
-  ln -s ../.claude/agents "$r/.agent/agents"; ln -s ../.claude/skills "$r/.agent/skills"; ln -s ../.claude/scripts "$r/.agent/scripts"
+  # agents save skills, scripts, agent definitions and rules without a prompt.
+  ln -s ../.claude/agents "$r/.agent/agents"; ln -s ../.claude/skills "$r/.agent/skills"; ln -s ../.claude/scripts "$r/.agent/scripts"; ln -s ../.claude/rules "$r/.agent/rules"
   git -C "$r" add -A
   git -C "$r" "${HUMAN[@]}" commit -q -m "$(human_msg "workspace of $name")"
 }

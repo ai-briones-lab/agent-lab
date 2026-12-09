@@ -57,7 +57,7 @@ old_origins "$P"
 [ "$(git --git-dir "$P/upstream.git" rev-parse main)" = "$(git -C "$T/src" rev-parse HEAD)" ] || fail "the code is not an unchanged copy"
 [ -d "$P/workspace.git" ] || fail "the project has no workspace repository"
 ws="$(tree "$P/workspace.git" main)"
-for f in CLAUDE.md .gitignore .agent/skills .agent/agents .agent/scripts .claude/skills/.gitkeep .planning/plans/.gitkeep .planning/decisions/.gitkeep; do
+for f in CLAUDE.md .gitignore .agent/skills .agent/agents .agent/scripts .agent/rules .claude/skills/.gitkeep .claude/rules/.gitkeep .planning/plans/.gitkeep .planning/STATE.md .planning/HEADLINE.md; do
   grep -qxF "$f" <<< "$ws" || fail "the workspace lacks $f: $ws"
 done
 [ "$(git --git-dir "$P/workspace.git" ls-tree main .agent/skills | cut -d' ' -f1)" = 120000 ] || fail ".agent/skills is not a link into .claude/"
