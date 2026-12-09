@@ -15,6 +15,8 @@ ENV DISABLE_AUTOUPDATER=1 \
     DISABLE_UPDATES=1
 
 COPY loop.sh /usr/local/bin/lab-loop
+# Skills every chat agent gets in its home (loop.sh, lab_skills).
+COPY skills /usr/local/share/lab/skills
 RUN chmod 755 /usr/local/bin/lab-loop \
  && mkdir -p /work && chmod 1777 /work
 

@@ -259,4 +259,29 @@ grep -q '^rm .*lab-demo-chat' "$CALLS" || fail "chat-stop --force did not remove
 rm -f "$CALLS.created"; lab chat demo >/dev/null 2>&1 || fail "lab chat after chat-stop --force failed"
 ok "the work in a container from before permanent folders moves to the project's folder, or the container stays"
 
-echo "PASS $passed/14"
+# Skills of the lab reach every chat agent through its home, at each start of its container.
+sk="$(sed -n '/^  lab_skills() {$/,/^  }$/p' "$SRC/worker/loop.sh")"
+[[ "$sk" == *"lab_skills()"* ]] || fail "lab_skills not found in worker/loop.sh"
+eval "$sk"
+grep -q '^  lab_skills 2>>' "$SRC/worker/loop.sh" || fail "the chat loop never calls lab_skills"
+grep -q '^COPY skills /usr/local/share/lab/skills$' "$SRC/worker/Dockerfile" || fail "the worker image does not carry the skills"
+for d in "$SRC"/worker/skills/*/; do
+  n="$(basename "$d")"
+  grep -qx "name: $n" "$d/SKILL.md" && grep -q '^description: ' "$d/SKILL.md" || fail "worker/skills/$n has no SKILL.md with its name and a description"
+done
+[ -f "$SRC/worker/skills/tidy/templates/CLAUDE.md" ] || fail "the skill tidy lost its templates"
+H6="$T/home6"; mkdir -p "$H6/.claude/skills/mine"; echo own > "$H6/.claude/skills/mine/SKILL.md"
+skills_run() { HOME="$H6" LAB_SKILLS="${1:-$SRC/worker/skills}" lab_skills; }
+skills_run || fail "lab_skills failed on a home without the skills"
+diff -r "$SRC/worker/skills/tidy" "$H6/.claude/skills/tidy" >/dev/null || fail "the skill tidy is not in the agent's home as the kit has it"
+echo "an older version" > "$H6/.claude/skills/tidy/SKILL.md"; echo left > "$H6/.claude/skills/tidy/stale.md"
+skills_run
+diff -r "$SRC/worker/skills/tidy" "$H6/.claude/skills/tidy" >/dev/null || fail "an older skill in the home was not replaced by the kit's"
+[ "$(cat "$H6/.claude/skills/mine/SKILL.md")" = own ] || fail "the agent's own skill was touched"
+before="$(stat -c %Y "$H6/.claude/skills/tidy/SKILL.md")"; sleep 1; skills_run
+[ "$(stat -c %Y "$H6/.claude/skills/tidy/SKILL.md")" = "$before" ] || fail "an unchanged skill is written again at each start"
+skills_run "$T/no-skills-here" || fail "an image without skills stops the chat loop"
+[ -z "$(ls "$H6/.claude/skills" | grep tmp)" ] || fail "lab_skills left a temporary folder"
+ok "the lab's skills are in a chat agent's home at each start: a newer one replaces the older, the agent's own stay"
+
+echo "PASS $passed/15"

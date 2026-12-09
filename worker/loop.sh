@@ -604,6 +604,23 @@ EOF
     if cmp -s "$t" "$f"; then rm -f "$t"; else mv -f "$t" "$f"; fi
   }
   chat_notes 2>>"$LOGS/loop.err"
+  # Skills the lab gives every chat agent (worker/skills/ in the kit, in the image under
+  # /usr/local/share/lab/skills) go into its home at each start, where every session of
+  # every project finds them: an upgrade of the lab reaches the agents this way, and the
+  # lab never writes into /work. A skill of that name in the home is replaced; the
+  # agent's other skills, there and in its workspace, are left alone.
+  lab_skills() {
+    local src="${LAB_SKILLS:-/usr/local/share/lab/skills}" d n to
+    [ -d "$src" ] || return 0
+    for d in "$src"/*/; do
+      [ -f "$d/SKILL.md" ] || continue
+      n="$(basename "$d")"; to="$HOME/.claude/skills/$n"
+      ! diff -rq "$d" "$to" >/dev/null 2>&1 || continue
+      mkdir -p "$HOME/.claude/skills" && rm -rf "$to.tmp.$$" && cp -r "$d" "$to.tmp.$$" || { rm -rf "$to.tmp.$$"; return 1; }
+      rm -rf "$to" && mv "$to.tmp.$$" "$to"
+    done
+  }
+  lab_skills 2>>"$LOGS/loop.err"
   share_login
   # Remote Control redraws its screen into the log all day (over a megabyte an hour): start
   # it over when it gets large. ./lab status only reads its last lines.
