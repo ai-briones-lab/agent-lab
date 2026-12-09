@@ -67,4 +67,24 @@ chmod +x "$T/bin/claude"
   || fail "the control room's sessions do not get the plugin: '$(cat "$T/seen" 2>/dev/null)'"
 ok "the control room loads the plugin, beside the ones already set"
 
+# The control room's CLAUDE.md is loaded in every one of its sessions: procedures are skills,
+# which load when their command comes up. The table in CLAUDE.md and the folders must agree.
+C="$SRC/CLAUDE.md"
+[ "$(wc -c < "$C")" -le 12000 ] || fail "CLAUDE.md is over 12000 bytes: a procedure that is used now and then belongs in a skill (.claude/skills/)"
+table="$(grep -oE '\| `lab-[a-z-]+` \|$' "$C" | grep -oE 'lab-[a-z-]+' | sort)"
+[ -n "$table" ] || fail "CLAUDE.md names no skills"
+for n in $table; do
+  f="$SRC/.claude/skills/$n/SKILL.md"
+  [ -f "$f" ] && [ "$(sed -n 1p "$f")" = "---" ] && grep -qx "name: $n" "$f" && grep -q '^description: .\{40,\}' "$f" \
+    || fail "the skill $n that CLAUDE.md names is missing, or has no name and description"
+  ! grep -q '^disable-model-invocation' "$f" || fail "the control room could not load the skill $n by itself"
+done
+have="$(cd "$SRC/.claude/skills" && grep -L '^disable-model-invocation: true' */SKILL.md | sed 's|/SKILL.md||' | sort)"
+[ "$have" = "$table" ] || fail "skills and the table in CLAUDE.md differ: table '$table', folders '$have'"
+# What must hold before any skill is loaded stays in CLAUDE.md.
+for must in 'secrets/' 'auth set' 'approval prompt' "projects/<name>/work" 'dangerously-skip-permissions'; do
+  grep -qF -- "$must" "$C" || fail "CLAUDE.md lost a rule that holds in every session: $must"
+done
+ok "the control room's procedures are skills that its CLAUDE.md names, and the rules stay in CLAUDE.md"
+
 echo "PASS $passed"

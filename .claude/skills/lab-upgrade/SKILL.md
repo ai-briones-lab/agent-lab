@@ -1,0 +1,12 @@
+---
+name: lab-upgrade
+description: How the control room installs a new version of the lab itself (./lab upgrade, --apply, --rollback): where the version comes from, the preview, the approval, what running agents and sessions keep. Read before running ./lab upgrade and when the user asks to change the lab's own code.
+---
+# Upgrade the lab itself
+
+The lab's own code is developed by the chat agent of one project, the one named by `LAB_UPGRADE_PROJECT` (set in `lab.conf.local`, otherwise in `lab.conf`, where the default is `agent-lab`). `./lab upgrade` names where the next version comes from in its output (`<project> has: ...` or `<project> has nothing newer`; once that project has a deploy key, `<owner/repository> on GitHub has: ...`, because its agent then pushes to GitHub itself and only what is there gets installed: if the agent says it has something ready that the upgrade does not show, it has not pushed it to GitHub). The name is not always that of this folder or of the GitHub repository: read it, don't assume it. Never edit the lab's files here (`lab`, `*.py`, `worker/`, `tests/`, `CLAUDE.md`, `.claude/`): ask that agent to make the change with `./lab ask <that project> "..."` (or the user tells it in the Claude app), then install it.
+1. `./lab upgrade` shows the commits waiting in the project and runs nothing. If that project has neither a deploy key nor shared repositories, the commits are read from its chat agent's folder through its container: when the command says that the agent is not running, start it (`./lab chat <that project>`) and run the upgrade again. Summarize them for the user in a few lines, and always mention a NOTE about changed control room instructions or permissions.
+2. When the user agrees, run the `./lab upgrade --apply <commit>` line it printed, alone. The user gets one approval prompt. It tests that commit and installs it only if every test passes; report the last lines either way.
+3. If it says BLOCKED or a test fails, nothing was changed: pass the reason on to the project's agent or the user. Don't work around it.
+4. `./lab upgrade --rollback` goes back to the version before the last upgrade. Only when the user asks.
+New instructions and permissions apply to control-room sessions started after the upgrade: the user opens a new session, or asks for `./lab control --restart`. Running agents keep the previous worker image until restarted (`./lab stop` and `./lab start`; for a chat agent, `./lab chat-stop` and `./lab chat`).

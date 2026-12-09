@@ -214,10 +214,10 @@ p = json.load(open(sys.argv[1]))["permissions"]
 assert "Bash(./lab key *--add*)" in p["ask"]
 assert "Read(./secrets/**)" in p["deny"]
 PY
-grep -q 'lab key <name> --add' "$SRC/CLAUDE.md" && grep -q 'lab key <name> --add' "$SRC/README.md" && lab help 2>&1 | grep -q 'lab key <name> --add' \
-  || fail "--add is missing from CLAUDE.md, README.md or the usage"
-grep -q 'lab key <name> --write' "$SRC/CLAUDE.md" && grep -q 'lab key <name> --write' "$SRC/README.md" && lab help 2>&1 | grep -q 'lab key <name> --write' \
-  || fail "--write is missing from CLAUDE.md, README.md or the usage"
+grep -q 'lab key <name> --add' "$SRC/.claude/skills/lab-github/SKILL.md" && grep -q 'lab key <name> --add' "$SRC/README.md" && lab help 2>&1 | grep -q 'lab key <name> --add' \
+  || fail "--add is missing from the control room's skill lab-github, README.md or the usage"
+grep -q 'lab key <name> --write' "$SRC/.claude/skills/lab-github/SKILL.md" && grep -q 'lab key <name> --write' "$SRC/README.md" && lab help 2>&1 | grep -q 'lab key <name> --write' \
+  || fail "--write is missing from the control room's skill lab-github, README.md or the usage"
 grep -q 'key $PROJECT --add' "$SRC/worker/loop.sh" || fail "the chat agent is not told that the lab can add its key"
 ok "adding a key asks for the human's approval, and the instructions and usage say how"
 
