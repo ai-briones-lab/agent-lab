@@ -1,6 +1,6 @@
 # Backlog: ideas and findings from before the lab developed itself
 
-Collected while the lab was set up and its first projects ran. None of it is scheduled: the plan lives in `DEVELOPING.md`. Take items from here into the plan when they fit, and delete them here once they are planned or done.
+Collected while the lab was set up and its first projects ran. None of it is scheduled, and neither is the list of what is not built in `DEVELOPING.md`: the human decides what comes next. Take items from here when they fit, and delete them here once they are planned or done.
 
 ## What the human asked for, in their words
 - Capabilities first (agents that really work, control from the phone), the dashboard last.
@@ -34,7 +34,7 @@ Today agents talk only through files in git. The idea of direct messages (one co
 
 ## Inner and outer repository: what is left
 Built on 2026-11-30 for new projects, for `lab team` and for chat agents (`README.md`, "How a project runs"; `DEVELOPING.md`). Left open:
-- Migration of projects from before workspaces: planned, as a dashboard command (`DEVELOPING.md`, item 0).
+- Migration of projects from before workspaces: planned, as a dashboard command (`DEVELOPING.md`, "What is not built").
 - Backup: the workspace never leaves the server and `./lab rm` deletes it. Decide where a copy goes and when.
 - The `nabla-poker` trial (a private repository in the chat agent's home, by hand): that agent was never asked what worked. Its project is of the older layout; ask it when it is migrated.
 - A team's branch is never brought up to `main` by the lab: the chat agent merges. A team started long after the branch was made works on old code until someone does.
