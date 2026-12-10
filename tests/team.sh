@@ -112,6 +112,7 @@ fns="$(sed -n -e '/^fresh_clones() {$/,/^}$/p' -e '/^kept_clones() {$/,/^}$/p' -
   -e '/^pending_messages() {$/,/^}$/p' -e '/^all_claimed() {$/,/^}$/p' "$SRC/worker/loop.sh")"
 for f in fresh_clones kept_clones move_memory trust_dir all_claimed; do [[ "$fns" == *"$f() {"* ]] || fail "$f not found in worker/loop.sh"; done
 eval "$fns"
+lab_all() { local t; lab_notes; for t in $(lab_topic list); do lab_topic "$t"; done; }   # all an agent is told: the block, and the skills it names
 grep -q '^if \[ -d "\$OUTER" \] || { \[ "\${MODE:-}" = chat \] && \[ -d /work/.git \]; }; then ROOT=/work; else ROOT="\$WORK"; fi$' "$SRC/worker/loop.sh" || fail "sessions no longer start in the workspace when the project has one"
 grep -q '^  cd "\$ROOT" || continue$' "$SRC/worker/loop.sh" && grep -q '^  trust_dir "\$ROOT"' "$SRC/worker/loop.sh" || fail "a worker session does not start in a trusted workspace: its CLAUDE.md would not be read"
 worker() { # worker <n>: fresh clones for agent n, as its loop makes them
@@ -189,13 +190,13 @@ echo newer > "$HOME/.claude/projects/-work/memory/MEMORY.md"; ROOT=/work WORK=/w
 [ "$(cat "$HOME/.claude/projects/-work/memory/MEMORY.md")" = newer ] || fail "the memory was copied a second time, over what the agent wrote since"
 trust_dir /work; trust_dir /work
 [ "$(jq -r '.projects["/work"].hasTrustDialogAccepted' "$HOME/.claude.json")" = true ] || fail "the workspace is not trusted: Claude Code would not read its CLAUDE.md"
-notes="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^key_repos() {$/,/^}$/p' -e '/^remote_for() {$/,/^}$/p' -e '/^  lab_notes() {$/,/^  }$/p' "$SRC/worker/loop.sh")"; eval "$notes"
-got="$(PROJECT=demo ROOT=/work LAB_TOOLS= lab_notes)"
+notes="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^key_repos() {$/,/^}$/p' -e '/^remote_for() {$/,/^}$/p' -e '/^  lab_facts() {$/,/^  }$/p' -e '/^  lab_notes() {$/,/^  }$/p' -e '/^  lab_topic() {$/,/^  }$/p' -e '/^  topic_skills() {$/,/^  }$/p' "$SRC/worker/loop.sh")"; eval "$notes"
+got="$(PROJECT=demo ROOT=/work LAB_TOOLS= lab_all)"
 for want in '`/work` is the **workspace**' '`/work/repo` is the **code**' 'projects/demo/workspace.git' './lab team demo --spec FILE' '/work/.lab/branch' 'git -C /work/repo log main..origin/team' \
-            '· from the lead' 'whatever is in it gets published with it' 'start subagents of your own with the Agent tool' '`.agent/agents/`' 'A worker team is the other way, and optional' 'git -C /work/repo status' 'in both repositories'; do
+            '· from the lead' 'whatever is in it gets published with it' 'start subagents of your own with the Agent tool' '`.agent/agents/`' 'A worker team is optional' 'git -C /work/repo status' 'in both repositories'; do
   [[ "$got" == *"$want"* ]] || fail "a chat agent with a workspace is not told: $want"
 done
-[[ "$(PROJECT=demo ROOT=/work/repo LAB_TOOLS= lab_notes)" != *workspace* ]] || fail "a chat agent without a workspace is told about one"
+[[ "$(PROJECT=demo ROOT=/work/repo LAB_TOOLS= lab_all)" != *workspace* ]] || fail "a chat agent without a workspace is told about one"
 facts="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^key_repos() {$/,/^}$/p' -e '/^remote_for() {$/,/^}$/p' -e '/^facts_lines() {$/,/^}$/p' "$SRC/worker/loop.sh")"; eval "$facts"
 got="$(AGENT_ID=2 PROJECT=demo ROOT=/work BRANCH=team LAB_TOOLS= facts_lines)"
 [[ "$got" == *'the code in `/work/repo` (branch `team`)'* && "$got" == *'never one in the other'* ]] || fail "a worker is not told about its two repositories: $got"

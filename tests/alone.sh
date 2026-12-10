@@ -203,17 +203,18 @@ out="$(lab view demo 2>&1)" || fail "lab view failed once the project has reposi
 ok "lab team makes the two repositories from the agent's committed main and workspace, and says how the agent reaches them"
 
 # --- the container's side: the agent's clones take the new repositories as remotes
-fns="$(sed -n -e '/^kept_clones() {$/,/^}$/p' -e '/^remote_for() {$/,/^}$/p' -e '/^late_remote() {$/,/^}$/p' -e '/^tools_text() {$/,/^}$/p' -e '/^key_repos() {$/,/^}$/p' -e '/^  lab_notes() {$/,/^  }$/p' "$SRC/worker/loop.sh")"
+fns="$(sed -n -e '/^kept_clones() {$/,/^}$/p' -e '/^remote_for() {$/,/^}$/p' -e '/^late_remote() {$/,/^}$/p' -e '/^tools_text() {$/,/^}$/p' -e '/^key_repos() {$/,/^}$/p' -e '/^  lab_facts() {$/,/^  }$/p' -e '/^  lab_notes() {$/,/^  }$/p' -e '/^  lab_topic() {$/,/^  }$/p' -e '/^  topic_skills() {$/,/^  }$/p' "$SRC/worker/loop.sh")"
 for f in kept_clones remote_for late_remote lab_notes; do [[ "$fns" == *"$f() {"* ]] || fail "$f not found in worker/loop.sh"; done
 eval "$fns"
+lab_all() { local t; lab_notes; for t in $(lab_topic list); do lab_topic "$t"; done; }   # all an agent is told: the block, and the skills it names
 box() { ROOT="${ROOT_IS:-/work}" WORK="$P/work/repo" PROJECT=demo LAB_TOOLS= KEYDIR="${KEYDIR_IS:-$T/nokeys}" FILES="$T/nofiles" "$@"; }
-alone="$(UPSTREAM="$T/none" OUTER="$T/none" box lab_notes)"
+alone="$(UPSTREAM="$T/none" OUTER="$T/none" box lab_all)"
 for want in 'It has no remote' 'This project has no worker team, and so no repository' 'What others see is the `main` you have committed in `/work/repo`' 'asks git in this container' './lab publish demo'; do
   [[ "$alone" == *"$want"* ]] || fail "an agent alone is not told: $want"
 done
 [[ "$alone" != *"/upstream"* && "$alone" != *"/outer"* && "$alone" != *"upstream.git"* ]] || fail "an agent alone is told about repositories it does not have"
 mkdir -p "$T/keys"; echo "write acme/demo" > "$T/keys/repos"
-keyed="$(KEYDIR_IS="$T/keys" UPSTREAM="$T/none" OUTER="$T/none" box lab_notes)"
+keyed="$(KEYDIR_IS="$T/keys" UPSTREAM="$T/none" OUTER="$T/none" box lab_all)"
 [[ "$keyed" == *'remote add origin git@github.com:acme/demo.git'* && "$keyed" != *'remote rename origin lab'* && "$keyed" == *"the lab keeps no copy"* ]] || fail "an agent alone with a key is not told to make GitHub its origin"
 git -C "$P/work/repo" remote add origin "git@github.com:acme/demo.git"     # as an agent with a key has it
 ROOT_IS="$P/work" UPSTREAM="$P/upstream.git" OUTER="$P/workspace.git" box kept_clones 2>"$T/clone.err" || fail "kept_clones failed: $(cat "$T/clone.err")"
@@ -225,7 +226,7 @@ git -C "$P/work" pull -q 2>"$T/pull.err" || fail "the agent cannot pull the team
 [ "$(git -C "$P/work/repo" rev-parse lab/team)" = "$(git -C "$P/work/repo" rev-parse main)" ] && [ -f "$P/work/repo/DRAFT.md" ] || fail "the team's branch is not visible, or the agent's files were touched"
 before="$(git -C "$P/work/repo" remote | sort | tr '\n' ' ')"; ROOT_IS="$P/work" UPSTREAM="$P/upstream.git" OUTER="$P/workspace.git" box kept_clones
 [ "$(git -C "$P/work/repo" remote | sort | tr '\n' ' ')" = "$before" ] || fail "a second start added remotes again"
-led="$(KEYDIR_IS="$T/keys" UPSTREAM="$P/upstream.git" OUTER="$P/workspace.git" box lab_notes)"
+led="$(KEYDIR_IS="$T/keys" UPSTREAM="$P/upstream.git" OUTER="$P/workspace.git" box lab_all)"
 [[ "$led" == *'Its remote `lab` is `/upstream`'* && "$led" == *'git -C /work/repo log main..lab/team'* && "$led" == *'git push lab HEAD:team'* ]] || fail "the agent is not told the name its clone has for the team's repository"
 if (ROOT="$T/empty/repo" WORK="$T/empty/repo" UPSTREAM="$T/none" OUTER="$T/none" kept_clones 2>"$T/clone.err"); then fail "a chat agent started without any code"; fi
 grep -q 'no repository to clone it from' "$T/clone.err" || fail "a missing folder is not explained: $(cat "$T/clone.err")"
@@ -253,7 +254,7 @@ agent "$P/work/repo" AFTER.md after "after the retirement"
 lab view demo >/dev/null 2>&1 && [ -f "$P/view/AFTER.md" ] && [ -f "$P/view/team.txt" ] || fail "after the retirement the view is not read from the agent's folder"
 [[ "$(lab status demo 2>&1)" == *"chat only"* ]] || fail "lab status still shows a team: $(lab status demo 2>&1)"
 git -C "$P/work/repo" remote set-url lab /upstream; git -C "$P/work" remote set-url origin /outer   # what the agent's clones name in a container
-gone="$(UPSTREAM="$T/none" OUTER="$T/none" box lab_notes)"
+gone="$(UPSTREAM="$T/none" OUTER="$T/none" box lab_all)"
 [[ "$gone" == *'these remotes still name them: `lab` of `/work/repo` `origin` of `/work`'* && "$gone" == *'git remote remove <name>'* ]] || fail "the agent is not told that its remotes name repositories that are gone"
 out="$(lab team demo --spec "$SRC/templates/SPEC.example.md" --no-start 2>&1)" || fail "a later team failed: $out"
 [ "$(git --git-dir "$P/upstream.git" rev-parse main)" = "$(git -C "$P/work/repo" rev-parse main)" ] || fail "a later team does not start from the agent's main"

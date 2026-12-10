@@ -110,9 +110,10 @@ out="$(lab key demo --read Other/tools.x 2>&1)" || fail "a write key could not b
 ok "lab key --write adds a key of its own for a second repository to push to, and leaves the code's alone"
 
 # --- inside the container: ssh and git are set up from /keys, and the agent is told
-fns="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^key_repos() {$/,/^}$/p' -e '/^remote_for() {$/,/^}$/p' -e '/^  github_keys() {$/,/^  }$/p' -e '/^  lab_notes() {$/,/^  }$/p' "$SRC/worker/loop.sh")"
+fns="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^key_repos() {$/,/^}$/p' -e '/^remote_for() {$/,/^}$/p' -e '/^  github_keys() {$/,/^  }$/p' -e '/^  lab_facts() {$/,/^  }$/p' -e '/^  lab_notes() {$/,/^  }$/p' -e '/^  lab_topic() {$/,/^  }$/p' -e '/^  topic_skills() {$/,/^  }$/p' "$SRC/worker/loop.sh")"
 for f in key_repos github_keys lab_notes; do [[ "$fns" == *"$f() {"* ]] || fail "$f not found in worker/loop.sh"; done
 eval "$fns"
+lab_all() { local t; lab_notes; for t in $(lab_topic list); do lab_topic "$t"; done; }   # all an agent is told: the block, and the skills it names
 H="$T/home"; mkdir -p "$H"; : > "$H/.gitconfig"
 box() { HOME="$H" GIT_CONFIG_GLOBAL="$H/.gitconfig" KEYDIR="${KEYDIR_IS:-$K/demo}" GH_HOST=github.com LOGS="$T" PROJECT=demo ROOT=/work LAB_TOOLS= "$@"; }
 box github_keys || fail "github_keys failed"
@@ -129,15 +130,15 @@ url() { box git ls-remote --get-url "$1"; }
 [ "$(url git@github.com:Acme/demo-two.git)" = "git@github.com:Acme/demo-two.git" ] || fail "a repository without a key is sent through another one's key"
 [ "$(box git config --global core.sshCommand)" = "ssh -F $H/.ssh/lab_config" ] || fail "git is not given the ssh configuration by name"
 box github_keys; [ "$(box git config --global --get-all include.path | wc -l)" = 1 ] || fail "a second start added a second include to the git settings"
-got="$(box lab_notes)"
+got="$(box lab_all)"
 for want in 'deploy key for the code'"'"'s repository, `git@github.com:Acme/demo.git`, with write access' 'for a second repository: `git@github.com:Acme/demo-data.git`' 'ssh host `lab-key-Acme--demo-data`' 'a repository of its own' 'the code'"'"'s key cannot push here' 'remote rename origin lab' 'git -C /work/repo remote add origin git@github.com:Acme/demo.git' \
             '`./lab publish` is not used for this project' './lab key demo' 'Read-only deploy keys: `git@github.com:Other/tools.x.git`' 'no GitHub token and no `gh`' 'they are your remotes'; do
   [[ "$got" == *"$want"* ]] || fail "a chat agent with a deploy key is not told: $want"
 done
-got="$(KEYDIR_IS="$T/nokeys" box lab_notes)"
-[[ "$got" == *'./lab publish demo'* && "$got" == *'./lab key demo'* && "$got" != *"deploy key for the code's repository"* && "$got" != *'second repository'* && "$got" == *'They are your only remotes'* ]] \
+got="$(KEYDIR_IS="$T/nokeys" box lab_all)"
+[[ "$got" == *'./lab publish demo'* && "$got" == *'./lab key demo'* && "$got" != *"deploy key for the code's repository"* && "$got" != *'for a second repository: `git@'* && "$got" == *'They are your only remotes'* ]] \
   || fail "a chat agent without a key is not told how its code reaches GitHub today, and that a key would change it"
-got="$(KEYDIR_IS="$K/codeless" box lab_notes)"
+got="$(KEYDIR_IS="$K/codeless" box lab_all)"
 [[ "$got" == *'./lab publish demo'* && "$got" == *'for a second repository: `git@github.com:Acme/shared.git`'* && "$got" != *"deploy key for the code's repository"* ]] \
   || fail "a chat agent with a key for a second repository only is not told both: how its code is published, and where it pushes itself"
 KEYDIR_IS="$T/nokeys" box github_keys || fail "github_keys fails without keys"

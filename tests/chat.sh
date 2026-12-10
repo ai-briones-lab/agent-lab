@@ -132,7 +132,7 @@ ok "every session in a chat container gets a free hand from the user settings, o
 
 # What a chat agent is told about its surroundings: a block in its memory file, written by
 # worker/loop.sh at each start. These are the questions an agent had to ask before.
-notes="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^key_repos() {$/,/^}$/p' -e '/^remote_for() {$/,/^}$/p' -e '/^  lab_notes() {$/,/^  }$/p' -e '/^  chat_notes() {$/,/^  }$/p' "$SRC/worker/loop.sh")"
+notes="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^key_repos() {$/,/^}$/p' -e '/^remote_for() {$/,/^}$/p' -e '/^  lab_facts() {$/,/^  }$/p' -e '/^  lab_notes() {$/,/^  }$/p' -e '/^  lab_topic() {$/,/^  }$/p' -e '/^  topic_skills() {$/,/^  }$/p' -e '/^  chat_notes() {$/,/^  }$/p' "$SRC/worker/loop.sh")"
 [[ "$notes" == *"tools_text()"* && "$notes" == *"lab_notes()"* && "$notes" == *"chat_notes()"* ]] || fail "tools_text, lab_notes or chat_notes not found in worker/loop.sh"
 eval "$notes"
 grep -q '^  chat_notes 2>>' "$SRC/worker/loop.sh" || fail "the chat loop never calls chat_notes"
@@ -141,7 +141,8 @@ printf 'my own rule\n\nDocuments the human gives this project without putting th
 # KEYDIR: the project has no deploy key here, whatever the machine the test runs on has in /keys.
 notes_run() { HOME="$H5" PROJECT=demo FILES="$T/nofiles-here" KEYDIR="$T/nokeys-here" LAB_TOOLS="${1-}" chat_notes; }
 notes_run "ffmpeg graphviz"
-told() { grep -qF -- "$1" "$M" || fail "a chat agent is not told: $1"; }
+# told: in the block or in one of the skills it names.
+told() { grep -rqF -- "$1" "$M" "$H5/.claude/skills" || fail "a chat agent is not told: $1"; }
 told 'projects/demo/upstream.git'                    # what origin is
 told 'projects/demo/work'                            # the folder lasts, like origin and the home
 told 'stays through a restart, `./lab chat-stop`'
@@ -259,6 +260,34 @@ grep -q '^rm .*lab-demo-chat' "$CALLS" || fail "chat-stop --force did not remove
 rm -f "$CALLS.created"; lab chat demo >/dev/null 2>&1 || fail "lab chat after chat-stop --force failed"
 ok "the work in a container from before permanent folders moves to the project's folder, or the container stays"
 
+# The block is read by every session of every project, so it holds what is true in every one
+# and stays short; what is needed now and then is a skill the block names, written beside it.
+H7="$T/home7"; M7="$H7/.claude/CLAUDE.md"; mkdir -p "$T/ws7/repo"   # a project with a workspace, in a home of its own
+run7() { HOME="$H7" PROJECT=demo ROOT=/work WORK="$T/ws7/repo" UPSTREAM="$T/none" OUTER="$T/none" FILES="$T/nofiles-here" KEYDIR="$T/nokeys-here" SERVICES="$T/nosvc" LAB_TOOLS="${1-}" chat_notes; }
+core() { grep -qF -- "$1" "$M7" || fail "the block every session reads lacks: $1"; }
+run7 "ffmpeg"
+[ "$(wc -c < "$M7")" -le 9500 ] || fail "the lab's block is $(wc -c < "$M7") bytes: what is not needed in every session belongs in a skill (lab_topic in worker/loop.sh)"
+for must in '--no-verify' 'git commit --amend --no-edit' "Don't use the human's name or e-mail" 'Never ask for a token in the chat' 'git add <paths>' \
+            'worktree add' 'ListAgents' 'You cannot run `./lab`' 'permanent folder' 'gone when the container is recreated' 'HEADLINE.md' '`.planning/STATE.md` to what is open' 'There is no browser'; do core "$must"; done
+named="$(grep -oE 'skill `lab-[a-z-]+`' "$M7" | grep -oE 'lab-[a-z-]+' | sort -u)"
+have="$(cd "$H7/.claude/skills" && ls -d lab-* | sort)"
+[ -n "$named" ] && [ "$named" = "$have" ] || fail "the skills the block names and the ones written differ: named '$named', written '$have'"
+for n in $have; do
+  f="$H7/.claude/skills/$n/SKILL.md"
+  [ "$(sed -n 1p "$f")" = "---" ] && [ "$(sed -n 2p "$f")" = "name: $n" ] && [ "$(sed -n 4p "$f")" = "---" ] || fail "the skill $n has no frontmatter with its name"
+  d="$(sed -n 's/^description: //p' "$f")"
+  [ "${#d}" -ge 80 ] && [[ "$d" != *": "* && "$d" != *"#"* && "$d" == *"Read "* ]] || fail "the description of $n would not parse as one line of YAML, or does not say when to read it: $d"
+  grep -q 'project "demo"' "$f" || fail "the skill $n does not say which project its facts are of"
+  ! grep -q 'this block' "$f" || fail "the skill $n speaks of itself as the block"
+done
+grep -q 'ffmpeg' "$H7/.claude/skills/lab-container/SKILL.md" || fail "the container skill does not name the project's tools"
+before="$(stat -c %Y%i "$H7/.claude/skills/lab-container/SKILL.md")"; sleep 1; run7 "ffmpeg"
+[ "$(stat -c %Y%i "$H7/.claude/skills/lab-container/SKILL.md")" = "$before" ] || fail "an unchanged skill is written again every time"
+run7 "ffmpeg graphviz"
+grep -q 'ffmpeg graphviz' "$H7/.claude/skills/lab-container/SKILL.md" || fail "a skill does not follow what changed in the project"
+[ -z "$(find "$H7/.claude/skills" -name '*.tmp.*')" ] || fail "writing the skills left temporary files"
+ok "the block holds what is true in every session and stays short; the rest is in skills it names, written for the project"
+
 # Skills of the lab reach every chat agent through its home, at each start of its container.
 sk="$(sed -n '/^  lab_skills() {$/,/^  }$/p' "$SRC/worker/loop.sh")"
 [[ "$sk" == *"lab_skills()"* ]] || fail "lab_skills not found in worker/loop.sh"
@@ -284,4 +313,4 @@ skills_run "$T/no-skills-here" || fail "an image without skills stops the chat l
 [ -z "$(ls "$H6/.claude/skills" | grep tmp)" ] || fail "lab_skills left a temporary folder"
 ok "the lab's skills are in a chat agent's home at each start: a newer one replaces the older, the agent's own stay"
 
-echo "PASS $passed/15"
+echo "PASS $passed/16"

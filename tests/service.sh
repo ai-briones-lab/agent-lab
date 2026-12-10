@@ -158,18 +158,19 @@ lab rm demo --yes >/dev/null 2>&1 || fail "lab rm failed"
 ok "lab rm removes the service with the project"
 
 # --- inside the container: the agent is told what it has
-fns="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^key_repos() {$/,/^}$/p' -e '/^remote_for() {$/,/^}$/p' -e '/^  lab_notes() {$/,/^  }$/p' "$SRC/worker/loop.sh")"
+fns="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^key_repos() {$/,/^}$/p' -e '/^remote_for() {$/,/^}$/p' -e '/^  lab_facts() {$/,/^  }$/p' -e '/^  lab_notes() {$/,/^  }$/p' -e '/^  lab_topic() {$/,/^  }$/p' -e '/^  topic_skills() {$/,/^  }$/p' "$SRC/worker/loop.sh")"
 [[ "$fns" == *"lab_notes() {"* ]] || fail "lab_notes not found in worker/loop.sh"
 eval "$fns"
+lab_all() { local t; lab_notes; for t in $(lab_topic list); do lab_topic "$t"; done; }   # all an agent is told: the block, and the skills it names
 mkdir -p "$T/services" "$T/home" "$T/nokeys"; printf 'HOST=sqlserver\nPORT=1433\nUSER=sa\nPASSWORD=Lab1secret\n' > "$T/services/sqlserver.env"; echo x > "$T/services/sqlserver.env.off.env.off"
 box() { ( set +e +o pipefail; HOME="$T/home" KEYDIR="$T/nokeys" SERVICES="${SERVICES_IS:-$T/services}" GH_HOST=github.com LOGS="$T" PROJECT=demo ROOT=/work LAB_TOOLS= "$@" ); }
-got="$(box lab_notes)"
-for want in '### Services' 'The lab runs `sqlserver` beside this container' 'reach it as `sqlserver:1433`' "\`$T/services/sqlserver.env\`" 'keep it out of every repository' 'you cannot start, stop or restart it' \
+got="$(box lab_all)"
+for want in '## Services' 'The lab runs `sqlserver` beside this container' 'reach it as `sqlserver:1433`' "\`$T/services/sqlserver.env\`" 'keep it out of every repository' 'you cannot start, stop or restart it' \
             './lab service demo restart <service>' 'projects/demo/services/<service>/data' './lab limits demo --cpus N --memory SIZE' 'cat /sys/fs/cgroup/memory.max'; do
   [[ "$got" == *"$want"* ]] || fail "the agent's notes lack '$want'"
 done
 [[ "$got" != *"Lab1secret"* ]] || fail "the password is written into the agent's notes"
-got="$(SERVICES_IS="$T/none" box lab_notes)"; [[ "$got" != *"### Services"* ]] || fail "an agent without services is told of some"
+got="$(SERVICES_IS="$T/none" box lab_all)"; [[ "$got" != *"## Services"* ]] || fail "an agent without services is told of some"
 ok "the agent is told the address, the credentials file and whom to ask, and never the password itself"
 
 echo "PASS $passed/13"

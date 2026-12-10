@@ -65,7 +65,7 @@ git -C "$T/lab/projects/demo/view" pull -q 2>/dev/null || true
 ok "documents stay out of the project's repository"
 
 # What agents are told, with the functions of worker/loop.sh run on their own.
-fns="$(sed -n -e '/^files_line() {$/,/^}$/p' -e '/^tools_text() {$/,/^}$/p' -e '/^key_repos() {$/,/^}$/p' -e '/^remote_for() {$/,/^}$/p' -e '/^  lab_notes() {$/,/^  }$/p' -e '/^  chat_notes() {$/,/^  }$/p' "$SRC/worker/loop.sh")"
+fns="$(sed -n -e '/^files_line() {$/,/^}$/p' -e '/^tools_text() {$/,/^}$/p' -e '/^key_repos() {$/,/^}$/p' -e '/^remote_for() {$/,/^}$/p' -e '/^  lab_facts() {$/,/^  }$/p' -e '/^  lab_notes() {$/,/^  }$/p' -e '/^  lab_topic() {$/,/^  }$/p' -e '/^  topic_skills() {$/,/^  }$/p' -e '/^  chat_notes() {$/,/^  }$/p' "$SRC/worker/loop.sh")"
 [[ "$fns" == *"files_line()"* && "$fns" == *"chat_notes()"* ]] || fail "files_line or chat_notes not found in worker/loop.sh"
 eval "$fns"
 grep -q '^\$(files_line)$' "$SRC/worker/loop.sh" || fail "the session header no longer carries the documents line"

@@ -63,6 +63,7 @@ ok "lab repo rm takes a further repository's key away and nothing else, never th
 fns="$(sed -n '/^  write_status() {$/,/^  }$/p' "$SRC/worker/loop.sh")"
 [[ "$fns" == *"write_status() {"* ]] || fail "write_status not found in worker/loop.sh"
 eval "$fns"
+lab_all() { local t; lab_notes; for t in $(lab_topic list); do lab_topic "$t"; done; }   # all an agent is told: the block, and the skills it names
 W="$T/work"; H="$T/home"; mkdir -p "$H" "$T/logs" "$W/repos/notes" "$W/data"
 git clone -q -b main "$P/work/repo" "$W/repo"
 git init -q --bare "$T/api.git"; git clone -q "$T/api.git" "$W/repos/api" 2>/dev/null
@@ -118,24 +119,25 @@ jq -c '.repos = []' "$F" > "$P/logs/chat/status.json"
 ok "lab status and the dashboard show a line per repository, for projects in the lab and outside, from checked fields only"
 
 # --- what the agent is told, and what a new workspace ignores
-fns="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^key_repos() {$/,/^}$/p' -e '/^remote_for() {$/,/^}$/p' -e '/^  lab_notes() {$/,/^  }$/p' "$SRC/worker/loop.sh")"
+fns="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^key_repos() {$/,/^}$/p' -e '/^remote_for() {$/,/^}$/p' -e '/^  lab_facts() {$/,/^  }$/p' -e '/^  lab_notes() {$/,/^  }$/p' -e '/^  lab_topic() {$/,/^  }$/p' -e '/^  topic_skills() {$/,/^  }$/p' "$SRC/worker/loop.sh")"
 [[ "$fns" == *"lab_notes() {"* ]] || fail "lab_notes not found in worker/loop.sh"
 eval "$fns"
 # W: a workspace of the test's own, so that what the block says does not depend on the
 # folder this test happens to run in.
 W="$T/ws"; mkdir -p "$W/repo"; git init -q "$W"; git init -q "$W/repo"; echo '/repo/' > "$W/.gitignore"
-notes() { HOME="$H" UPSTREAM="$T/no-upstream" OUTER="$T/no-outer" KEYDIR="$1" WORK="$W/repo" GH_HOST=github.com LOGS="$T" PROJECT=demo ROOT=/work LAB_TOOLS='' lab_notes; }
+notes() { HOME="$H" UPSTREAM="$T/no-upstream" OUTER="$T/no-outer" KEYDIR="$1" WORK="$W/repo" GH_HOST=github.com LOGS="$T" PROJECT=demo ROOT=/work LAB_TOOLS='' lab_all; }
 got="$(notes "$K")"
-[[ "$got" == *"### More repositories in this project, and the data they share"*'`Acme/api` (in `/work/repos/api`)'*"./lab repo demo add OWNER/REPO --add"* ]] || fail "the agent is not told which further repositories it has and where they go"
+[[ "$got" == *"# More repositories in this project, and the data they share"*'`Acme/api` (in `/work/repos/api`)'*"./lab repo demo add OWNER/REPO --add"* ]] || fail "the agent is not told which further repositories it has and where they go"
 [[ "$got" == *'go in `/work/data`'*"outside every code repository"*'The workspace tracks that folder'*'`git add data`'*"has no remote"*"not a backup"* ]] || fail "the agent is not told where shared databases go and that the workspace keeps their history"
 [[ "$got" == *'needs the line `/repos/` beside `/repo/`'* && "$got" != *'`/data/`'* ]] || fail "the agent is not told what the workspace must ignore, or is told to ignore the shared data"
 [[ "$got" == *'git@github.com:Acme/api.git'*'clone it to `/work/repos/api`'* ]] || fail "the agent is not told where to clone a further repository"
 [[ "$got" == *'the same for each repository in `/work/repos`'* ]] || fail "the agent is not told that the lab shows its further repositories"
 got="$(notes "$T/nokeys")"
-[[ "$got" == *"More repositories in this project"*"has one code repository and no shared data"*"./lab repo demo add OWNER/REPO --add"*'`/work/data`'* ]] || fail "an agent with one repository is not told how a further one, or shared data, comes"
-[[ "$got" != *"Commit a SQLite file only when"* && "$got" != *'needs the line `/repos/`'* ]] || fail "an agent with one repository and no shared data reads, in every session, how several are kept"
-mkdir "$W/data"; got="$(notes "$T/nokeys")"; rmdir "$W/data"
-[[ "$got" == *"This project has none yet."*"Commit a SQLite file only when"* ]] || fail "an agent that has shared data is not told how to keep it"
+[[ "$got" == *"More repositories in this project"*"This project has none yet."*"./lab repo demo add OWNER/REPO --add"*"Commit a SQLite file only when"* ]] || fail "an agent with one repository is not told how a further one, or shared data, comes"
+# How several repositories and their data are kept is a skill: the block every session reads only names it.
+block="$(HOME="$H" UPSTREAM="$T/no-upstream" OUTER="$T/no-outer" KEYDIR="$K" WORK="$W/repo" GH_HOST=github.com LOGS="$T" PROJECT=demo ROOT=/work LAB_TOOLS='' lab_notes)"
+[[ "$block" == *'`/work/repos/<REPO>`'*'`/work/data`'*'This project has a key for: `Acme/api`'*'skill `lab-more-repositories`'* ]] || fail "the block does not say where further repositories and shared data go, which ones the project has, and which skill says the rest"
+[[ "$block" != *"Commit a SQLite file only when"* && "$block" != *'clone it to'* ]] || fail "every session reads how several repositories are kept"
 # What is already done is not told again: the line in .gitignore, a repository that is cloned, a remote that is set.
 printf '/repo/\n/repos/\n' > "$W/.gitignore"; mkdir -p "$W/repos/api/.git"; got="$(notes "$K")"
 [[ "$got" != *'needs the line `/repos/`'* ]] || fail "the agent is told to add a line its .gitignore has"
@@ -148,8 +150,8 @@ git -C "$W/repo" remote add origin git@github.com:Acme/demo.git; got="$(notes "$
 [[ "$got" == *'It is the remote `origin` of `/work/repo`'* && "$got" != *"Make it the code's"* ]] || fail "an agent whose code already has its GitHub remote is told again how to set it"
 git -C "$W/repo" remote add other git@github.com:Acme/demo-old.git; got="$(notes "$KW")"; git -C "$W/repo" remote remove other
 [[ "$got" == *"Make it the code's"* ]] || fail "a remote of another repository was taken for the code's"
-[[ "$got" == *"### The files that steer you"*'`.planning/STATE.md` to what is open'*'`~/.claude/skills/tidy/`'*"a worker team's board"* ]] || fail "the agent is not told how its steering files are kept, or where the skill tidy comes from"
-got="$(HOME="$H" KEYDIR="$K" GH_HOST=github.com LOGS="$T" PROJECT=demo ROOT=/work/repo LAB_TOOLS='' lab_notes)"
+[[ "$got" == *"### The files that steer you"*'`.planning/STATE.md` to what is open'*'The skill `tidy`'*"A worker team's board"* ]] || fail "the agent is not told how its steering files are kept, or where the skill tidy comes from"
+got="$(HOME="$H" KEYDIR="$K" GH_HOST=github.com LOGS="$T" PROJECT=demo ROOT=/work/repo LAB_TOOLS='' lab_all)"
 [[ "$got" != *"The files that steer you"* ]] || fail "an agent of the older layout is told of a workspace's files"
 [[ "$got" != *"More repositories in this project"* ]] || fail "an agent of the older layout, without a workspace, is told of /work/repos"
 [ "$(cat "$P/work/.gitignore")" = "/repo/"$'\n'"/repos/" ] || fail "a new workspace does not ignore exactly the code and the further repositories: $(cat "$P/work/.gitignore")"
