@@ -337,7 +337,9 @@ def read_state(adir):
         st = None
     st = st if isinstance(st, dict) else {}
     since = st.get("since")
-    return {"state": short(st.get("state") or "starting", 30), "detail": short(st.get("detail") or "", 200),
+    kills = st.get("oom_kills")
+    return {"oom_kills": kills if isinstance(kills, int) and not isinstance(kills, bool) and 0 < kills < 10 ** 9 else 0,
+            "state": short(st.get("state") or "starting", 30), "detail": short(st.get("detail") or "", 200),
             "since": since if isinstance(since, (int, float)) and not isinstance(since, bool) else None,
             "role": short(st["role"], 30) if isinstance(st.get("role"), str) and st["role"] else ""}
 
@@ -358,6 +360,7 @@ def agent_info(pdir, n, roles, dock, now):
         "state": st["state"],
         "detail": st["detail"],
         "since": st["since"],
+        "oom_kills": st["oom_kills"],   # processes the kernel ended for lack of memory, as of the agent's last change of state
         "last_actions": actions[-5:],
         "last_activity": latest.stat().st_mtime if latest else None,
         "stale": False,
@@ -447,6 +450,13 @@ def project_limits(env):
         bits.append(f"up to {cpus} cores")
     if re.fullmatch(r"[1-9][0-9]*[mg]", mem):
         bits.append(f"{mem[:-1]} {'GB' if mem.endswith('g') else 'MB'} of memory")
+    swap = env.get("SWAP", "")
+    if swap == "none":
+        bits.append("no swap")
+    elif swap == "auto":
+        bits.append("the machine's swap")
+    elif re.fullmatch(r"[1-9][0-9]*[mg]", swap):
+        bits.append(f"{swap[:-1]} {'GB' if swap.endswith('g') else 'MB'} of swap")
     return ", ".join(bits)
 
 
@@ -554,7 +564,7 @@ def read_status(path, now):
             "headline": text(raw.get("headline"), 200), "sessions": num(raw.get("sessions"), 1000),
             "commits": commits, "commit_count": num(raw.get("commit_count")), "branch": text(raw.get("branch"), 60),
             "unpushed": num(raw.get("unpushed")), "dirty": num(raw.get("dirty")), "agents": agents, "repos": repos,
-            "oom_kills": num(raw.get("oom_kills")),
+            "oom_kills": num(raw.get("oom_kills")), "oom_at": num(raw.get("oom_at")),
             "steering_bytes": num(raw.get("steering_bytes"), 10 ** 8), "state_lines": num(raw.get("state_lines"), 10 ** 6)}
 
 
@@ -607,8 +617,18 @@ def repo_lines(st, now):
     return out
 
 
-def status_text(st, now):
-    """What a status file adds to a line of ./lab status."""
+def memory_warning(who, kills, at, project, now):
+    """The line of ./lab status for processes the kernel ended because memory ran out: in
+    the container (its limit) or on the whole machine. Their work is lost, so it stands out."""
+    when = f", the last one {ago(at, now)} ago" if at and at <= now else ""
+    return (f"  WARNING memory: {kills} process{' of ' + who + ' was' if kills == 1 else 'es of ' + who + ' were'} killed for lack of"
+            f" memory since its container started{when}. What they were doing is lost. ./lab limits {project} shows its memory"
+            f" and swap, ./lab swap the machine's")
+
+
+def status_text(st, now, kills=True):
+    """What a status file adds to a line of ./lab status. kills=False where the caller gives
+    processes killed for memory a line of their own."""
     bits = []
     if st["agents"]:
         roles = {}
@@ -621,7 +641,7 @@ def status_text(st, now):
     behind = [r["name"] for r in st["repos"] if r["unpushed"]]
     if behind:
         bits.append("not pushed in " + ", ".join(behind))
-    if st.get("oom_kills"):
+    if kills and st.get("oom_kills"):
         bits.append(f"{plural(st['oom_kills'], 'process')} killed for memory since its container started".replace("processs", "processes"))
     heavy = steering_text(st)
     if heavy:
@@ -1020,8 +1040,8 @@ def chat_text(c, now):
         bits.append(f"last active {ago(c['last_activity'], now)} ago")
     if c["model"]:
         bits.append(c["model"])
-    if c.get("status") and status_text(c["status"], now):
-        bits.append(status_text(c["status"], now))
+    if c.get("status") and status_text(c["status"], now, kills=False):
+        bits.append(status_text(c["status"], now, kills=False))
     return " · ".join(bits)
 
 
@@ -1075,12 +1095,18 @@ def render_text(projects, now):
             out.append(line)
             if a["state"] == "running" and a["last_actions"]:
                 out.append(f"      now: {a['last_actions'][-1][1]}")
+        for a in p["agents"]:
+            if a.get("oom_kills") and a["state"] not in ("stopped", "missing"):
+                out.append(memory_warning(f"agent {a['id']}", a["oom_kills"], None, p["name"], now))
         if old_workers:
             out.append(f"  {plural(old_workers, 'agent')} started before the last upgrade: on the current version after"
                        f" ./lab stop {p['name']} and ./lab start {p['name']}")
         if p["chat"]:
             out.append(f"  chat agent {chat_text(p['chat'], now)}")
             out += repo_lines(p["chat"].get("status"), now)
+            cst = p["chat"].get("status") or {}
+            if cst.get("oom_kills") and p["chat"]["state"] != "stopped":
+                out.append(memory_warning("the chat agent", cst["oom_kills"], cst.get("oom_at"), p["name"], now))
             for s in p["chat"].get("open_sessions") or []:
                 out.append(f"    session {s['id']} \"{s['title']}\" {s['url']}".rstrip()
                            + f"  (close: ./lab chat-close {p['name']} {s['id']})")
@@ -1093,6 +1119,10 @@ def render_text(projects, now):
                            f" {p['name']}:repo); the control room's are titled \"Control room\" or \"control-room-...\"")
         for s in p.get("services") or []:
             out.append("  " + service_text(s, p["name"]))
+            if s["oom"]:
+                out.append(f"  WARNING memory: the service {s['name']} was killed for using more than its memory"
+                           + (f" ({s['memory'] / 2 ** 30:.0f} GB)" if s["memory"] else "") + ": what it had not written to disk is lost."
+                           " A service has a fixed size and never swaps")
         if p.get("limits"):
             out.append(f"  limits of its own, per agent container: {p['limits']}")
         if p["tools"]:

@@ -121,7 +121,7 @@ printf 'low 0\nhigh 0\nmax 7\noom 2\noom_kill 2\n' > "$T/cg/memory.events"
 [ "$(jq -c '.oom_kills' "$T/logs/status.json")" = null ] || fail "a container that cannot tell is not told as such"
 printf 'MemTotal:       20971520 kB\n' > "$T/meminfo"
 jq -c '.oom_kills = 2' "$T/logs/status.json" > "$P/logs/chat/status.json"
-out="$(lab status demo 2>&1)"; [[ "$out" == *"2 processes killed for memory since its container started"* ]] || fail "status does not show processes killed for memory: $out"
+out="$(lab status demo 2>&1)"; [[ "$out" == *"WARNING memory: 2 processes of the chat agent were killed for lack of memory since its container started"* ]] || fail "status does not show processes killed for memory: $out"
 out="$(cd "$L" && LAB_ROOT="$L" python3 -c 'import time, labstat, labdash
 print(labdash.attention(labstat.project_info(labstat.project_dir("demo")), time.time()))')"
 [[ "$out" == *"The chat agent's container reached its memory limit: 2 processes killed since it started (./lab limits demo)."* ]] || fail "the dashboard does not warn of processes killed for memory: $out"

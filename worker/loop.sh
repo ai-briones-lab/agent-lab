@@ -202,10 +202,13 @@ move_memory() {
 }
 
 state() { # state <state> [detail]  -> /logs/state.json, read by the dashboard
-  local detail="${2:-}"
+  local detail="${2:-}" oom
   detail="${detail//\\/}"; detail="${detail//\"/}"
-  printf '{"state":"%s","detail":"%s","since":%s,"agent":%s,"role":"%s"}\n' \
-    "$1" "$detail" "$(date +%s)" "$AGENT_ID" "$ROLE" > "$LOGS/state.json.tmp" \
+  # How often the kernel ended a process of this container for lack of memory.
+  oom="$(awk '$1 == "oom_kill" { print $2 }' "${CGROUP:-/sys/fs/cgroup}/memory.events" 2>/dev/null || true)"
+  [[ "$oom" =~ ^[0-9]+$ ]] || oom=null
+  printf '{"state":"%s","detail":"%s","since":%s,"agent":%s,"role":"%s","oom_kills":%s}\n' \
+    "$1" "$detail" "$(date +%s)" "$AGENT_ID" "$ROLE" "$oom" > "$LOGS/state.json.tmp" \
     && mv -f "$LOGS/state.json.tmp" "$LOGS/state.json"
 }
 
@@ -431,7 +434,7 @@ if [ "${MODE:-}" = chat ]; then
   # "Status files"). Subagents are those of the sessions here whose transcript moved in the
   # last ten minutes and is not marked finished; the headline is the agent's own line.
   write_status() {
-    local out="$LOGS/status.json" commits agents headline="" sessions count branch ahead dirty repos d f m oom steer="" state=""
+    local out="$LOGS/status.json" commits agents headline="" sessions count branch ahead dirty repos d f m oom oom_at="" was steer="" state=""
     # What every session of this project reads at its start, beyond the lab's own block: the
     # workspace's CLAUDE.md, rules without "paths:" and the index of the memory folder. And
     # how long the state file is. Both only grow unless someone tidies: the lab shows them.
@@ -442,7 +445,14 @@ if [ "${MODE:-}" = chat ]; then
     fi
     if [ -f "$ROOT/.planning/STATE.md" ]; then state="$(wc -l < "$ROOT/.planning/STATE.md" 2>/dev/null)"; fi
     # How often the kernel ended a process here because the container was at its memory limit.
+    # The count starts again with the container; when it moved since the last file, a
+    # process was killed in this last minute: that time is kept, for the lab to say how
+    # long ago it was.
     oom="$(awk '$1 == "oom_kill" { print $2 }' "${CGROUP:-/sys/fs/cgroup}/memory.events" 2>/dev/null)"
+    if [[ "$oom" =~ ^[1-9][0-9]*$ ]]; then
+      was="$(jq -r '"\(.oom_kills // 0) \(.oom_at // "")"' "$out" 2>/dev/null)"
+      if [ -n "$was" ] && [ "${was%% *}" = "$oom" ]; then oom_at="${was#* }"; else oom_at="$(date +%s)"; fi
+    fi
     # One repository, as the file tells it: status_repo <folder> <how many commits>
     status_repo() {
       git -C "$1" log -n "$2" --format='%h%x09%ct%x09%an%x09%s' 2>/dev/null \
@@ -467,10 +477,10 @@ if [ "${MODE:-}" = chat ]; then
     sessions="$(tail -c 16384 "$LOGS/remote-control.log" 2>/dev/null | grep -o 'Capacity: [0-9]*/' | tail -n 1 | tr -dc 0-9)"
     jq -n -c --arg name "$PROJECT" --arg headline "$headline" \
       --argjson written "$(date +%s)" --argjson code "$commits" --argjson agents "${agents:-[]}" \
-      --argjson repos "${repos:-[]}" --arg sessions "$sessions" --arg oom "$oom" --arg steer "$steer" --arg state "$state" \
+      --argjson repos "${repos:-[]}" --arg sessions "$sessions" --arg oom "$oom" --arg oom_at "$oom_at" --arg steer "$steer" --arg state "$state" \
       '{format: 1, name: $name, written: $written, headline: $headline, sessions: ($sessions | tonumber? // null),
         branch: ($code.branch // ""), commit_count: $code.commit_count, unpushed: $code.unpushed, dirty: $code.dirty,
-        commits: ($code.commits // []), agents: $agents, repos: $repos, oom_kills: ($oom | tonumber? // null),
+        commits: ($code.commits // []), agents: $agents, repos: $repos, oom_kills: ($oom | tonumber? // null), oom_at: ($oom_at | tonumber? // null),
         steering_bytes: ($steer | tonumber? // null), state_lines: ($state | tonumber? // null)}' > "$out.tmp.$$" 2>/dev/null && mv -f "$out.tmp.$$" "$out" || rm -f "$out.tmp.$$"
   }
   write_status 2>>"$LOGS/loop.err"
@@ -694,7 +704,7 @@ echo "- A service is a container of its own that the lab starts, not yours: you 
 
 ## Tools, cores and memory
 - $(tools_text)
-- This container may use the cores and the memory the lab gives it: \`nproc\` and \`cat /sys/fs/cgroup/memory.max\` (bytes) tell them as they are now. It has no swap: a process that takes the container past its memory is ended by the kernel (a build or a job that dies with "Killed"), and the lab's status shows that it happened. More, or less, is the human's to give: \`./lab limits $PROJECT --cpus N --memory SIZE\` through the control room, which applies without a restart.
+- This container may use the cores and the memory the lab gives it: \`nproc\` and \`cat /sys/fs/cgroup/memory.max\` (bytes) tell them as they are now. \`cat /sys/fs/cgroup/memory.swap.max\` tells the swap it may use on top (0: none; work that reaches into swap gets slow, so watch \`memory.swap.current\` in a job that crawls). A process that takes the container past both is ended by the kernel (a build or a job that dies with "Killed"; \`oom_kill\` in \`/sys/fs/cgroup/memory.events\` counts them), and the lab's status shows that it happened. More, or less, is the human's to give: \`./lab limits $PROJECT --cpus N --memory SIZE --swap SIZE\` through the control room, which applies without a restart; swap exists only once the human has made a swap file on the server (\`./lab swap\` tells them how).
 - What installs without root (\`python3 -m venv\`, \`pip\`, \`npm\`) works, and is gone with the container unless it is under \`/home/chat\`. A browser does not install that way: it needs system packages.
 - For a system package, ask the human to tell the control room: \`./lab tools $PROJECT add <debian package...>\` (\`chromium\`, \`ffmpeg\`, ...). Your container is then recreated (\`./lab chat-stop $PROJECT\`, \`./lab chat $PROJECT\`): every session with you closes, and \`/work\` stays as it is. What no Debian package provides has to go into the worker image, in the lab's own project.
 EOF

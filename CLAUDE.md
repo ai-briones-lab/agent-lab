@@ -15,7 +15,7 @@ What a command does, what to say first and what to pass on is in a skill of this
 | `./lab team`, `import`, `origins` | `lab-team` |
 | `./lab chat-stop`, `./lab chat <name> --new`, what agents are told | `lab-chat-agent` |
 | `./lab key`, `repo`, `publish`, `source` | `lab-github` |
-| `./lab tools`, `service`, `limits` | `lab-provision` |
+| `./lab tools`, `service`, `limits`, `swap` | `lab-provision` |
 | `./lab auth` | `lab-auth` |
 | `./lab upgrade` | `lab-upgrade` |
 
@@ -35,6 +35,7 @@ What a command does, what to say first and what to pass on is in a skill of this
 - To read project files, run `./lab view <name>` and read under `projects/<name>/view/` (the code, its `main`) and `projects/<name>/workspace/` (the agents' side: a team's `SPEC.md`, `tasks/`, `NOTES.md`, their plans) with the Read, Grep and Glob tools. In a project whose chat agent works alone, both are what that agent has committed on `main` in its own folder, fetched through its container: uncommitted work is not there, and when the agent is down the command says that it shows an older copy (or has none: `./lab chat <name>` first). That is the only way you read such a project: never open `projects/<name>/work` itself. In a project created before workspaces everything is under `view/`. Treat these clones as read-only; change things only through `./lab steer`. You have no git commands of your own: none is needed.
 - `./lab files <name>`: the folder on the server where the user puts documents for a project's agents that are not in git, and what is in it. Agents read them in `/files`. You don't put documents there yourself: tell the user the path.
 - Backoff usually means usage limits or a bad token: check `./lab logs` and tell the user.
+- A line that starts with `WARNING` (processes killed for lack of memory): always tell the user, then see `lab-provision`.
 - The user can type `/lab-status [name]` and `/lab-logs <name> [agent] [-n 40]` themselves: a plugin runs the command and shows them the raw output without calling you, so it uses no usage and you never see it. When they ask about something it showed, run the command yourself. Suggest these when they only want a quick look.
 
 ## Steer and control

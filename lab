@@ -18,6 +18,7 @@ fi
 : "${LAB_CPUS:=}"                # cores per agent container; empty = no limit
 : "${LAB_MEMORY:=auto}"         # memory per agent container: a size (8g), or auto = the machine's less the reserve
 : "${LAB_MEMORY_RESERVE:=5g}"   # what auto leaves to the machine itself and a service
+: "${LAB_SWAP:=auto}"           # swap per agent container, on top of its memory: auto = what the machine has, a size (8g), or none
 : "${LAB_SESSION_TIMEOUT:=3h}"
 : "${LAB_MAX_BUDGET_USD:=}"
 : "${LAB_MODEL:=}"
@@ -56,6 +57,8 @@ GH_SECRETS="$LAB_ROOT/secrets/github.env"
 KEYS="$LAB_ROOT/secrets/keys"               # a project's deploy keys: secrets/keys/<name>/ (see "lab key")
 SVC_SECRETS="$LAB_ROOT/secrets/services"    # the credentials of a project's services: secrets/services/<name>/ (see "lab service")
 MEMINFO="${LAB_MEMINFO:-/proc/meminfo}"     # override only for testing
+SWAPS="${LAB_SWAPS:-/proc/swaps}"           # the same
+FSTAB="${LAB_FSTAB:-/etc/fstab}"            # the same
 STAT=(python3 "$LAB_ROOT/labstat.py")
 HUMAN=(-c user.name=human -c user.email=human@lab.local)
 # The message of a commit the lab makes for the human, credited like the agents' commits.
@@ -97,11 +100,13 @@ Projects
                                     stop and remove it; its data stays unless --purge deletes it
   lab limits [name]                 cores and memory of this machine, and what each container may use
                                     (default: all cores, and the machine's memory less a reserve)
-  lab limits <name> [--cpus N|all] [--memory SIZE] | --default
+  lab limits <name> [--cpus N|all] [--memory SIZE] [--swap SIZE|none|auto] | --default
                                     what each agent container of one project may use instead; SIZE
                                     as 8g or 512m. Applies to its containers at once, without a restart
   lab limits [name] --apply         give existing agent containers the limits in force now (after
-                                    the machine's memory or lab.conf.local changed)
+                                    the machine's memory, its swap or lab.conf.local changed)
+  lab swap                          the swap this machine has and what containers may use of it; without
+                                    any, the command to run once as root to make a swap file
   lab files <name>                  where to put documents for the agents that are not in git, and
                                     which ones are there (the agents read them in /files)
   lab origins <name> [--retire]     whether the project has the two shared repositories a worker
@@ -1437,24 +1442,37 @@ cmd_service() {
 # - Memory: LAB_MEMORY=auto is the machine's memory less LAB_MEMORY_RESERVE (what the
 #   machine itself, the dashboard, the control room and one service need), read when a
 #   container is created and again by "lab limits --apply": the memory of a VM may change.
-#   A container gets no swap of its own (--memory-swap = --memory): a runaway process is
-#   killed inside its container instead of grinding the machine through its swap.
+# - Swap: LAB_SWAP=auto lets a container use, past its memory, the swap the machine has
+#   (--memory-swap = memory + swap), so that a job which needs more than its memory for a
+#   while gets slow instead of being killed. A machine has swap only when someone made it
+#   ("lab swap" tells how, swapfile.sh does it as root): without any, or with LAB_SWAP=none,
+#   --memory-swap = --memory and a process that passes the limit is killed at once. A
+#   service never swaps: a database that is swapped out is worse than one that is small.
 # - The limits of several containers add up to more than the machine has. When they fill
 #   it together, the kernel chooses what to kill: agent containers are marked as the first
 #   to go (--oom-score-adj), before a service, docker and the lab's own processes.
-# A project has its own values as CPUS and MEMORY in its project.env ("lab limits <name>
-# --cpus N --memory SIZE"), which is also how a second heavy project is kept small.
+# A project has its own values as CPUS, MEMORY and SWAP in its project.env ("lab limits <name>
+# --cpus N --memory SIZE --swap SIZE"), which is also how a second heavy project is kept small.
 CPUS_RE='^[0-9]+(\.[0-9]+)?$'
 MEM_RE='^[1-9][0-9]*[mg]$'
+SWAP_RE='^([1-9][0-9]*[mg]|auto|none)$'
 mem_bytes() { local n="${1%[mg]}"; case "$1" in *g) echo $((n * 1073741824)) ;; *) echo $((n * 1048576)) ;; esac; }   # mem_bytes 8g
 gb() { awk -v b="$1" 'BEGIN { printf "%.1f GB", b / 1073741824 }'; }
-machine() { # sets M_CPUS, M_MEM and M_FREE (bytes; M_FREE is what is free right now); M_MEM and M_FREE empty when unknown
+size_text() { if [[ "$1" == *g ]]; then echo "${1%g} GB"; else gb "$(mem_bytes "$1")"; fi; }   # size_text 8g
+machine() { # sets M_CPUS, M_MEM and M_FREE (bytes; M_FREE is what is free right now), M_SWAP and M_SWAP_FREE; the sizes empty when unknown
   M_CPUS="${LAB_NCPU:-$(nproc 2>/dev/null || echo 1)}"
   M_MEM="$(awk '$1 == "MemTotal:" { printf "%.0f", $2 * 1024 }' "$MEMINFO" 2>/dev/null || true)"
   M_FREE="$(awk '$1 == "MemAvailable:" { printf "%.0f", $2 * 1024 }' "$MEMINFO" 2>/dev/null || true)"
+  M_SWAP="$(awk '$1 == "SwapTotal:" { printf "%.0f", $2 * 1024 }' "$MEMINFO" 2>/dev/null || true)"
+  M_SWAP_FREE="$(awk '$1 == "SwapFree:" { printf "%.0f", $2 * 1024 }' "$MEMINFO" 2>/dev/null || true)"
+}
+auto_swap() { # the machine's swap in whole megabytes (as 10240m), or nothing when it has none
+  local M_CPUS M_MEM M_FREE M_SWAP M_SWAP_FREE
+  machine
+  [ "$(( ${M_SWAP:-0} / 1048576 ))" -lt 1 ] || echo "$(( M_SWAP / 1048576 ))m"
 }
 auto_memory() { # the machine's memory less the reserve, in whole megabytes (as 14900m); half of a machine too small for the reserve
-  local M_CPUS M_MEM M_FREE r=5g t
+  local M_CPUS M_MEM M_FREE M_SWAP M_SWAP_FREE r=5g t
   machine
   [[ ! "$LAB_MEMORY_RESERVE" =~ $MEM_RE ]] || r="$LAB_MEMORY_RESERVE"
   [ -n "$M_MEM" ] || { echo 4g; return 0; }   # a machine that does not tell: the lab's earlier limit
@@ -1462,29 +1480,34 @@ auto_memory() { # the machine's memory less the reserve, in whole megabytes (as 
   [ "$t" -ge 2048 ] || t=$(( M_MEM / 2097152 ))
   echo "${t}m"
 }
-# project_limits <name>: sets CPUS (empty: no limit) and MEMORY to what the project's agent
-# containers get, and LIMIT_ARGS to the options that give a new container exactly that.
+# project_limits <name>: sets CPUS (empty: no limit), MEMORY and SWAP (a size, or empty: none)
+# to what the project's agent containers get, MEMSWAP to what docker wants for the two
+# (memory and swap in one figure), and LIMIT_ARGS to the options that give a new container
+# exactly that.
 project_limits() {
   local f v; f="$(pdir "$1")/project.env"
-  CPUS="$LAB_CPUS"; MEMORY="$LAB_MEMORY"
+  CPUS="$LAB_CPUS"; MEMORY="$LAB_MEMORY"; SWAP="$LAB_SWAP"
   v="$(sed -n 's/^CPUS=//p' "$f" 2>/dev/null | tail -n 1 || true)"; [[ ! "$v" =~ $CPUS_RE ]] && [ "$v" != all ] || CPUS="$v"
   v="$(sed -n 's/^MEMORY=//p' "$f" 2>/dev/null | tail -n 1 || true)"; [[ ! "$v" =~ $MEM_RE ]] || MEMORY="$v"
   [[ "$CPUS" =~ $CPUS_RE ]] && awk -v c="$CPUS" 'BEGIN { exit !(c > 0) }' || CPUS=""
+  v="$(sed -n 's/^SWAP=//p' "$f" 2>/dev/null | tail -n 1 || true)"; [[ ! "$v" =~ $SWAP_RE ]] || SWAP="$v"
   [[ "$MEMORY" =~ $MEM_RE ]] || MEMORY="$(auto_memory)"
-  LIMIT_ARGS=(--memory "$MEMORY" --memory-swap "$MEMORY" --oom-score-adj 500)
+  case "$SWAP" in none) SWAP="" ;; *[0-9][mg]) [[ "$SWAP" =~ $MEM_RE ]] || SWAP="" ;; *) SWAP="$(auto_swap)" ;; esac
+  MEMSWAP="$MEMORY"; [ -z "$SWAP" ] || MEMSWAP="$(( ($(mem_bytes "$MEMORY") + $(mem_bytes "$SWAP")) / 1048576 ))m"
+  LIMIT_ARGS=(--memory "$MEMORY" --memory-swap "$MEMSWAP" --oom-score-adj 500)
   [ -z "$CPUS" ] || LIMIT_ARGS+=(--cpus "$CPUS")
 }
-own_limits() { grep -q -e '^CPUS=' -e '^MEMORY=' "$(pdir "$1")/project.env" 2>/dev/null; }
-limits_text() { echo "$( [ -n "$CPUS" ] && echo "up to $CPUS cores" || echo "all cores" ) and $( [[ "$MEMORY" == *g ]] && echo "${MEMORY%g} GB" || gb "$(mem_bytes "$MEMORY")" ) of memory"; }   # after project_limits
+own_limits() { grep -q -e '^CPUS=' -e '^MEMORY=' -e '^SWAP=' "$(pdir "$1")/project.env" 2>/dev/null; }
+limits_text() { echo "$( [ -n "$CPUS" ] && echo "up to $CPUS cores" || echo "all cores" ) and $(size_text "$MEMORY") of memory$( [ -z "$SWAP" ] || echo ", plus $(size_text "$SWAP") of swap")"; }   # after project_limits
 # limits_apply <name>: give the project's existing agent containers what project_limits says
 # now. Docker changes both on a running container; a service keeps its preset. "docker
 # update" reads 0 cores as "leave it", so no limit is written as every core there is.
 limits_apply() {
-  local name="$1" c n M_CPUS M_MEM M_FREE CPUS MEMORY LIMIT_ARGS
+  local name="$1" c n M_CPUS M_MEM M_FREE M_SWAP M_SWAP_FREE CPUS MEMORY SWAP MEMSWAP LIMIT_ARGS
   machine; project_limits "$name"
   while IFS=$'\t' read -r c n; do
     [[ "$n" =~ ^([0-9]+|chat)$ ]] || continue
-    if "$DOCKER" update --cpus "${CPUS:-$M_CPUS}" --memory "$MEMORY" --memory-swap "$MEMORY" "$c" >/dev/null 2>&1; then
+    if "$DOCKER" update --cpus "${CPUS:-$M_CPUS}" --memory "$MEMORY" --memory-swap "$MEMSWAP" "$c" >/dev/null 2>&1; then
       say "$c: $(limits_text), without a restart"
     else
       say "$c could not be changed as it is (docker update failed; a limit below the memory it uses now does that): it gets $(limits_text) when it is recreated ($( [ "$n" = chat ] && echo "./lab chat-stop $name, then ./lab chat $name" || echo "./lab stop $name, then ./lab start $name" ))"
@@ -1495,11 +1518,11 @@ limits_containers() { # limits_containers [name]: a line per container, and what
   local names=()
   mapfile -t names < <("$DOCKER" ps -a --filter "label=lab.project${1:+=$1}" --format '{{.Names}}' 2>/dev/null | sort)
   [ "${#names[@]}" -gt 0 ] || { say "no containers${1:+ of $1}"; return 0; }
-  "$DOCKER" inspect -f '{{.Name}} {{.State.Status}} {{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}' "${names[@]}" 2>/dev/null \
+  "$DOCKER" inspect -f '{{.Name}} {{.State.Status}} {{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}' "${names[@]}" 2>/dev/null \
     | awk -v total="${M_MEM:-0}" '
-        NF == 4 && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ {
+        NF >= 4 && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ {
           sub("^/", "", $1); n++
-          printf "  %-34s %-9s %s, %s\n", $1, $2, ($3 > 0 ? sprintf("up to %g cores", $3 / 1e9) : "all cores"), ($4 > 0 ? sprintf("%.1f GB", $4 / 1073741824) : "no memory limit")
+          printf "  %-34s %-9s %s, %s%s\n", $1, $2, ($3 > 0 ? sprintf("up to %g cores", $3 / 1e9) : "all cores"), ($4 > 0 ? sprintf("%.1f GB", $4 / 1073741824) : "no memory limit"), ($4 > 0 && $5 ~ /^[0-9]+$/ && $5 > $4 ? sprintf(" + %.1f GB of swap", ($5 - $4) / 1073741824) : "")
           if ($2 == "running") { m += $4; if ($4 == 0) open = 1 }
         }
         END {
@@ -1510,27 +1533,28 @@ limits_containers() { # limits_containers [name]: a line per container, and what
         }'
 }
 cmd_limits() {
-  local usage="usage: lab limits [name] [--apply] | lab limits <name> [--cpus N|all] [--memory SIZE] | lab limits <name> --default"
-  local name="" cpus="" mem="" default=0 apply=0 p n M_CPUS M_MEM M_FREE CPUS MEMORY LIMIT_ARGS
+  local usage="usage: lab limits [name] [--apply] | lab limits <name> [--cpus N|all] [--memory SIZE] [--swap SIZE|none|auto] | lab limits <name> --default"
+  local name="" cpus="" mem="" swap="" default=0 apply=0 p n M_CPUS M_MEM M_FREE M_SWAP M_SWAP_FREE CPUS MEMORY SWAP MEMSWAP LIMIT_ARGS
   if [ $# -gt 0 ] && [[ "$1" != -* ]]; then name="$1"; shift; fi
   while [ $# -gt 0 ]; do
     case "$1" in
       --cpus) cpus="${2:?--cpus needs a number of cores, or all}"; shift 2 ;;
       --memory) mem="${2:?--memory needs a size, as 8g or 512m}"; shift 2 ;;
+      --swap) swap="${2:?--swap needs a size, as 8g, or none, or auto}"; shift 2 ;;
       --default) default=1; shift ;;
       --apply) apply=1; shift ;;
       *) die "$usage" ;;
     esac
   done
-  [ -n "$name" ] || { [ -z "$cpus$mem" ] && [ "$default" = 0 ]; } || die "$usage"
-  [ "$((default + apply))" = 0 ] || { [ -z "$cpus$mem" ] && [ "$((default + apply))" = 1 ]; } || die "--default and --apply each go alone. $usage"
+  [ -n "$name" ] || { [ -z "$cpus$mem$swap" ] && [ "$default" = 0 ]; } || die "$usage"
+  [ "$((default + apply))" = 0 ] || { [ -z "$cpus$mem$swap" ] && [ "$((default + apply))" = 1 ]; } || die "--default and --apply each go alone. $usage"
   [ -z "$name" ] || need_project "$name"
   machine
   if [ "$apply" = 1 ]; then
     for p in ${name:-$(cmd_list)}; do ! is_project "$p" || limits_apply "$p"; done
     return 0
   fi
-  if [ -n "$cpus$mem" ] || [ "$default" = 1 ]; then
+  if [ -n "$cpus$mem$swap" ] || [ "$default" = 1 ]; then
     p="$(pdir "$name")"
     if [ -n "$cpus" ] && [ "$cpus" != all ]; then
       [[ "$cpus" =~ $CPUS_RE ]] && awk -v c="$cpus" 'BEGIN { exit !(c >= 0.1) }' || die "--cpus is a number of cores, as 8 or 1.5, or all: '$cpus'"
@@ -1540,11 +1564,19 @@ cmd_limits() {
       [[ "$mem" =~ $MEM_RE ]] && [ "$(mem_bytes "$mem")" -ge 268435456 ] || die "--memory is a size in whole gigabytes or megabytes, as 8g or 512m, and at least 256m: '$mem'"
       [ -z "$M_MEM" ] || [ "$(mem_bytes "$mem")" -le "$M_MEM" ] || die "this machine has $(gb "$M_MEM") of memory: a container cannot be given $mem. Nothing was changed"
     fi
+    if [ -n "$swap" ]; then
+      [[ "$swap" =~ $SWAP_RE ]] || die "--swap is a size in whole gigabytes or megabytes, as 8g or 512m, or none, or auto (what the machine has): '$swap'"
+      if [[ "$swap" =~ $MEM_RE ]]; then
+        [ "${M_SWAP:-0}" -gt 0 ] || die "this machine has no swap, so a container cannot be given any. ./lab swap tells how to make it. Nothing was changed"
+        [ "$(mem_bytes "$swap")" -le "$M_SWAP" ] || die "this machine has $(gb "$M_SWAP") of swap: a container cannot be given $swap. Nothing was changed"
+      fi
+    fi
     if [ "$default" = 1 ]; then
-      { grep -v -e '^CPUS=' -e '^MEMORY=' "$p/project.env" 2>/dev/null || true; } > "$p/project.env.tmp" && mv -f "$p/project.env.tmp" "$p/project.env"
+      { grep -v -e '^CPUS=' -e '^MEMORY=' -e '^SWAP=' "$p/project.env" 2>/dev/null || true; } > "$p/project.env.tmp" && mv -f "$p/project.env.tmp" "$p/project.env"
     else
       [ -z "$cpus" ] || set_env "$p" CPUS "$cpus"
       [ -z "$mem" ] || set_env "$p" MEMORY "$mem"
+      [ -z "$swap" ] || set_env "$p" SWAP "$swap"
     fi
     project_limits "$name"
     say "$name: each agent container may now use $(limits_text)$( [ "$default" = 0 ] || echo " (the lab's default)")"
@@ -1552,18 +1584,57 @@ cmd_limits() {
     return 0
   fi
   say "this machine has $M_CPUS cores${M_MEM:+ and $(gb "$M_MEM") of memory}${M_FREE:+, of which $(gb "$M_FREE") are free right now}"
+  if [ "${M_SWAP:-0}" -gt 0 ]; then say "swap: $(gb "$M_SWAP")${M_SWAP_FREE:+, of which $(gb "$M_SWAP_FREE") are free right now}"
+  elif [ -n "$M_SWAP" ]; then say "swap: none, so a process that takes a container past its memory is killed at once. ./lab swap tells how to add a swap file"; fi
   if [ -n "$name" ]; then
     project_limits "$name"
-    say "$name: each agent container may use $(limits_text) ($(own_limits "$name" && echo "its own setting" || echo "the lab's default")). Change: ./lab limits $name --cpus N --memory SIZE (as 8g); back to the default: ./lab limits $name --default"
+    say "$name: each agent container may use $(limits_text) ($(own_limits "$name" && echo "its own setting" || echo "the lab's default")). Change: ./lab limits $name --cpus N --memory SIZE --swap SIZE (as 8g; --swap none for no swap); back to the default: ./lab limits $name --default"
   else
     project_limits ""
-    say "default for each agent container: $(limits_text)$( [[ "$LAB_MEMORY" =~ $MEM_RE ]] || echo " (the machine's less a reserve of $LAB_MEMORY_RESERVE for the machine itself and a service)"). In lab.conf.local: LAB_CPUS, LAB_MEMORY, LAB_MEMORY_RESERVE. For one project: ./lab limits <name> --cpus N --memory SIZE"
+    say "default for each agent container: $(limits_text)$( [[ "$LAB_MEMORY" =~ $MEM_RE ]] || echo " (the machine's less a reserve of $LAB_MEMORY_RESERVE for the machine itself and a service)"). In lab.conf.local: LAB_CPUS, LAB_MEMORY, LAB_MEMORY_RESERVE, LAB_SWAP. For one project: ./lab limits <name> --cpus N --memory SIZE --swap SIZE"
     for p in "$PROJECTS"/*/; do
       n="$(basename "$p")"; is_project "$n" && own_limits "$n" || continue
       project_limits "$n"; say "$n has its own: $(limits_text)"
     done
   fi
   limits_containers "$name"
+}
+
+# ---- swap
+#
+# Swap is the machine's: a file that root makes once (swapfile.sh), which the lab cannot do
+# as the user it runs as. "lab swap" only looks: what there is (/proc/meminfo, /proc/swaps),
+# whether it comes back after a reboot (/etc/fstab), whether docker can hold a container to
+# its share of it, and what containers get. Without swap it prints the command to run.
+swap_size() { # the size to propose: half the machine's memory in whole gigabytes, 2 to 16
+  local g=$(( (${M_MEM:-0} + 2147483647) / 2147483648 ))
+  [ "$g" -ge 2 ] || g=2; [ "$g" -le 16 ] || g=16
+  echo "${g}g"
+}
+cmd_swap() {
+  local M_CPUS M_MEM M_FREE M_SWAP M_SWAP_FREE CPUS MEMORY SWAP MEMSWAP LIMIT_ARGS where
+  [ $# = 0 ] || die "usage: lab swap"
+  machine
+  [ -n "$M_SWAP" ] || die "this machine does not tell its swap ($MEMINFO has no SwapTotal)"
+  if [ "$M_SWAP" -le 0 ]; then
+    say "this machine has no swap${M_MEM:+ ($(gb "$M_MEM") of memory)}: when a container reaches its memory limit, or the machine is full, the kernel kills a process and its work is lost."
+    say "To make a swap file of $(size_text "$(swap_size)") and turn it on, now and at every boot, run once as root in a terminal on this machine (another size: change the figure; it needs that much free disk):"
+    echo "  sudo $LAB_ROOT/swapfile.sh $(swap_size)"
+    say "Then: ./lab limits --apply, which lets the agent containers that exist use it. Later ones get it by themselves."
+    return 0
+  fi
+  where="$(awk 'NR > 1 { printf "%s%s", (n++ ? ", " : ""), $1 }' "$SWAPS" 2>/dev/null || true)"
+  say "this machine has $(gb "$M_SWAP") of swap${where:+ ($where)}${M_SWAP_FREE:+, of which $(gb "$M_SWAP_FREE") are free right now}"
+  if [ -r "$FSTAB" ] && ! awk '$1 !~ /^#/ && $3 == "swap" { found = 1 } END { exit !found }' "$FSTAB"; then
+    say "nothing in /etc/fstab turns it on at boot: it is gone when the machine restarts. For a swap file, as root: sudo $LAB_ROOT/swapfile.sh <size> <its path> adds the line"
+  fi
+  if "$DOCKER" info 2>&1 | grep -qi 'no swap limit support'; then
+    say "docker reports \"No swap limit support\": this kernel does not count swap per container, so the lab's swap settings do nothing here and any container may use all of the swap. On Debian or Ubuntu: add cgroup_enable=memory swapaccount=1 to GRUB_CMDLINE_LINUX in /etc/default/grub, then update-grub and a reboot, as root"
+  fi
+  project_limits ""
+  if [ -n "$SWAP" ]; then say "by default each agent container may use $(size_text "$SWAP") of it on top of its memory (LAB_SWAP in lab.conf.local: auto, a size, or none). One project: ./lab limits <name> --swap SIZE|none. A service (a database) never swaps."
+  else say "by default agent containers use none of it (LAB_SWAP=$LAB_SWAP in lab.conf.local). One project: ./lab limits <name> --swap SIZE|auto"; fi
+  say "A container keeps the swap it had when it was created or last changed: ./lab limits shows each one, ./lab limits --apply gives all of them what is in force now, without a restart."
 }
 
 # ---- publishing to GitHub
@@ -2421,6 +2492,9 @@ cmd_doctor() {
   echo "  note  workers use the $(auth_name "$mode"): plan token $(auth_has plan && echo stored || echo missing), API key $(auth_has api && echo stored || echo missing). Switch with ./lab auth plan|api."
   if [ -f "$SECRETS" ]; then check "secrets/worker.env is private" "run chmod 600 secrets/worker.env" secrets_private; fi
   check "control room running" "run ./lab control" tmux has-session -t lab-control
+  local M_CPUS M_MEM M_FREE M_SWAP M_SWAP_FREE; machine
+  if [ "${M_SWAP:-0}" -gt 0 ]; then echo "  ok    swap ($(gb "$M_SWAP"))"
+  elif [ -n "$M_SWAP" ]; then echo "  note  this machine has no swap: a process that takes a container past its memory is killed at once. ./lab swap tells how to add a swap file (once, as root)"; fi
   lab_on_path 2>/dev/null || echo "  note  'lab' is not a command yet, only ./lab in $LAB_ROOT. To type it anywhere: ./lab link"
   if [ "$(id -u)" = 0 ]; then
     echo "  note  you're running as root. Use a normal user in the docker group instead: agents run with your uid, and Claude Code may refuse to skip permission prompts as root."
@@ -2459,6 +2533,7 @@ case "$cmd" in
   repo) cmd_repo "$@" ;;
   service) cmd_service "$@" ;;
   limits) cmd_limits "$@" ;;
+  swap) cmd_swap "$@" ;;
   source) cmd_source "$@" ;;
   origins) cmd_origins "$@" ;;
   list) cmd_list ;;
