@@ -559,12 +559,18 @@ def read_status(path, now):
     agents = [{"role": text(a.get("role"), 40) or "agent", "task": text(a.get("task"), 100)}
               for a in (raw.get("agents") if isinstance(raw.get("agents"), list) else [])[:30] if isinstance(a, dict)]
     name = raw.get("name") if isinstance(raw.get("name"), str) and NAME_RE.match(raw["name"]) else ""
+    # The project's start script, as the container's last start ran it: one of four words, two numbers.
+    hook = raw.get("on_start")
+    if isinstance(hook, dict) and hook.get("state") in ("running", "ok", "failed", "timeout") and num(hook.get("at")) is not None:
+        hook = {"state": hook["state"], "at": hook["at"], "code": num(hook.get("code"), 255), "seconds": num(hook.get("seconds"), 10 ** 6)}
+    else:
+        hook = None
     age = max(0, int(now - written))
     return {"name": name, "written": written, "age": age, "stale": age > STATUS_STALE,
             "headline": text(raw.get("headline"), 200), "sessions": num(raw.get("sessions"), 1000),
             "commits": commits, "commit_count": num(raw.get("commit_count")), "branch": text(raw.get("branch"), 60),
             "unpushed": num(raw.get("unpushed")), "dirty": num(raw.get("dirty")), "agents": agents, "repos": repos,
-            "oom_kills": num(raw.get("oom_kills")), "oom_at": num(raw.get("oom_at")),
+            "oom_kills": num(raw.get("oom_kills")), "oom_at": num(raw.get("oom_at")), "on_start": hook,
             "steering_bytes": num(raw.get("steering_bytes"), 10 ** 8), "state_lines": num(raw.get("state_lines"), 10 ** 6)}
 
 
@@ -624,6 +630,39 @@ def memory_warning(who, kills, at, project, now):
     return (f"  WARNING memory: {kills} process{' of ' + who + ' was' if kills == 1 else 'es of ' + who + ' were'} killed for lack of"
             f" memory since its container started{when}. What they were doing is lost. ./lab limits {project} shows its memory"
             f" and swap, ./lab swap the machine's")
+
+
+ON_START = "/work/.claude/scripts/on-start"   # the project's start script, in its chat container
+ON_START_SLOW = 900                           # a script still "running" after this long never ended
+
+
+def on_start_text(st, now):
+    """The project's start script in a few words, for the chat agent's line. Empty when it
+    has none, or when the warning below says it."""
+    h = (st or {}).get("on_start")
+    if not h or on_start_warning(st, "", now):
+        return ""
+    when = f" {ago(h['at'], now)} ago" if h["at"] <= now else ""
+    return "start script running" if h["state"] == "running" else f"start script ran{when}"
+
+
+def on_start_warning(st, project, now):
+    """The line of ./lab status for a start script that failed, was ended for taking too
+    long, or never came back. Empty otherwise."""
+    h = (st or {}).get("on_start")
+    if not h:
+        return ""
+    when = f" {ago(h['at'], now)} ago" if h["at"] <= now else ""
+    if h["state"] == "failed":
+        what = "failed" + (f" (exit {h['code']})" if h["code"] is not None else "")
+    elif h["state"] == "timeout":
+        what = "took too long and was ended"
+    elif h["state"] == "running" and now - h["at"] > ON_START_SLOW:
+        what = "did not finish"
+    else:
+        return ""
+    return (f"  WARNING start script: {ON_START} of {project} {what} when its container started{when}. What it should have"
+            f" started may not be running. Its output is /logs/on-start.log in the container: ./lab ask {project} to look and to run it again")
 
 
 def status_text(st, now, kills=True):
@@ -1042,6 +1081,8 @@ def chat_text(c, now):
         bits.append(c["model"])
     if c.get("status") and status_text(c["status"], now, kills=False):
         bits.append(status_text(c["status"], now, kills=False))
+    if c["state"] != "stopped" and on_start_text(c.get("status"), now):
+        bits.append(on_start_text(c.get("status"), now))
     return " · ".join(bits)
 
 
@@ -1107,6 +1148,8 @@ def render_text(projects, now):
             cst = p["chat"].get("status") or {}
             if cst.get("oom_kills") and p["chat"]["state"] != "stopped":
                 out.append(memory_warning("the chat agent", cst["oom_kills"], cst.get("oom_at"), p["name"], now))
+            if p["chat"]["state"] != "stopped" and on_start_warning(cst, p["name"], now):
+                out.append(on_start_warning(cst, p["name"], now))
             for s in p["chat"].get("open_sessions") or []:
                 out.append(f"    session {s['id']} \"{s['title']}\" {s['url']}".rstrip()
                            + f"  (close: ./lab chat-close {p['name']} {s['id']})")

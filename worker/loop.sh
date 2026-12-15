@@ -428,13 +428,42 @@ if [ "${MODE:-}" = chat ]; then
     [ "$(git config --global --get-all include.path)" = "$HOME/.gitconfig-lab-keys" ] || git config --global --replace-all include.path "$HOME/.gitconfig-lab-keys"
   }
   github_keys 2>>"$LOGS/loop.err"
+  # The project's start script: an executable /work/.claude/scripts/on-start is run once at
+  # each start of this container (a new container, a restart, a reboot of the server), for
+  # what must be up before anyone opens a session. Claude Code has no such event. It runs
+  # here, as this container's user, in the background and in a session of its own, with a
+  # time limit; nothing waits for it, and whatever it does, the loop goes on. What happened
+  # is in /logs/on-start.json, which the status file passes on, and its output in
+  # /logs/on-start.log. Without the script there is neither a run nor a record.
+  on_start() {
+    local hook="${ON_START:-/work/.claude/scripts/on-start}" log="$LOGS/on-start.log" rec="$LOGS/on-start.json"
+    local limit="${ON_START_TIMEOUT:-120}" t0 rc st
+    rm -f "$rec"
+    [ -f "$hook" ] && [ -x "$hook" ] || return 0
+    [[ "$limit" =~ ^[1-9][0-9]*$ ]] || limit=120
+    if [ "$(stat -c %s "$log" 2>/dev/null || echo 0)" -gt 1000000 ]; then tail -c 200000 "$log" > "$log.tmp.$$" 2>/dev/null && mv -f "$log.tmp.$$" "$log"; fi
+    t0="$(date +%s)"
+    printf '{"state":"running","at":%s}\n' "$t0" > "$rec.tmp.$$" && mv -f "$rec.tmp.$$" "$rec"
+    (
+      trap - TERM INT
+      echo "=== $(date -u +%Y-%m-%dT%H:%M:%SZ) $hook" >> "$log"
+      cd "${hook%/.claude/scripts/*}" 2>/dev/null || cd /
+      setsid -w timeout -k 10 "$limit" "$hook" < /dev/null >> "$log" 2>&1; rc=$?
+      # timeout says 124 when it ended the script, and dies with it (137) when it had to
+      # kill. A script that ends so before its time is up was killed by something else.
+      case "$rc" in 0) st=ok ;; 124|137) [ $(( $(date +%s) - t0 )) -ge "$limit" ] && st=timeout || st=failed ;; *) st=failed ;; esac
+      echo "=== $(date -u +%Y-%m-%dT%H:%M:%SZ) $st (exit $rc, $(( $(date +%s) - t0 )) s)" >> "$log"
+      printf '{"state":"%s","at":%s,"code":%s,"seconds":%s}\n' "$st" "$t0" "$rc" "$(( $(date +%s) - t0 ))" > "$rec.tmp.$$" && mv -f "$rec.tmp.$$" "$rec"
+    ) > /dev/null 2>&1 &
+  }
+  on_start 2>>"$LOGS/loop.err"
   # The status file: what this agent's place looks like right now, for the lab to show
   # (./lab status, the dashboard). The lab never looks into /work, which is the agent's: it
   # reads this file instead, the same format as for projects outside the lab (README,
   # "Status files"). Subagents are those of the sessions here whose transcript moved in the
   # last ten minutes and is not marked finished; the headline is the agent's own line.
   write_status() {
-    local out="$LOGS/status.json" commits agents headline="" sessions count branch ahead dirty repos d f m oom oom_at="" was steer="" state=""
+    local out="$LOGS/status.json" commits agents headline="" sessions count branch ahead dirty repos d f m oom oom_at="" was steer="" state="" hook
     # What every session of this project reads at its start, beyond the lab's own block: the
     # workspace's CLAUDE.md, rules without "paths:" and the index of the memory folder. And
     # how long the state file is. Both only grow unless someone tidies: the lab shows them.
@@ -453,6 +482,8 @@ if [ "${MODE:-}" = chat ]; then
       was="$(jq -r '"\(.oom_kills // 0) \(.oom_at // "")"' "$out" 2>/dev/null)"
       if [ -n "$was" ] && [ "${was%% *}" = "$oom" ]; then oom_at="${was#* }"; else oom_at="$(date +%s)"; fi
     fi
+    # The project's start script, when this start of the container ran one (on_start).
+    hook="$(jq -c -s 'first | select(type == "object") | {state: (.state | tostring), at: .at, code: (.code // null), seconds: (.seconds // null)}' "$LOGS/on-start.json" 2>/dev/null)"
     # One repository, as the file tells it: status_repo <folder> <how many commits>
     status_repo() {
       git -C "$1" log -n "$2" --format='%h%x09%ct%x09%an%x09%s' 2>/dev/null \
@@ -477,11 +508,12 @@ if [ "${MODE:-}" = chat ]; then
     sessions="$(tail -c 16384 "$LOGS/remote-control.log" 2>/dev/null | grep -o 'Capacity: [0-9]*/' | tail -n 1 | tr -dc 0-9)"
     jq -n -c --arg name "$PROJECT" --arg headline "$headline" \
       --argjson written "$(date +%s)" --argjson code "$commits" --argjson agents "${agents:-[]}" \
-      --argjson repos "${repos:-[]}" --arg sessions "$sessions" --arg oom "$oom" --arg oom_at "$oom_at" --arg steer "$steer" --arg state "$state" \
+      --argjson repos "${repos:-[]}" --arg sessions "$sessions" --arg oom "$oom" --arg oom_at "$oom_at" --arg steer "$steer" --arg state "$state" --argjson hook "${hook:-null}" \
       '{format: 1, name: $name, written: $written, headline: $headline, sessions: ($sessions | tonumber? // null),
         branch: ($code.branch // ""), commit_count: $code.commit_count, unpushed: $code.unpushed, dirty: $code.dirty,
         commits: ($code.commits // []), agents: $agents, repos: $repos, oom_kills: ($oom | tonumber? // null), oom_at: ($oom_at | tonumber? // null),
-        steering_bytes: ($steer | tonumber? // null), state_lines: ($state | tonumber? // null)}' > "$out.tmp.$$" 2>/dev/null && mv -f "$out.tmp.$$" "$out" || rm -f "$out.tmp.$$"
+        steering_bytes: ($steer | tonumber? // null), state_lines: ($state | tonumber? // null)}
+        + (if $hook then {on_start: $hook} else {} end)' > "$out.tmp.$$" 2>/dev/null && mv -f "$out.tmp.$$" "$out" || rm -f "$out.tmp.$$"
   }
   write_status 2>>"$LOGS/loop.err"
   # A chat agent has no session header: what it must know about its surroundings (what
@@ -573,7 +605,7 @@ STEER
 - $(tools_text)
 $( for f in "${SERVICES:-/services}"/*.env; do [ -r "$f" ] || continue; n="${f##*/}"; n="${n%.env}"
   echo "- The lab runs the service \`$n\` beside this container, for this project alone: \`$(sed -n 's/^HOST=//p' "$f" | head -n 1):$(sed -n 's/^PORT=//p' "$f" | head -n 1)\`, user and password in \`$f\` (read-only: keep the password out of every repository)."; done )
-- For a system package, more memory or cores, a service that does not answer, or what installs without root and where it stays: skill \`lab-container\`.
+- For a system package, more memory or cores, a service that does not answer, what installs without root and where it stays, or something that must run whenever this container starts (the lab runs an executable \`/work/.claude/scripts/on-start\`): skill \`lab-container\`.
 <!-- lab:end -->
 EOF
   }
@@ -679,7 +711,7 @@ EOF
       container) cat <<EOF
 ---
 name: lab-container
-description: What the container of a lab project gives the agent and what survives it - the permanent folder and the home, what the lab shows of the work, a database service beside the container, cores and memory, what installs without root, how to get a system package. Read before installing a tool, when a process is killed, when a service does not answer, and before relying on a file outside /work.
+description: What the container of a lab project gives the agent and what survives it - the permanent folder and the home, what the lab shows of the work, a database service beside the container, cores and memory, what installs without root, how to get a system package, the start script the lab runs at each start of the container. Read before installing a tool, when a process is killed, when a service does not answer, when something must run or keep running without a session open, and before relying on a file outside /work.
 ---
 # This container
 
@@ -695,6 +727,11 @@ $( [ ! -d "${FILES:-/files}" ] || echo "- \`${FILES:-/files}\`: documents the hu
 ## What the lab shows of you
 - The lab does not look into \`/work\`. Every minute its loop in this container writes \`/logs/status.json\` from the outside of your work, and \`./lab status\` and the dashboard show that: the last commits of the branch checked out in \`/work/repo\` and how many are not pushed, the same for each repository in \`/work/repos\` with the number of files not committed, the sessions open, and the subagents at work with their role. Nothing to do for it.$( [ "$og" = 1 ] || echo " When the control room wants to read your files (\`./lab view\`), it asks git in this container for the \`main\` you have committed, in \`/work/repo\` and in \`/work\`: what is not committed on \`main\` it never sees." )
 - One line is yours: the first line of $( [ "$ws" = 1 ] && echo "\`/work/.planning/HEADLINE.md\`" || echo "\`/work/repo/.planning/HEADLINE.md\`" ) is shown as the project's headline. Keep it to what the human should know at a glance (what is being worked on, what waits for them), and change it when that changes.
+
+## What runs when the container starts
+- Nothing of yours runs by itself after this container is started or recreated (\`./lab chat-stop\` and \`./lab chat\`, new tools, a restart of the server): a Claude Code \`SessionStart\` hook runs only once someone opens a session. For what must be up before that (a watcher, a scheduler, a local server), the lab runs one script: \`/work/.claude/scripts/on-start\`, if it is a file and executable (\`chmod +x\`; write it through \`.agent/scripts/on-start\`). No setting and no word to the control room is needed, and without the file nothing changes.
+- It runs once at each start of the container, as your user, with no arguments and no terminal, from \`/work\`, in the background: nothing waits for it. It is not run when you create or change it: run it yourself that once. So make it safe to run twice (check what is already running), and have it start long-running work detached (\`setsid nohup ... > some.log 2>&1 &\`) and return within seconds: a script still running after ${ON_START_TIMEOUT:-120} seconds is ended, together with what it had started without \`setsid\`. Programs it needs must be in \`/work\` or \`/home/chat\`: what was installed elsewhere is gone in a new container.
+- Its output is appended to \`/logs/on-start.log\`, and \`/logs/on-start.json\` says how the last run went (\`ok\`, \`failed\` with its exit code, \`timeout\`). \`./lab status\` shows the human when it last ran, and warns when it failed or was ended: exit with 0 unless something is really wrong. What it started is yours to watch; the lab does not restart it while the container runs.
 
 $( sv="$(for f in "${SERVICES:-/services}"/*.env; do [ -r "$f" ] || continue; f="${f##*/}"; echo "${f%.env}"; done)"
 [ -z "$sv" ] || { echo "## Services"; for n in $sv; do

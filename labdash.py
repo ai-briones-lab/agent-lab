@@ -449,6 +449,9 @@ def attention(p, now):
     if kills:
         out.append(("warn", f"The chat agent's container reached its memory limit: {plural(kills, 'process')} killed since it started"
                     f" (./lab limits {p['name']}).".replace("processs", "processes")))
+    hook = labstat.on_start_warning((p.get("chat") or {}).get("status"), p["name"], now) if p.get("chat") and p["chat"]["state"] != "stopped" else ""
+    if hook:
+        out.append(("warn", hook.strip().replace("WARNING start script: ", "The start script ", 1) + "."))
     heavy = labstat.steering_text((p.get("chat") or {}).get("status") or {})
     if heavy:
         out.append(("warn", f"The chat agent's own files have grown ({heavy}): ask it to run /tidy, which reports what is finished or outdated in them."))
