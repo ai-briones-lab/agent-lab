@@ -144,6 +144,9 @@ for want in 'your only remote' 'demo/agent-2 <agent-2@lab.local>' 'ends each `gi
   [[ "$got" == *"$want"* ]] || fail "a worker session is not told: $want"
 done
 [[ "$(AGENT_ID=2 PROJECT=demo LAB_TOOLS= facts_lines)" == *"added for this project: none."* ]] || fail "a project without tools of its own"
+got_b="$(AGENT_ID=2 PROJECT=demo LAB_TOOLS="ffmpeg chromium" facts_lines)"
+[[ "$got_b" == *'The browser is `chromium`, from that list; there is no Playwright'* && "$got_b" != *"There is no browser"* ]] || fail "a project that was given chromium is still told it has no browser"
+[[ "$(AGENT_ID=2 PROJECT=demo LAB_TOOLS="chromium-l10n" facts_lines)" == *"There is no browser"* ]] || fail "a package that only resembles a browser counts as one"
 [[ "$(AGENT_ID=2 PROJECT=demo LAB_GIT_COAUTHOR="Ana Example <ana@example.invalid>" facts_lines)" == *'(the model) and the human as `Co-authored-by:`:'* ]] \
   || fail "a worker session is not told that the human is named as co-author"
 [ "$(printf '%s\n' "$got" | wc -l)" = 2 ] && [ "${#got}" -lt 2000 ] || fail "the lines about git and tools grew: every session pays for them (${#got} characters)"

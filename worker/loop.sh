@@ -224,9 +224,14 @@ files_line() {
 # compares them). LAB_TOOLS is the project's own package list ("lab tools"), given to the
 # container when it is created, which is also when its image is built.
 tools_text() {
-  local own="none"
+  local own="none" browser="There is no browser (no Chromium, no Playwright), no Docker"
   [ -z "${LAB_TOOLS:-}" ] || own="$LAB_TOOLS"
-  echo "Debian 12 with Node 22 (npm), Python 3 (pip, venv), git, jq, ripgrep, curl, unzip, build-essential and Claude Code. Debian packages added for this project: $own. There is no browser (no Chromium, no Playwright), no Docker and no \`gh\`, and you are not root: \`apt-get\` and \`sudo\` don't work. Check with \`command -v <tool>\` before you rely on a tool or write down that it exists."
+  # A project that was given a browser ("lab tools <project> add chromium") is not told it has none.
+  case " ${LAB_TOOLS:-} " in
+    *" chromium "*)    browser="The browser is \`chromium\`, from that list; there is no Playwright, no Docker" ;;
+    *" firefox-esr "*) browser="The browser is \`firefox-esr\`, from that list; there is no Playwright, no Docker" ;;
+  esac
+  echo "Debian 12 with Node 22 (npm), Python 3 (pip, venv), git, jq, ripgrep, curl, unzip, build-essential and Claude Code. Debian packages added for this project: $own. $browser and no \`gh\`, and you are not root: \`apt-get\` and \`sudo\` don't work. Check with \`command -v <tool>\` before you rely on a tool or write down that it exists."
 }
 
 # key_repos write|push|read: the GitHub repositories a chat agent has a deploy key for ("lab key").
