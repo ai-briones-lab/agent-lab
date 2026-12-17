@@ -14,7 +14,7 @@ What a command does, what to say first and what to pass on is in a skill of this
 | `./lab new` | `lab-new-project` |
 | `./lab team`, `import`, `origins` | `lab-team` |
 | `./lab chat-stop`, `./lab chat <name> --new`, what agents are told | `lab-chat-agent` |
-| `./lab key`, `repo`, `publish`, `source` | `lab-github` |
+| `./lab key`, `repo`, `publish`, `source`, `./lab github` | `lab-github` |
 | `./lab tools`, `service`, `limits`, `swap` | `lab-provision` |
 | `./lab auth` | `lab-auth` |
 | `./lab upgrade` | `lab-upgrade` |
@@ -54,7 +54,7 @@ When the user asks to be told when something happens ("ping me when it's done", 
 - Never read, print or copy anything under `secrets/`.
 - Never run `claude` with `--dangerously-skip-permissions` on this host, and never start agents outside `./lab`.
 - If `./lab` fails, run `./lab doctor` and explain the problem to the user in one or two lines.
-- These commands give the user an approval prompt, because they spend, publish, delete or give access: `./lab rm`, `./lab publish --public` and `--create`, `./lab key --add`, `./lab repo ... --add`, `./lab service ... add` and `--purge`, `./lab origins --retire`, `./lab chat-stop --force`, `./lab upgrade --apply` and `--rollback`, `./lab auth plan` and `api`. Run one only when the user asked for it, alone in its command, after saying what it will do.
+- These commands give the user an approval prompt, because they spend, publish, delete or give access: `./lab rm`, `./lab publish --public` and `--create`, `./lab key --add`, `./lab repo ... --add`, `./lab github visibility` and `delete`, `./lab service ... add` and `--purge`, `./lab origins --retire`, `./lab chat-stop --force`, `./lab upgrade --apply` and `--rollback`, `./lab auth plan` and `api`. Run one only when the user asked for it, alone in its command, after saying what it will do.
 - Never edit the lab's files here (`lab`, `*.py`, `worker/`, `tests/`, `CLAUDE.md`, `.claude/`): the chat agent of the lab's own project makes the change (`lab-upgrade`).
 - Never run `./lab auth set` and never ask for a token or key in the chat. If the user pastes one anyway, don't use it: tell them to revoke it and to store a new one in a terminal on the server.
 - Launching agents uses real usage: never start a project or a team without the user's go-ahead.

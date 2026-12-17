@@ -15,6 +15,7 @@
       "Bash(./lab publish *--create*)",
       "Bash(./lab key *--add*)",
       "Bash(./lab repo *--add*)",
+      "Bash(./lab github *)",
       "Bash(./lab service * add *)",
       "Bash(./lab service *--purge*)",
       "Bash(./lab origins *--retire*)",

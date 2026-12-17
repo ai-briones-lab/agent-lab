@@ -121,8 +121,9 @@ Projects
   lab key <name> --write OWNER/REPO a second key, to push to one other repository (shared data, a
                                     second code repository): a key and a repository of its own
   lab key <name> --add [--public]   put the project's keys on GitHub with the lab's token instead of
-                                    by hand, and create the repository it pushes to when it does
-                                    not exist (private unless --public); the same for a --write repository
+                                    by hand, and create the repository of its code when it does
+                                    not exist (private unless --public); with --write OWNER/REPO,
+                                    that repository instead. No other missing one is created
   lab repo <name>                   the repositories of a project: its code and any further ones
   lab repo <name> add OWNER/REPO [--add [--public]]
                                     a further repository in the same project, with a key of its own
@@ -133,6 +134,11 @@ Projects
   lab publish <name> [--public]     push the project to GitHub (private unless --public), see lab.conf;
                                     for a project without a deploy key
                                     --create: for a copy of another repository, make the new one
+  lab github visibility OWNER/REPO public|private
+                                    make a repository on GitHub public or private, with the lab's
+                                    token; only under LAB_GITHUB_OWNER
+  lab github delete OWNER/REPO      delete a repository on GitHub (not the project in the lab), with
+                                    the lab's token; only under LAB_GITHUB_OWNER
   lab rm <name> --yes               delete a project and all its history
   lab list
 
@@ -1061,8 +1067,8 @@ for k in keys if isinstance(keys, list) else []:
         break
 PY
 }
-key_add_one() { # key_add_one <name> <write|push|read> <OWNER/REPO> <public: true|false> <scratch file>; needs GITHUB_TOKEN
-  local name="$1" mode="$2" repo="$3" public="$4" out="$5" code pub title ro have host owner body acc=write
+key_add_one() { # key_add_one <name> <write|push|read> <OWNER/REPO> <public: true|false> <scratch file> <create: 1|0>; needs GITHUB_TOKEN
+  local name="$1" mode="$2" repo="$3" public="$4" out="$5" create="${6:-1}" code pub title ro have host owner body acc=write
   [ "$mode" != read ] || acc=read   # a "push" key is a write key on GitHub
   host="$(github_host)"; owner="${repo%%/*}"
   pub="$(cat "$KEYS/$name/pub/$owner.${repo#*/}")"
@@ -1074,6 +1080,14 @@ key_add_one() { # key_add_one <name> <write|push|read> <OWNER/REPO> <public: tru
       if [ "$acc" = read ]; then
         key_warn "$repo does not exist on GitHub, or the token in secrets/github.env does not reach it: the read key was not added. Add it by hand: ./lab key $name prints it with the steps."
         return 1
+      fi
+      # Only the repository the command is about is created. Another one of the project
+      # that is missing was deleted on GitHub, perhaps on purpose: it is not made again
+      # as a side effect, it is named with the command that would.
+      if [ "$create" != 1 ]; then
+        key_warn "note: $repo, which $name $([ "$mode" = write ] && echo "pushes its code to" || echo "also pushes to"), is not on GitHub (never created, or deleted there), or the token in secrets/github.env does not reach it. It was left that way: this command does not create it. To have it again, empty, with its key: ./lab key $name $([ "$mode" = write ] || echo "--write $repo ")--add"
+        KEY_SKIPPED="$KEY_SKIPPED $repo"
+        return 0
       fi
       if [ -z "$LAB_GITHUB_OWNER" ] || [ "$(echo "$owner" | tr '[:upper:]' '[:lower:]')" != "$(echo "$LAB_GITHUB_OWNER" | tr '[:upper:]' '[:lower:]')" ]; then
         key_warn "$repo does not exist on GitHub, or the token in secrets/github.env does not reach it. The lab creates repositories only under LAB_GITHUB_OWNER (${LAB_GITHUB_OWNER:-not set}): create $repo at https://$host/new, then run this again, $(key_by_hand "$name")."
@@ -1125,12 +1139,15 @@ key_add_one() { # key_add_one <name> <write|push|read> <OWNER/REPO> <public: tru
     *) key_warn "GitHub answered HTTP $code when the key was added to $repo"; return 1 ;;
   esac
 }
-key_add() { # key_add <name> <public: true|false>: every key of the project that is not on GitHub yet
+# key_add <name> <public: true|false> <OWNER/REPO>: every key of the project that is not on
+# GitHub yet. Only the named repository, the one the command is about, is created when it is
+# missing; the others that are missing are collected in KEY_SKIPPED.
+key_add() {
   local name="$1" out m r failed=0
-  out="$(mktemp)"
+  out="$(mktemp)"; KEY_SKIPPED=""
   while read -r m r; do
     [ -s "$KEYS/$name/pub/${r%%/*}.${r#*/}" ] || continue
-    key_add_one "$name" "$m" "$r" "$2" "$out" || failed=1
+    key_add_one "$name" "$m" "$r" "$2" "$out" "$([ "$r" = "$3" ] && echo 1 || echo 0)" || failed=1
   done < "$KEYS/$name/repos"
   rm -f "$out"
   return "$failed"
@@ -1138,7 +1155,7 @@ key_add() { # key_add <name> <public: true|false>: every key of the project that
 cmd_key() {
   local usage="usage: lab key <name> [--repo OWNER/REPO] [--add [--public]] | lab key <name> --read OWNER/REPO [--add] | lab key <name> --write OWNER/REPO [--add [--public]]"
   local name="${1:-}"; [ -n "$name" ] || die "$usage"; shift
-  local mode=write repo="" d f have m r was add=0 public=false GITHUB_TOKEN=""
+  local mode=write repo="" d f have m r was add=0 public=false GITHUB_TOKEN="" KEY_SKIPPED=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --repo) repo="${2:?--repo needs OWNER/REPO}"; shift 2 ;;
@@ -1179,8 +1196,8 @@ cmd_key() {
     [ -z "$was" ] || say "it replaces the $was key $name had for $repo, which no longer works for the agent: delete that one on GitHub (https://$(github_host)/$repo/settings/keys), since GitHub does not change a key's access"
   fi
   if [ "$add" = 1 ]; then
-    key_add "$name" "$public" || die "not every key of $name is on GitHub: see above. What was added stays, and running this again adds only what is missing."
-    m="$(awk '$1 == "write" || $1 == "push" { print $2 }' "$d/repos" | paste -sd, - | sed 's/,/ and /g')"
+    key_add "$name" "$public" "$repo" || die "not every key of $name is on GitHub: see above. What was added stays, and running this again adds only what is missing."
+    m="$(awk -v skip="$KEY_SKIPPED" 'BEGIN { n = split(skip, a, " "); for (i = 1; i <= n; i++) gone[a[i]] = 1 } ($1 == "write" || $1 == "push") && !($2 in gone) { print $2 }' "$d/repos" | paste -sd, - | sed 's/,/ and /g')"
     [ -z "$m" ] || say "the chat agent of $name can now push to $m: tell it (./lab ask $name \"...\")"
   else
     while read -r m r; do
@@ -1188,7 +1205,7 @@ cmd_key() {
       key_show "$name" "$m" "$r"
     done < "$d/repos"
     echo
-    [ ! -f "$GH_SECRETS" ] || say "or let the lab do these steps with its GitHub token: ./lab key $name --add (you are asked to approve it; it creates the repository the project pushes to, private, if it does not exist)"
+    [ ! -f "$GH_SECRETS" ] || say "or let the lab do these steps with its GitHub token: ./lab key $name $([ "$mode" != push ] || echo "--write $repo ")--add (you are asked to approve it; it creates $([ "$mode" = push ] && echo "$repo" || echo "the repository of the project's code"), private, if it does not exist)"
   fi
   if chat_mounts_keys "$name"; then
     say "the chat agent of $name finds the key within a minute, and is told what to do with it: nothing to restart. Its sessions open now learn it from their next start; tell it once the key is on GitHub."
@@ -1727,6 +1744,96 @@ cmd_publish() {
     || die "push to $repo failed"
   set_env "$(pdir "$name")" PUBLISHED "$LAB_GITHUB_URL/$repo"
   say "published $name at $LAB_GITHUB_URL/$repo ($(git -C "$(pdir "$name")/view" rev-parse --short origin/main))"
+}
+
+# ---- a repository's settings on GitHub, with the lab's token
+#
+# "lab github visibility" and "lab github delete" do what otherwise needs a login at GitHub.
+# Both act on GitHub only, never on a project of the lab, and only on repositories under
+# LAB_GITHUB_OWNER. The control room cannot run them without the human's approval
+# (.claude/settings.json, "ask").
+gh_field() { # gh_field <file with GitHub's answer> <field>: its value on one line, printable characters only
+  python3 - "$1" "$2" <<'PY'
+import json, sys
+try:
+    v = json.load(open(sys.argv[1])).get(sys.argv[2], "")
+except Exception:
+    sys.exit(0)
+if isinstance(v, bool): v = "true" if v else "false"
+print("".join(c for c in " ".join(str(v).split()) if " " <= c <= "~")[:200])
+PY
+}
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+cmd_github() {
+  local usage="usage: lab github visibility OWNER/REPO public|private | lab github delete OWNER/REPO"
+  local act="${1:-}" repo="${2:-}" want="${3:-}" code out now msg host f p m r GITHUB_TOKEN=""
+  case "$act" in
+    visibility) [ $# -eq 3 ] || die "$usage"; [ "$want" = public ] || [ "$want" = private ] || die "$usage" ;;
+    delete) [ $# -eq 2 ] || die "$usage" ;;
+    *) die "$usage" ;;
+  esac
+  [[ "$repo" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] && [[ "$repo" != *.git ]] && [[ "$repo" != */. ]] && [[ "$repo" != */.. ]] \
+    || die "a repository is named OWNER/REPO, without address and without .git: '$repo'"
+  host="$(github_host)"
+  [ -n "$LAB_GITHUB_OWNER" ] && [ "$(lower "${repo%%/*}")" = "$(lower "$LAB_GITHUB_OWNER")" ] \
+    || die "the lab changes and deletes repositories only under LAB_GITHUB_OWNER (${LAB_GITHUB_OWNER:-not set}), and $repo is not one of them: do it on GitHub, https://$host/$repo/settings"
+  if [ "$act" = delete ]; then
+    for r in "$(key_repo "$LAB_UPGRADE_PROJECT" write)" "$(default_repo "$LAB_UPGRADE_PROJECT")" "$(source_repo "$(kit config --get remote.origin.url 2>/dev/null || true)")"; do
+      [ "$(lower "$r")" != "$(lower "$repo")" ] || die "$repo is the repository this lab is installed and upgraded from: the lab does not delete it. If you do mean that, delete it on GitHub: https://$host/$repo/settings"
+    done
+  fi
+  gh_token
+  out="$(mktemp)"
+  code="$(GH_OUT="$out" gh_api GET "/repos/$repo")" || { rm -f "$out"; die "couldn't reach GitHub"; }
+  now="$(gh_field "$out" private)"; r="$(gh_field "$out" full_name)"; msg="$(gh_field "$out" message)"
+  case "$code" in
+    200) ;;
+    401) rm -f "$out"; die "GitHub rejected the token in secrets/github.env (expired or revoked?)" ;;
+    404) rm -f "$out"; die "$repo does not exist on GitHub, or the token in secrets/github.env does not reach it (a fine-grained token reaches only the repositories it was given): nothing was changed" ;;
+    301) rm -f "$out"; die "$repo was renamed or moved on GitHub (HTTP 301): name it as it is called now. Nothing was changed" ;;
+    *) rm -f "$out"; die "GitHub answered HTTP $code for $repo${msg:+ ($msg)}: nothing was changed" ;;
+  esac
+  if [ -z "$now" ] || [ "$(lower "$r")" != "$(lower "$repo")" ]; then
+    rm -f "$out"; die "GitHub's answer for $repo does not describe that repository${r:+ (it names $r)}: nothing was changed"
+  fi
+  now="$([ "$now" = true ] && echo private || echo public)"
+  if [ "$act" = visibility ]; then
+    if [ "$now" = "$want" ]; then rm -f "$out"; say "$repo is already $want on GitHub: nothing to change"; return 0; fi
+    : > "$out"
+    code="$(GH_OUT="$out" gh_api PATCH "/repos/$repo" "{\"private\":$([ "$want" = private ] && echo true || echo false)}")" || { rm -f "$out"; die "couldn't reach GitHub; $repo was $now"; }
+    msg="$(gh_field "$out" message)"; r="$(gh_field "$out" private)"; rm -f "$out"
+    case "$code" in
+      200) [ "$r" = "$([ "$want" = private ] && echo true || echo false)" ] || die "GitHub accepted the change, but does not describe $repo as $want: look at https://$host/$repo/settings" ;;
+      401) die "GitHub rejected the token in secrets/github.env (expired or revoked?)" ;;
+      403|404) die "the token in secrets/github.env may not change the settings of $repo (HTTP $code${msg:+: $msg}). A fine-grained token needs \"Administration: read and write\" on that repository, a classic one the scope \"repo\", and its owner must be an admin of the repository. Nothing was changed: $repo is still $now. By hand: https://$host/$repo/settings, at the bottom, \"Change repository visibility\"." ;;
+      *) die "GitHub refused to make $repo $want (HTTP $code${msg:+: $msg}). An organization can forbid changing visibility, and a fork keeps the visibility of what it was forked from. Nothing was changed: $repo is still $now." ;;
+    esac
+    if [ "$want" = public ]; then say "$repo is now PUBLIC on GitHub (it was private): everyone can read it, with its whole history"
+    else say "$repo is now private on GitHub (it was public): only its owner and those given access can read it. Copies others made while it was public stay with them."; fi
+    return 0
+  fi
+  : > "$out"
+  code="$(GH_OUT="$out" gh_api DELETE "/repos/$repo")" || { rm -f "$out"; die "couldn't reach GitHub; whether $repo was deleted is not known: look at https://$host/$repo"; }
+  msg="$(gh_field "$out" message)"; rm -f "$out"
+  case "$code" in
+    204) ;;
+    401) die "GitHub rejected the token in secrets/github.env (expired or revoked?)" ;;
+    403|404) die "the token in secrets/github.env may not delete $repo (HTTP $code${msg:+: $msg}). A classic token needs the scope \"delete_repo\" (the scope \"repo\" is not enough), a fine-grained one \"Administration: read and write\" on that repository; its owner must be an admin of the repository, and an organization can forbid its members to delete repositories. Nothing was deleted. By hand: https://$host/$repo/settings, at the bottom, \"Delete this repository\"." ;;
+    *) die "GitHub refused to delete $repo (HTTP $code${msg:+: $msg}): nothing was deleted" ;;
+  esac
+  say "deleted the $now repository $repo on GitHub, with its code, issues and deploy keys there. Nothing in the lab was deleted: projects, their folders and their keys stay as they are."
+  for f in "$KEYS"/*/repos; do
+    [ -f "$f" ] || continue
+    p="${f%/repos}"; p="${p##*/}"
+    while read -r m r; do
+      [ "$(lower "$r")" = "$(lower "$repo")" ] || continue
+      case "$m" in
+        read) say "note: the project $p has a key to read $repo: its agent can no longer fetch it" ;;
+        *) say "note: the project $p pushes to $repo by a key of its own: its agent's pushes there fail from now on, and what it has not pushed elsewhere is in its folder only. Tell it (./lab ask $p \"...\"). To have the repository again, empty, with the key: ./lab key $p $([ "$m" = write ] || echo "--write $r ")--add" ;;
+      esac
+      break
+    done < "$f"
+  done
 }
 
 chat_running() { [ "$("$DOCKER" inspect -f '{{.State.Status}}' "$(cname "$1" chat)" 2>/dev/null)" = running ]; }
@@ -2529,6 +2636,7 @@ case "$cmd" in
   chat-login) cmd_chat_login "$@" ;;
   rm) cmd_rm "$@" ;;
   publish) cmd_publish "$@" ;;
+  github) cmd_github "$@" ;;
   key) cmd_key "$@" ;;
   repo) cmd_repo "$@" ;;
   service) cmd_service "$@" ;;

@@ -207,6 +207,29 @@ out="$(lab key mine --add 2>&1)" || fail "--add failed when the owner is a user 
 rm "$FAKE/useraccount"
 ok "--public makes the new repository public, and nothing is created outside the lab's owner"
 
+# --- a repository deleted on GitHub is not made again as a side effect of another command
+rm -rf "$FAKE/acme/demo"   # the human deleted the code's repository on GitHub
+n="$(posts)"
+out="$(lab repo demo add Acme/extra --add 2>&1)" || fail "adding a repository failed because another one is gone from GitHub: $out"
+[ ! -e "$FAKE/acme/demo" ] || fail "the code's repository, deleted on GitHub, was created again by 'repo add OTHER --add'"
+[ -d "$FAKE/acme/extra" ] && [ "$(field acme/extra 0 read_only)" = False ] && [ "$(posts)" = "$((n + 2))" ] || fail "the repository being added was not created with its key, or more was done: $out"
+[[ "$out" == *"note: Acme/demo, which demo pushes its code to, is not on GitHub"*"does not create it"*"./lab key demo --add"* ]] || fail "the missing code repository is not named with the command that creates it: $out"
+[[ "$out" == *"can now push to Acme/demo-data and Partner/data and Acme/extra:"* ]] || fail "the repository that is gone is still listed as one the agent can push to: $out"
+rm -rf "$FAKE/acme/demo-data"; n="$(posts)"
+out="$(lab key demo --add 2>&1)" || fail "lab key --add failed: $out"
+[[ "$out" == *"created private repository Acme/demo"* && "$out" == *"note: Acme/demo-data, which demo also pushes to, is not on GitHub"*"./lab key demo --write Acme/demo-data --add"* ]] || fail "'key --add' does not create the code's repository again, or does not name the other missing one: $out"
+[ -d "$FAKE/acme/demo" ] && [ ! -e "$FAKE/acme/demo-data" ] && [ "$(posts)" = "$((n + 2))" ] || fail "'key --add' created a second repository that was deleted on GitHub"
+out="$(lab key demo --write Acme/demo-data --add 2>&1)" || fail "naming the missing repository failed: $out"
+[ -d "$FAKE/acme/demo-data" ] && [[ "$out" == *"created private repository Acme/demo-data"* && "$out" != *"note:"* ]] || fail "a missing repository is not created when the command names it: $out"
+out="$(lab key demo --write Acme/later 2>&1)" || fail "lab key --write failed: $out"
+[[ "$out" == *"./lab key demo --write Acme/later --add (you are asked to approve it; it creates Acme/later"* ]] || fail "the offer to add a second repository's key names a command that would not create it: $out"
+rm -rf "$FAKE/acme/demo"
+out="$(lab key demo --read Other/tools.x --add 2>&1)" || fail "a read key's --add failed because the code's repository is gone: $out"
+[ ! -e "$FAKE/acme/demo" ] && [ ! -e "$FAKE/acme/later" ] || fail "'--read X --add' created a repository"
+lab key demo --add >/dev/null 2>&1 || fail "the code's repository could not be created again"
+sed -i '/^push Acme\/later$/d' "$K/demo/repos"
+ok "only the repository a command is about is created: one deleted on GitHub stays deleted, and is named"
+
 # --- the human approves it, and the control room is told so
 python3 - "$SRC/.claude/settings.json" <<'PY' || fail "settings.json: ./lab key --add no longer asks the human"
 import json, sys
@@ -221,4 +244,4 @@ grep -q 'lab key <name> --write' "$SRC/.claude/skills/lab-github/SKILL.md" && gr
 grep -q 'key $PROJECT --add' "$SRC/worker/loop.sh" || fail "the chat agent is not told that the lab can add its key"
 ok "adding a key asks for the human's approval, and the instructions and usage say how"
 
-echo "PASS $passed/10"
+echo "PASS $passed/11"
