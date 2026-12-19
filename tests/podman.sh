@@ -88,7 +88,15 @@ run_ids
 [ "$(cat "$T/etc/subuid")" = "known:100000:65536" ] && [ "$(cat "$T/etc/subgid")" = "known:100000:65536" ] && [ "$(wc -l < "$T/etc/passwd")" = 1 ] || fail "ids for a user the image knows: $(cat "$T/etc/subuid" "$T/etc/passwd")"
 : > "$T/etc/passwd"; run_ids
 [ "$(cat "$T/etc/subuid")" = "agent:100000:65536" ] && [ "$(cat "$T/etc/passwd")" = "agent:x:$(id -u):$(id -g)::/home/chat:/bin/bash" ] || fail "ids for a user the image has no name for: $(cat "$T/etc/subuid" "$T/etc/passwd")"
-ok "on records the switch and builds the project's image with a name and ids for the lab's user"
+# The line that lets newuidmap and newgidmap write the map, run for real with the two writes shown instead of done.
+caps="$(grep '^RUN chmod u-s ' "$CALLS.dockerfile" | sed 's/^RUN //')"
+[ -n "$caps" ] || fail "the image leaves newuidmap and newgidmap setuid, which a container without SYS_ADMIN refuses: $df"
+got="$( chmod() { echo "chmod $*"; }; python3() { command python3 -c "import os; os.setxattr = lambda f, k, v: print(f, k, v.hex())
+$2"; }; eval "$caps" )" || fail "the line of the capabilities does not run: $caps"
+[ "$got" = "chmod u-s /usr/bin/newuidmap /usr/bin/newgidmap
+/usr/bin/newuidmap security.capability 0100000280000000000000000000000000000000
+/usr/bin/newgidmap security.capability 0100000240000000000000000000000000000000" ] || fail "newuidmap and newgidmap are not given cap_setuid=ep and cap_setgid=ep in place of setuid: $got"
+ok "on records the switch and builds the project's image with a name and ids for the lab's user, and the capability to map them"
 
 lab chat-stop box --force >/dev/null 2>&1 || fail "lab chat-stop failed"
 : > "$CALLS"
@@ -124,7 +132,7 @@ out="$(lab podman box off 2>&1)" || fail "lab podman off failed: $out"
 : > "$CALLS"
 lab chat box >/dev/null 2>&1 || fail "lab chat failed after off"
 [[ "$(chatrun)" != *security-opt* && "$(chatrun)" != *--device* && "$(chatrun)" != *LAB_PODMAN* ]] || fail "off left the container loose: $(chatrun)"
-[[ "$(cat "$CALLS.dockerfile")" != *subuid* ]] || fail "off left the ids in the image"
+[[ "$(cat "$CALLS.dockerfile")" != *subuid* && "$(cat "$CALLS.dockerfile")" != *"chmod u-s"* ]] || fail "off left the ids in the image"
 out="$(lab podman box off 2>&1)"; [[ "$out" == *"nothing to change"* ]] || fail "off twice: $out"
 ok "off brings the next chat container back to the usual confinement"
 

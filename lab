@@ -2047,7 +2047,13 @@ project_image() { # project_image <name>: sets IMAGE to what the project's new c
 # it makes the agent root: it stays the lab's user, with no capability of its own.
 # - In the project's image (tools_build): a name for the lab's user in /etc/passwd where
 #   the image has none, and a range of 65536 ids for it in /etc/subuid and /etc/subgid.
-#   newuidmap and newgidmap (package uidmap) refuse a user without either.
+#   newuidmap and newgidmap (package uidmap) refuse a user without either. The two lose
+#   their setuid bit for the file capability they need (cap_setuid, cap_setgid): as root
+#   without SYS_ADMIN, which is what setuid gives in a container, the kernel refuses them
+#   the id map of a namespace that belongs to the agent ("write to uid_map failed:
+#   Operation not permitted"); as the agent with that one capability, it accepts. The
+#   capability is written as the extended attribute setcap would write, because the image
+#   has python3 and no setcap.
 # - On its chat container (start_chat): Docker's seccomp profile off (it refuses the calls
 #   that make a user namespace and mount in one), AppArmor's profile off (it refuses mount),
 #   the paths Docker masks under /proc left open (the kernel refuses a new /proc to a
@@ -2062,8 +2068,10 @@ PODMAN_PKGS="podman uidmap"
 PODMAN_ARGS=(--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined
   --device /dev/fuse --device /dev/net/tun)
 podman_on() { [ "$(sed -n 's/^PODMAN=//p' "$(pdir "$1")/project.env" 2>/dev/null | tail -n 1)" = 1 ]; }
-podman_ids() { # the line of the project's Dockerfile that gives the lab's user its ids
+podman_ids() { # the lines of the project's Dockerfile that give the lab's user its ids, and the two tools the right to map them
   printf 'RUN u="$(getent passwd %s | cut -d: -f1)"; [ -n "$u" ] || { u=agent; echo "agent:x:%s:%s::/home/chat:/bin/bash" >> /etc/passwd; }; echo "$u:100000:65536" > /etc/subuid; echo "$u:100000:65536" > /etc/subgid\n' "$(id -u)" "$(id -u)" "$(id -g)"
+  # 01000002: version 2 of the attribute, effective; then the permitted set, cap_setuid (bit 7) or cap_setgid (bit 6).
+  printf '%s\n' 'RUN chmod u-s /usr/bin/newuidmap /usr/bin/newgidmap && python3 -c "import os; [os.setxattr(f, '"'security.capability'"', bytes.fromhex('"'01000002'"' + c + '"'00'"' * 12)) for f, c in (('"'/usr/bin/newuidmap'"', '"'80000000'"'), ('"'/usr/bin/newgidmap'"', '"'40000000'"'))]"'
 }
 podman_missing() { # podman_missing <name>: what the project's tools lack for it, on one line
   local t out=""
