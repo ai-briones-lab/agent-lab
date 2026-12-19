@@ -17,6 +17,7 @@
       "Bash(./lab repo *--add*)",
       "Bash(./lab github *)",
       "Bash(./lab service * add *)",
+      "Bash(./lab podman * on*)",
       "Bash(./lab service *--purge*)",
       "Bash(./lab origins *--retire*)",
       "Bash(./lab chat-stop *--force*)",

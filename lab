@@ -59,6 +59,7 @@ SVC_SECRETS="$LAB_ROOT/secrets/services"    # the credentials of a project's ser
 MEMINFO="${LAB_MEMINFO:-/proc/meminfo}"     # override only for testing
 SWAPS="${LAB_SWAPS:-/proc/swaps}"           # the same
 FSTAB="${LAB_FSTAB:-/etc/fstab}"            # the same
+DEVDIR="${LAB_DEV:-/dev}"                   # the same
 STAT=(python3 "$LAB_ROOT/labstat.py")
 HUMAN=(-c user.name=human -c user.email=human@lab.local)
 # The message of a commit the lab makes for the human, credited like the agents' commits.
@@ -91,6 +92,9 @@ Projects
   lab tools <name> [list | add <package...> | remove <package...>]
                                     Debian packages this project's agents get on top of the worker
                                     image; a change recreates its worker containers
+  lab podman <name> [on | off]      whether the project's chat container may run rootless Podman (user
+                                    namespaces, /dev/fuse, /dev/net/tun, a range of ids): off unless
+                                    turned on, and it loosens the container's confinement
   lab service <name>                the services the lab runs beside a project's chat agent (a database
                                     server), with their state and where their data lies
   lab service <name> add sqlserver  start one: only the project's agent reaches it (sqlserver:1433), on
@@ -1894,6 +1898,13 @@ start_chat() { # start_chat <name> <model>
   upstream_mounts "$p"
   project_image "$name"
   project_limits "$name"
+  # Rootless Podman, for a project that was given it ("lab podman"): nothing otherwise.
+  local podman=() miss
+  if podman_on "$name"; then
+    miss="$(podman_devices)"
+    [ -z "$miss" ] || die "$name is to run rootless Podman, and this machine has no $miss to give its container (as root: modprobe fuse tun; or ./lab podman $name off): nothing was started"
+    podman=("${PODMAN_ARGS[@]}" -e LAB_PODMAN=1)
+  fi
   # The credentials of the project's services ("lab service"), mounted even when there are
   # none, so that a service added later reaches the running container.
   (umask 077; mkdir -p "$SVC_SECRETS/$name"); chmod 700 "$SVC_SECRETS" "$SVC_SECRETS/$name" 2>/dev/null || true
@@ -1905,6 +1916,7 @@ start_chat() { # start_chat <name> <model>
     --label "lab.project=$name" --label "lab.agent=chat" --label "lab.version=$(lab_version)" \
     "${LIMIT_ARGS[@]}" \
     -e MODE=chat -e AGENT_ID=0 -e ROLE=chat -e "PROJECT=$name" -e "MODEL=$model" \
+    ${podman[@]+"${podman[@]}"} \
     -e "LAB_TOOLS=$(tools_list "$name" | tr '\n' ' ' | sed 's/ $//')" \
     -e "LAB_GIT_COAUTHOR=$LAB_GIT_COAUTHOR" -e "LAB_GITHUB_HOST=$(github_host)" \
     "${UPSTREAM_MOUNTS[@]}" \
@@ -2014,7 +2026,7 @@ tools_build() { # tools_build <name>: fails, with the end of the build's output,
   pkgs="$(tools_list "$name" | tr '\n' ' ')"
   mkdir -p "$(pdir "$name")/logs"
   # The Dockerfile comes on standard input: the build sees no file of this machine.
-  if ! printf 'FROM %s\nUSER root\nRUN apt-get update && apt-get install -y --no-install-recommends %s&& rm -rf /var/lib/apt/lists/*\n' "$LAB_IMAGE" "$pkgs" \
+  if ! { printf 'FROM %s\nUSER root\nRUN apt-get update && apt-get install -y --no-install-recommends %s&& rm -rf /var/lib/apt/lists/*\n' "$LAB_IMAGE" "$pkgs"; ! podman_on "$name" || podman_ids; } \
       | "$DOCKER" build -t "$(tools_image "$name")" - > "$log" 2>&1; then
     tail -n 15 "$log" >&2
     return 1
@@ -2026,6 +2038,84 @@ project_image() { # project_image <name>: sets IMAGE to what the project's new c
   tools_build "$1" || die "the tools of $1 could not be installed on the worker image (./lab tools $1 list): nothing was started"
   IMAGE="$(tools_image "$1")"
 }
+
+# ---- rootless Podman in a project's chat container
+#
+# A project whose work is containers (it builds or runs them, or tests network rules in
+# them) can be given what rootless Podman needs, with PODMAN=1 in its project.env ("lab
+# podman <name> on"). Nothing of it reaches a project that was not switched on, and none of
+# it makes the agent root: it stays the lab's user, with no capability of its own.
+# - In the project's image (tools_build): a name for the lab's user in /etc/passwd where
+#   the image has none, and a range of 65536 ids for it in /etc/subuid and /etc/subgid.
+#   newuidmap and newgidmap (package uidmap) refuse a user without either.
+# - On its chat container (start_chat): Docker's seccomp profile off (it refuses the calls
+#   that make a user namespace and mount in one), AppArmor's profile off (it refuses mount),
+#   the paths Docker masks under /proc left open (the kernel refuses a new /proc to a
+#   namespace whose own /proc is partly covered), and the devices /dev/fuse (fuse-overlayfs)
+#   and /dev/net/tun (slirp4netns, pasta).
+# - No capability is added: the agent is not root, so NET_ADMIN on the container would give
+#   its processes nothing. A ruleset is checked in a network namespace of the agent's own,
+#   where it is root: unshare -rn nft -c -f FILE.
+# Workers get none of this: they run unattended, and a looser container is the human's
+# choice for the agent they talk to.
+PODMAN_PKGS="podman uidmap"
+PODMAN_ARGS=(--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined
+  --device /dev/fuse --device /dev/net/tun)
+podman_on() { [ "$(sed -n 's/^PODMAN=//p' "$(pdir "$1")/project.env" 2>/dev/null | tail -n 1)" = 1 ]; }
+podman_ids() { # the line of the project's Dockerfile that gives the lab's user its ids
+  printf 'RUN u="$(getent passwd %s | cut -d: -f1)"; [ -n "$u" ] || { u=agent; echo "agent:x:%s:%s::/home/chat:/bin/bash" >> /etc/passwd; }; echo "$u:100000:65536" > /etc/subuid; echo "$u:100000:65536" > /etc/subgid\n' "$(id -u)" "$(id -u)" "$(id -g)"
+}
+podman_missing() { # podman_missing <name>: what the project's tools lack for it, on one line
+  local t out=""
+  for t in $PODMAN_PKGS; do tools_list "$1" | grep -qxF "$t" || out="$out $t"; done
+  echo "${out# }"
+}
+podman_devices() { # the devices this machine lacks, on one line
+  local d out=""
+  for d in fuse net/tun; do [ -e "$DEVDIR/$d" ] || out="$out /dev/$d"; done
+  echo "${out# }"
+}
+cmd_podman() {
+  local name="${1:-}" action="${2:-}" p miss
+  [ -n "$name" ] && [ $# -le 2 ] || die "usage: lab podman <name> [on | off]"
+  need_project "$name"
+  p="$(pdir "$name")"
+  local chat; chat="$("$DOCKER" inspect -f '{{.State.Status}}' "$(cname "$name" chat)" 2>/dev/null || true)"
+  case "$action" in
+    "")
+      if podman_on "$name"; then
+        say "$name: rootless Podman is on. Its chat container is created with user namespaces allowed (Docker's seccomp and AppArmor profiles off, /proc unmasked), /dev/fuse and /dev/net/tun, and ids 100000-165535 for the agent. Off: ./lab podman $name off"
+        miss="$(podman_missing "$name")"; [ -z "$miss" ] || say "its tools lack: $miss (./lab tools $name add $miss)"
+      else
+        say "$name: rootless Podman is off, as in every project that was not given it. On: ./lab podman $name on"
+      fi
+      return 0 ;;
+    on)
+      if podman_on "$name"; then say "nothing to change: rootless Podman is already on for $name"; return 0; fi
+      miss="$(podman_missing "$name")"
+      [ -z "$miss" ] || die "$name lacks the packages for it: ./lab tools $name add $miss (slirp4netns, passt and fuse-overlayfs as well, for networks and storage), then again. Nothing was changed"
+      miss="$(podman_devices)"
+      [ -z "$miss" ] || die "this machine has no $miss, which the container would be given (as root: modprobe fuse tun). Nothing was changed"
+      set_env "$p" PODMAN 1
+      say "building the image of $name with ids for the agent ..."
+      if ! tools_build "$name"; then
+        podman_unset "$name"
+        die "the image did not build (output above, all of it in $p/logs/tools-build.log): nothing was changed"
+      fi
+      say "rootless Podman is on for $name: its chat container is created without Docker's seccomp and AppArmor profiles and with /proc unmasked, with /dev/fuse and /dev/net/tun, and with ids 100000-165535 for the agent. The agent is still not root, but this container is confined less than the others" ;;
+    off)
+      if ! podman_on "$name"; then say "nothing to change: rootless Podman is off for $name"; return 0; fi
+      podman_unset "$name"
+      say "rootless Podman is off for $name: its next chat container is confined like any other" ;;
+    *) die "usage: lab podman <name> [on | off]" ;;
+  esac
+  if [ -n "$chat" ]; then
+    say "the chat agent of $name keeps its container as it is until it is recreated: ./lab chat-stop $name, then ./lab chat $name"
+  else
+    say "it applies when its chat agent is started: ./lab chat $name"
+  fi
+}
+podman_unset() { local f; f="$(pdir "$1")/project.env"; { grep -v '^PODMAN=' "$f" 2>/dev/null || true; } > "$f.tmp" && mv -f "$f.tmp" "$f"; }
 
 cmd_tools() {
   local name="${1:-}" action="${2:-list}"
@@ -2631,6 +2721,7 @@ case "$cmd" in
   view) cmd_view "$@" ;;
   files) cmd_files "$@" ;;
   tools) cmd_tools "$@" ;;
+  podman) cmd_podman "$@" ;;
   chat-close) cmd_chat_close "$@" ;;
   chat-stop) cmd_chat_stop "$@" ;;
   chat-login) cmd_chat_login "$@" ;;

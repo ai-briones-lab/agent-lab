@@ -318,6 +318,7 @@ Keep the settings of your machine in `lab.conf.local`, which git ignores: an upg
 - Agents run with permission prompts off, so the container is the safety boundary. Each one sees only its project's repo, its log folder and the pause flag, plus the internet. Never mount your home directory into the containers, and don't put secrets in specs.
 - `test.sh` decides what "done" means. Agents optimize for passing it, so a weak test suite gives you a weak result. Look at the result yourself before you rely on it.
 - While a worker team shares a project's repositories, they refuse force-pushes and branch deletions, so git history can always get you back to a good state. A chat agent alone in its project owns its git: it branches, merges, rewrites and pushes as it decides, and the lab refuses nothing.
+- A project you give rootless Podman (`./lab podman <name> on`) has a chat container that is confined less than the others: Docker's seccomp and AppArmor profiles are off for it and `/proc` is unmasked, because making user namespaces and mounting in them is what those refuse; it also gets `/dev/fuse` and `/dev/net/tun`. The agent stays an ordinary user without capabilities, and the mounts are the same, but a kernel bug that the profiles would have kept out of reach is in reach there. Turn it on for a project that needs it, not for all.
 
 ## Troubleshooting
 
@@ -327,6 +328,7 @@ Keep the settings of your machine in `lab.conf.local`, which git ignores: an upg
 - **Agents wait with "every open task is claimed by another agent":** normal near the end of a project, when fewer tasks are left than there are agents. `./lab scale <name> <N>` saves the idle containers.
 - **No output for a long time:** usually a hung command. `docker restart lab-<name>-<N>` restarts that agent.
 - **A task stays locked after a crash:** agents clear locks older than 6 hours. `./lab stop` clears all of them.
+- **A project has to run containers itself:** `./lab podman <name> on` sets its chat container up for rootless Podman (see "Costs and safety" for what that loosens); the packages come from `./lab tools <name> add podman uidmap slirp4netns passt fuse-overlayfs`.
 - **A project needs other tools:** `./lab tools <name> add ffmpeg graphviz` gives that project's agents Debian packages on top of the worker image and recreates its worker containers; `./lab tools <name>` lists them, `remove` takes them away. For what no package provides, or for every project at once (Rust, Go, Playwright...), add it to `worker/Dockerfile` in the lab's own project and upgrade.
 
 ## License
