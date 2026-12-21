@@ -490,6 +490,10 @@ def chat_info(pdir, env, dock, now):
             info["state"] = "stopped" if d["state"] in ("exited", "created", "dead") else d["state"]
             if info["state"] == "stopped":
                 info["detail"] = f"container stopped, {d['status'] or d['state']}: ./lab chat starts it again"
+    if info["state"] == "needs-login":
+        # One command signs in and brings every chat agent back; a container from before it
+        # still names the sign-in of its own project.
+        info["detail"] = "the claude.ai login ended: ./lab chat-login --all brings every chat agent back"
     if info["state"] == "running":
         # Remote Control keeps redrawing "Capacity: 1/4": the sessions open in the Claude app.
         found = re.findall(r"Capacity: (\d+)/\d+", "\n".join(tail_lines(cdir / "remote-control.log", 16 * 1024)))

@@ -45,6 +45,8 @@ fi
 : "${LAB_ASK_TIMEOUT:=30m}"
 : "${LAB_SQLSERVER_IMAGE:=mcr.microsoft.com/mssql/server:2022-latest}"   # what "lab service <name> add sqlserver" runs
 : "${LAB_SERVICE_WAIT:=20}"   # seconds "lab service add" watches a new service before it calls it started
+: "${LAB_LOGIN_PAUSE:=6}"   # seconds "lab chat-login" gives the sign-in before it reads its screen
+: "${LAB_LOGIN_WAIT:=40}"   # seconds "lab chat-login --all" waits for the chat agents to take up the login
 : "${LAB_NEW_WAIT:=45}"   # seconds "lab chat --new" waits for the new session's link
 DOCKER="${LAB_DOCKER:-docker}"   # override only for testing
 CURL="${LAB_CURL:-curl}"         # override only for testing
@@ -175,6 +177,10 @@ Chat
                                     it again, on the current worker image. Its folder, with all
                                     its work, stays in the project
   lab chat-login <name> [--code C]  sign the chat agent in to claude.ai (once)
+  lab chat-login --all [--code C]   bring every chat agent back: one sign-in (a link, then --code),
+                                    then each chat agent that runs is made to use it; one started
+                                    before the last upgrade, or still not signed in, is recreated
+                                    (its sessions close), never while a "lab ask" to it is working
 
 Billing of the worker agents
   lab auth [status]                 which credential workers use (plan or API key), which are stored
@@ -2299,27 +2305,183 @@ cmd_chat_stop() {
 
 # chat-login <name> [--code CODE]: run "claude auth login" in the chat container inside tmux,
 # print the sign-in URL, then type the code the browser gives back.
+login_screen() { tmux capture-pane -p -J -t "$1" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 15 || true; }
+login_start() { # login_start <name>: the sign-in, in a tmux session named after the project
+  tmux new-session -d -s "lab-login-$1" -x 300 -y 50 \
+    "$DOCKER exec -it -e HOME=/home/chat $(cname "$1" chat) claude auth login --claudeai; echo '[login finished]'; sleep 900"
+  sleep "$LAB_LOGIN_PAUSE"
+}
+login_code() { tmux send-keys -t "$1" -l "$2"; tmux send-keys -t "$1" Enter; sleep "$LAB_LOGIN_PAUSE"; }
+chat_authed() { timeout 30 "$DOCKER" exec -e HOME=/home/chat "$(cname "$1" chat)" claude auth status >/dev/null 2>&1; }
 cmd_chat_login() {
-  local name="${1:-}"; [ -n "$name" ] || die "usage: lab chat-login <name> [--code CODE]"; shift
-  need_project "$name"
+  local name="${1:-}"; [ -n "$name" ] || die "usage: lab chat-login <name> [--code CODE] | lab chat-login --all [--code CODE]"; shift
   command -v tmux >/dev/null || die "tmux is required"
+  if [ "$name" = --all ]; then chat_login_all "$@"; return; fi
+  need_project "$name"
   chat_running "$name" || die "chat agent not running: ./lab chat $name"
-  local s="lab-login-$name" c; c="$(cname "$name" chat)"
+  local s="lab-login-$name"
   if [ "${1:-}" = "--code" ]; then
     [ -n "${2:-}" ] || die "--code needs the code from the browser"
     tmux has-session -t "$s" 2>/dev/null || die "no login in progress: ./lab chat-login $name"
-    tmux send-keys -t "$s" -l "$2"; tmux send-keys -t "$s" Enter
-    sleep 6
+    login_code "$s" "$2"
   elif ! tmux has-session -t "$s" 2>/dev/null; then
-    tmux new-session -d -s "$s" -x 300 -y 50 \
-      "$DOCKER exec -it -e HOME=/home/chat $c claude auth login --claudeai; echo '[login finished]'; sleep 900"
-    sleep 6
+    login_start "$name"
   fi
-  tmux capture-pane -p -J -t "$s" | grep -v '^[[:space:]]*$' | tail -n 15
-  if "$DOCKER" exec -e HOME=/home/chat "$c" claude auth status >/dev/null 2>&1; then
+  login_screen "$s"
+  if chat_authed "$name"; then
     tmux kill-session -t "$s" 2>/dev/null || true
     say "signed in. Remote Control starts within 20s: open the \"$name\" session in the Claude app"
   fi
+}
+
+# chat-login --all [--code CODE]: one command that brings every chat agent back when the
+# shared login has ended. The sign-in happens once, in one container; the others have the
+# same credentials file (secrets/chat-login) and take it up by themselves, and an agent that
+# was started before the last upgrade, or that still is not signed in, is recreated the way
+# "chat-stop" and "chat" do it. Recreating closes an agent's sessions, so one in which a
+# "lab ask" is still working is left alone and named.
+chat_state() { "$DOCKER" inspect -f '{{.State.Status}}' "$(cname "$1" chat)" 2>/dev/null || true; }
+chat_current() { # made by the installed version of the lab (what ./lab status marks otherwise)
+  local v; v="$(lab_version)"
+  [ -z "$v" ] || [ "$("$DOCKER" inspect -f '{{index .Config.Labels "lab.version"}}' "$(cname "$1" chat)" 2>/dev/null)" = "$v" ]
+}
+# Only "no such process" from pgrep (1) counts as no ask: a container that does not answer is
+# not recreated either.
+chat_asking() {
+  local rc=0
+  timeout 20 "$DOCKER" exec "$(cname "$1" chat)" pgrep -f 'lab-ask [0-9]{8}-[0-9]{6}-' >/dev/null 2>&1 || rc=$?
+  case "$rc" in 0) ASKING="a ./lab ask to it is still working" ;; 1) return 1 ;; *) ASKING="its container did not say whether a ./lab ask is working in it" ;; esac
+}
+chat_recreate() { # chat_recreate <name>: fills WHY when it failed; the model stays the project's
+  local name="$1" model out rc=0
+  model="$(sed -n 's/^CHAT_MODEL=//p' "$(pdir "$name")/project.env" 2>/dev/null | tail -n 1)"
+  [[ "$model" =~ ^[][A-Za-z0-9._:-]+$ ]] || model="$LAB_CHAT_MODEL"
+  out="$( ( cmd_chat_stop "$name" && start_chat "$name" "$model" ) 2>&1 >/dev/null )" || rc=$?
+  if [ "$rc" = 0 ] && [ "$(chat_state "$name")" = running ]; then
+    [ -z "$out" ] || printf '%s\n' "$out" >&2   # a warning of the new container's start
+    RECREATED[$name]=1; return 0
+  fi
+  WHY="$(printf '%s\n' "$out" | tail -n 1 | sed 's/^lab: //' | cut -c1-200)"
+  case "$(chat_state "$name")" in
+    running) WHY="COULD NOT be recreated (${WHY:-no reason given}): it runs as before, see ./lab status $name" ;;
+    "") WHY="COULD NOT be recreated (${WHY:-no reason given}): it has NO container now, ./lab chat $name creates one" ;;
+    *) WHY="COULD NOT be recreated (${WHY:-no reason given}): its container is stopped, ./lab chat $name starts it" ;;
+  esac
+  return 1
+}
+chat_revive() { # chat_revive <signed in: 0|1>: fills NOTE[name] and RECREATED[name]; uses NAMES
+  local signed="$1" n st waited pending=() left
+  for n in "${NAMES[@]}"; do
+    [ -z "${NOTE[$n]:-}" ] || continue
+    st="$(chat_state "$n")"
+    if [ "$st" != running ]; then
+      NOTE[$n]="not running (${st:-no container}), left as it is: ./lab chat $n starts it"
+    elif ! chat_current "$n"; then
+      if chat_asking "$n"; then
+        NOTE[$n]="SKIPPED, $ASKING, so it is still as before the last upgrade: run ./lab chat-login --all again when the ask has answered"
+      else
+        say "recreating the chat agent of $n (started before the last upgrade)..."
+        chat_recreate "$n" || NOTE[$n]="$WHY"
+      fi
+    fi
+  done
+  [ "$signed" = 1 ] || return 0
+  # Every agent left reads the same credentials: give their loops the time to see them.
+  for n in "${NAMES[@]}"; do [ -n "${NOTE[$n]:-}" ] || pending+=("$n"); done
+  waited=0
+  while :; do
+    left=()
+    for n in ${pending[@]+"${pending[@]}"}; do
+      if chat_authed "$n"; then
+        NOTE[$n]="signed in$( [ -z "${RECREATED[$n]:-}" ] || echo ", recreated on the current image (its sessions were closed)")"
+      else left+=("$n"); fi
+    done
+    pending=(${left[@]+"${left[@]}"})
+    [ ${#pending[@]} -gt 0 ] && [ "$waited" -lt "$LAB_LOGIN_WAIT" ] || break
+    sleep 2; waited=$((waited + 2))
+  done
+  # Still not signed in: a new container is what brought such an agent back. Once each.
+  for n in ${pending[@]+"${pending[@]}"}; do
+    if [ -n "${RECREATED[$n]:-}" ]; then
+      NOTE[$n]="recreated on the current image, but NOT signed in after ${LAB_LOGIN_WAIT}s: ./lab status $n"
+    elif chat_asking "$n"; then
+      NOTE[$n]="SKIPPED, $ASKING, and it is NOT signed in: run ./lab chat-login --all again when the ask has answered"
+    else
+      say "recreating the chat agent of $n (still not signed in)..."
+      if chat_recreate "$n"; then
+        waited=0
+        while ! chat_authed "$n" && [ "$waited" -lt "$LAB_LOGIN_WAIT" ]; do sleep 2; waited=$((waited + 2)); done
+        if chat_authed "$n"; then NOTE[$n]="signed in, recreated because it had not taken up the login (its sessions were closed)"
+        else NOTE[$n]="recreated, but still NOT signed in after ${LAB_LOGIN_WAIT}s: ./lab status $n"; fi
+      else
+        NOTE[$n]="$WHY"
+      fi
+    fi
+  done
+}
+chat_login_all() {
+  local code="" n s list host="" bad=0 waiting="" waited=0
+  if [ "${1:-}" = --code ]; then code="${2:-}"; [ -n "$code" ] || die "--code needs the code from the browser"; shift 2; fi
+  [ $# -eq 0 ] || die "usage: lab chat-login --all [--code CODE]"
+  "$DOCKER" image inspect "$LAB_IMAGE" >/dev/null 2>&1 || die "worker image not built yet: run ./lab build"
+  NAMES=(); declare -A NOTE=() RECREATED=()
+  list="$("$DOCKER" ps -a --filter label=lab.agent=chat --format '{{.Label "lab.project"}}' 2>/dev/null)" || die "docker did not answer: ./lab doctor"
+  while read -r n; do
+    [[ "$n" =~ ^[a-z0-9][a-z0-9_-]*$ ]] && is_project "$n" && NAMES+=("$n") || true
+  done < <(printf '%s\n' "$list" | sort -u)
+  [ ${#NAMES[@]} -gt 0 ] || die "no project has a chat container: ./lab chat <name> starts one"
+  # Sign-ins left in tmux (also by "chat-login <name>"): one that ended, or whose container is
+  # gone, is dropped; the first that still waits for its code is the one to go on with.
+  while read -r s; do
+    [[ "$s" == lab-login-* ]] || continue
+    if [[ "$(login_screen "$s")" == *"[login finished]"* ]] || [ "$(chat_state "${s#lab-login-}")" != running ]; then
+      [ -n "$code" ] || tmux kill-session -t "$s" 2>/dev/null || true
+    elif [ -z "$waiting" ]; then waiting="$s"
+    fi
+  done < <(tmux list-sessions -F '#{session_name}' 2>/dev/null || true)
+  if [ -n "$code" ]; then
+    [ -n "$waiting" ] || die "no sign-in in progress: ./lab chat-login --all prints the link first"
+    host="${waiting#lab-login-}"
+    login_code "$waiting" "$code"
+    until chat_authed "$host" || [ "$waited" -ge "$LAB_LOGIN_WAIT" ] || [[ "$(login_screen "$waiting")" == *"[login finished]"* ]]; do sleep 2; waited=$((waited + 2)); done
+    if ! chat_authed "$host"; then
+      login_screen "$waiting"
+      die "the sign-in did not go through (above is what it says). For a new link: ./lab chat-login --all"
+    fi
+    tmux kill-session -t "$waiting" 2>/dev/null || true
+    say "signed in (in the chat container of $host)"
+  elif [ -n "$waiting" ] && ! chat_authed "${waiting#lab-login-}"; then
+    login_screen "$waiting"
+    say "a sign-in is waiting for its code: open the link above, then ./lab chat-login --all --code <the code>"
+    return 0
+  else
+    [ -z "$waiting" ] || tmux kill-session -t "$waiting" 2>/dev/null || true   # signed in some other way meanwhile
+    # Agents from before the last upgrade are recreated first, so that the sign-in happens in
+    # a container of the current image.
+    chat_revive 0
+    for n in "${NAMES[@]}"; do [ "$(chat_state "$n")" = running ] || continue; host="$n"; ! chat_current "$n" || break; done
+    if [ -z "$host" ]; then
+      for n in "${NAMES[@]}"; do echo "  $n: ${NOTE[$n]:-?}"; done
+      die "no chat agent is running, so there is nowhere to sign in: ./lab chat <name> first"
+    fi
+    if chat_authed "$host"; then
+      say "the login is valid (asked in the chat container of $host): no sign-in needed"
+    else
+      login_start "$host"
+      login_screen "lab-login-$host"
+      for n in "${NAMES[@]}"; do [ -z "${NOTE[$n]:-}" ] || echo "  $n: ${NOTE[$n]}"; done
+      say "open the link above, sign in, then: ./lab chat-login --all --code <the code>"
+      return 0
+    fi
+  fi
+  # What the first pass noted is looked at again (an ask may have ended), except a failure.
+  for n in "${NAMES[@]}"; do [[ "${NOTE[$n]:-}" == "COULD NOT"* ]] || unset "NOTE[$n]"; done
+  chat_revive 1
+  for n in "${NAMES[@]}"; do
+    echo "  $n: ${NOTE[$n]:-?}"
+    case "${NOTE[$n]:-?}" in *NOT*|\?) bad=1 ;; esac
+  done
+  [ "$bad" = 0 ] || return 1
 }
 
 # ---- asking a chat agent

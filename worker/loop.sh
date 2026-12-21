@@ -811,7 +811,7 @@ EOF
   while [ "$stopping" = 0 ]; do
     share_login; use_account
     if ! claude auth status >/dev/null 2>&1; then
-      state needs-login "run ./lab chat-login $PROJECT"; nap 20; continue
+      state needs-login "run ./lab chat-login --all"; nap 20; continue
     fi
     if [ -e "$CONTROL/PAUSE" ]; then state paused; nap 20; continue; fi
     trust_dir "$ROOT"
