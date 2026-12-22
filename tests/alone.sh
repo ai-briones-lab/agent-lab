@@ -28,7 +28,8 @@ cat > "$T/docker" <<'STUB'
 echo "$*" >> "$CALLS"
 name_of() { local a; for a in "$@"; do case "$a" in lab-*-chat) a="${a#lab-}"; echo "${a%-chat}"; return 0 ;; esac; done; }
 case "$1" in
-  run) n="$(name_of "$@")"; if [ -n "$n" ]; then touch "$CALLS.chat.$n"; else touch "$CALLS.workers"; fi ;;
+  run) [[ " $* " != *" --rm "* ]] || exit 0   # a throwaway container (the image asked for its Claude Code) is no agent
+    n="$(name_of "$@")"; if [ -n "$n" ]; then touch "$CALLS.chat.$n"; else touch "$CALLS.workers"; fi ;;
   rm) n="$(name_of "$@")"; if [ -n "$n" ]; then rm -f "$CALLS.chat.$n"; else rm -f "$CALLS.workers"; fi ;;
   ps) if [[ "$*" == *'{{.Names}}\t{{.Label "lab.agent"}}'* ]]; then [ ! -e "$CALLS.workers" ] || printf 'lab-demo-1\t1\n'
       elif [[ "$*" == *"label=lab.auth"* ]] && [ -e "$CALLS.workers" ]; then echo abc123; fi ;;

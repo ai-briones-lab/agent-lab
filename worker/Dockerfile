@@ -9,8 +9,11 @@ RUN apt-get update \
       curl ca-certificates procps less unzip \
  && rm -rf /var/lib/apt/lists/*
 
-# Claude Code. The container never updates itself: rebuild the image to upgrade.
-RUN npm install -g @anthropic-ai/claude-code && npm cache clean --force
+# Claude Code. The container never updates itself: ./lab update-claude builds the image
+# again when there is a newer version, and names it here, so that docker's cache cannot
+# answer with an older install. Other builds name the version the image already has.
+ARG CLAUDE_CODE_VERSION=latest
+RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" && npm cache clean --force
 ENV DISABLE_AUTOUPDATER=1 \
     DISABLE_UPDATES=1
 

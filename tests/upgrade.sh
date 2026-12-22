@@ -126,6 +126,7 @@ ok "installs the version when every test passes"
 
 grep -q '^build .*/kit/worker$' "$CALLS" || fail "worker image not rebuilt from the new version: $(cat "$CALLS")"
 grep -q '^tag lab-worker:latest lab-worker:previous$' "$CALLS" || fail "previous worker image not kept"
+grep -q '^rmi lab-worker:claude-previous$' "$CALLS" || fail "the image kept by update-claude, which holds the lab of before, was not dropped"
 grep -q 'restart agent-lab-dashboard.service' "$SYSCALLS" || fail "dashboard not restarted"
 ok "rebuilds the worker image, keeps the previous one, restarts the dashboard"
 

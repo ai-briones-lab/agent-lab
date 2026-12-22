@@ -15,7 +15,7 @@ cat > "$T/docker" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >> "$CALLS"
 case "$1" in
-  images) printf 'lab-worker:latest\nlab-worker:previous\nlab-worker:20261105\nlab-worker:20261104\nlab-worker:20261103\nlab-worker:20261102\n' ;;
+  images) printf 'lab-worker:latest\nlab-worker:previous\nlab-worker:claude-previous\nlab-worker:20261105\nlab-worker:20261104\nlab-worker:20261103\nlab-worker:20261102\n' ;;
   ps) ;;
 esac
 exit 0
@@ -33,7 +33,7 @@ done
 lab prune --keep 2 > "$T/out" 2>&1 || { cat "$T/out"; fail "lab prune --keep 2 failed"; }
 grep -q "rmi.*20261103" "$T/calls" || fail "surplus image 20261103 not removed"
 grep -q "rmi.*20261102" "$T/calls" || fail "surplus image 20261102 not removed"
-for k in latest previous 20261105 20261104; do
+for k in latest previous claude-previous 20261105 20261104; do
   ! grep -q "rmi.*lab-worker:$k\b" "$T/calls" || fail "kept image $k was removed"
 done
 ok "only surplus images removed"

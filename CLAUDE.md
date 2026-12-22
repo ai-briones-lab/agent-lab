@@ -13,7 +13,7 @@ What a command does, what to say first and what to pass on is in a skill of this
 |---|---|
 | `./lab new` | `lab-new-project` |
 | `./lab team`, `import`, `origins` | `lab-team` |
-| `./lab chat-login --all`, `./lab chat-stop`, `./lab chat <name> --new`, what agents are told | `lab-chat-agent` |
+| `./lab chat-login --all`, `./lab chat-stop`, `./lab update-claude`, `./lab chat <name> --new`, what agents are told | `lab-chat-agent` |
 | `./lab key`, `repo`, `publish`, `source`, `./lab github` | `lab-github` |
 | `./lab tools`, `podman`, `service`, `limits`, `swap` | `lab-provision` |
 | `./lab auth` | `lab-auth` |
@@ -46,6 +46,7 @@ What a command does, what to say first and what to pass on is in a skill of this
 - `./lab scale <name> N`, `./lab stop <name>` (stops and removes the worker containers and clears task locks; it never touches the project's chat agent, whose sessions only `./lab chat-stop` closes), `./lab start <name>` (starts the worker team only: it never starts a chat agent, which only `./lab chat <name>` does, and it says so when the project's chat agent is down).
 - `./lab control --restart` closes every control-room session, this one included, and starts the control room afresh. Only when the user asks. Say first that this conversation ends and that they open a new one in the app; run it as the last thing you do.
 - `./lab rm <name> --yes` deletes a project and its history. Only after the user explicitly confirms.
+- `./lab update-claude` (a newer Claude Code in the worker image) and `./lab update-claude --all` (also recreates the idle chat agents on an older one) when the user asks for it. With a project's name it also ends whatever that project runs in its container: only when the user named that project, never because `--all` left it alone.
 - `./lab chat-stop <name>` ends a project's chat agent and closes every session open with it; `./lab chat <name>` starts it again, on the current worker image. Only when the user asks, and never while a `./lab ask` to it is still working. Never read or change anything under `projects/<name>/work`: it is the agent's.
 
 ## Watch and notify

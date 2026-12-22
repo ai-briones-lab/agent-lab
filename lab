@@ -47,6 +47,7 @@ fi
 : "${LAB_SERVICE_WAIT:=20}"   # seconds "lab service add" watches a new service before it calls it started
 : "${LAB_LOGIN_PAUSE:=6}"   # seconds "lab chat-login" gives the sign-in before it reads its screen
 : "${LAB_LOGIN_WAIT:=40}"   # seconds "lab chat-login --all" waits for the chat agents to take up the login
+: "${LAB_UPDATE_IDLE:=30}"   # minutes without a word in any session before "lab update-claude" calls a chat agent idle
 : "${LAB_NEW_WAIT:=45}"   # seconds "lab chat --new" waits for the new session's link
 DOCKER="${LAB_DOCKER:-docker}"   # override only for testing
 CURL="${LAB_CURL:-curl}"         # override only for testing
@@ -188,7 +189,15 @@ Billing of the worker agents
   lab auth set plan | api           store or replace a credential, typed at a prompt in a terminal
 
 Setup
-  lab build                         build the worker image
+  lab build                         build the worker image (an existing one keeps its Claude Code)
+  lab update-claude [<name> | --all] [--check]
+                                    put the newest Claude Code in the worker image, only when there is
+                                    a newer one; the image stays as it is when that fails. With a name
+                                    or --all, chat agents on another version than the image are then
+                                    recreated if idle (their sessions close, their model stays): never
+                                    one with a "lab ask" at work or a session active lately, and with
+                                    --all never one that runs jobs of its own. --check changes nothing
+  lab update-claude --rollback      the worker image from before the last update again
   lab upgrade                       show the new version of the lab waiting in its own project
   lab upgrade --apply <commit>      test that version, install it only if every test passes
   lab upgrade --rollback            go back to the version installed before the last upgrade
@@ -820,7 +829,7 @@ cmd_stop() {
 rotate_old() { # keep the $1 newest worker images and, per agent folder, session logs; remove the rest
   local keep="$1" dry="$2" tag n=0 f
   while read -r tag; do
-    case "$tag" in latest|previous|"") continue ;; esac
+    case "$tag" in latest|previous|claude-previous|"") continue ;; esac
     n=$((n + 1)); [ "$n" -gt "$keep" ] || continue
     if [ "$dry" = 1 ]; then say "would remove image lab-worker:$tag"
     else "$DOCKER" rmi "lab-worker:$tag" >/dev/null 2>&1 && say "removed image lab-worker:$tag" || true; fi
@@ -2484,6 +2493,223 @@ chat_login_all() {
   [ "$bad" = 0 ] || return 1
 }
 
+# ---- Claude Code in the worker image
+#
+# The image fixes the version of Claude Code when it is built, and the containers never
+# update themselves (worker/Dockerfile). "lab update-claude" is how a newer one arrives:
+# - The image: asked which version it has, npm which is the newest (both in a throwaway
+#   container of the image, so the host needs neither). Only a newer one is built, with the
+#   version as a build argument, so that docker's cache cannot hand back an older install;
+#   the base image and the Debian packages stay as cached. The build gets a tag of its own
+#   and becomes the worker image only once "claude --version" in it says that version; the
+#   image it replaces stays as :claude-previous, for --rollback. Every other build of the
+#   image (lab build, lab upgrade) keeps the version the image has (claude_pin).
+# - The agents: a container keeps the Claude Code it was created with. Chat agents on another
+#   version than the image are recreated (as chat-stop and chat do, with the project's own
+#   model) only when asked for, by name or with --all, and only when idle: no "lab ask" at
+#   work, no session that wrote in the last LAB_UPDATE_IDLE minutes. A project may run jobs
+#   of its own in its container (a trader, a download): with --all such an agent is never
+#   recreated, only when the human names the project. Whatever cannot be told (a container
+#   that does not answer) counts as busy. Worker teams are only named.
+# A rollback notes the version it left in projects/.claude-skip, so that a timer does not
+# build it again the week after; a later version is built.
+CLAUDE_PKG="@anthropic-ai/claude-code"
+CLAUDE_SKIP="$PROJECTS/.claude-skip"
+claude_previous() { echo "${LAB_IMAGE%:*}:claude-previous"; }
+claude_version() { grep -Eom1 '^[0-9]+(\.[0-9]+)+' || true; }   # "2.1.355 (Claude Code)" on standard input: 2.1.355
+image_claude() { timeout 120 "$DOCKER" run --rm --entrypoint claude "${1:-$LAB_IMAGE}" --version 2>/dev/null | claude_version || true; }
+newest_claude() { timeout 120 "$DOCKER" run --rm --entrypoint npm "$LAB_IMAGE" view "$CLAUDE_PKG" version 2>/dev/null | claude_version || true; }
+agent_claude() { timeout 20 "$DOCKER" exec "$1" claude --version 2>/dev/null | claude_version || true; }   # agent_claude <container>
+version_newer() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$1" ]; }   # version_newer <a> <b>
+claude_pin() { # sets CLAUDE_PIN, the build argument that keeps the worker image on the Claude Code it has
+  local v=""
+  CLAUDE_PIN=()
+  ! "$DOCKER" image inspect "$LAB_IMAGE" >/dev/null 2>&1 || v="$(image_claude)"
+  [ -z "$v" ] || CLAUDE_PIN=(--build-arg "CLAUDE_CODE_VERSION=$v")
+}
+
+claude_rebuild() { # claude_rebuild <check: 0|1>: sets HAVE to the image's Claude Code afterwards; fails when it could not look or build
+  local check="$1" new skip="" tmp log got
+  HAVE="$(image_claude)"
+  if [ -z "$HAVE" ]; then echo "lab: the worker image did not say which Claude Code it has (claude --version in it): nothing was changed" >&2; return 1; fi
+  new="$(newest_claude)"
+  if [ -z "$new" ]; then echo "lab: couldn't ask npm for the newest Claude Code: the worker image stays on $HAVE" >&2; return 1; fi
+  if ! version_newer "$new" "$HAVE"; then say "the worker image has Claude Code $HAVE, and there is no newer one"; return 0; fi
+  [ ! -f "$CLAUDE_SKIP" ] || skip="$(head -n 1 "$CLAUDE_SKIP" | claude_version)"
+  if [ "$new" = "$skip" ]; then
+    say "the worker image has Claude Code $HAVE. The newest is $new, which was rolled back here: it is not built again, the version after it will be (to try $new again, remove projects/.claude-skip)"
+    return 0
+  fi
+  if [ "$check" = 1 ]; then say "the worker image has Claude Code $HAVE, the newest is $new: ./lab update-claude would build it"; return 0; fi
+  say "the worker image has Claude Code $HAVE, the newest is $new: building..."
+  tmp="${LAB_IMAGE%:*}:claude-new"; log="$PROJECTS/.update-claude.log"
+  if ! "$DOCKER" build --build-arg "CLAUDE_CODE_VERSION=$new" -t "$tmp" "$LAB_ROOT/worker" > "$log" 2>&1; then
+    tail -n 15 "$log" >&2
+    echo "lab: the build failed (above; all of it in projects/.update-claude.log): the worker image stays as it is, on $HAVE" >&2
+    return 1
+  fi
+  got="$(image_claude "$tmp")"
+  if [ "$got" != "$new" ]; then
+    "$DOCKER" rmi "$tmp" >/dev/null 2>&1 || true
+    echo "lab: the new image says Claude Code '${got:-nothing}' where $new was installed: it was dropped, the worker image stays as it is, on $HAVE" >&2
+    return 1
+  fi
+  if ! "$DOCKER" tag "$LAB_IMAGE" "$(claude_previous)" >/dev/null 2>&1 || ! "$DOCKER" tag "$tmp" "$LAB_IMAGE" >/dev/null 2>&1; then
+    echo "lab: docker would not tag the new image: the worker image stays as it is, on $HAVE" >&2
+    return 1
+  fi
+  "$DOCKER" rmi "$tmp" >/dev/null 2>&1 || true
+  rm -f "$CLAUDE_SKIP"
+  say "the worker image now has Claude Code $new. The one with $HAVE is kept as $(claude_previous): ./lab update-claude --rollback goes back to it"
+  HAVE="$new"
+}
+
+claude_rollback() {
+  local prev have old; prev="$(claude_previous)"
+  "$DOCKER" image inspect "$prev" >/dev/null 2>&1 || die "no earlier worker image is kept ($prev; ./lab upgrade drops it, because it holds the lab of before): nothing to go back to"
+  have="$(image_claude)"; old="$(image_claude "$prev")"
+  [ -n "$old" ] || die "the kept image $prev did not say which Claude Code it has: nothing was changed"
+  [ "$old" != "$have" ] || die "the worker image already has the Claude Code of the kept one ($old): nothing to go back to"
+  "$DOCKER" tag "$prev" "$LAB_IMAGE" >/dev/null || die "docker would not tag $prev as the worker image: nothing was changed"
+  if [ -n "$have" ]; then mkdir -p "$PROJECTS"; echo "$have" > "$CLAUDE_SKIP"; fi
+  say "the worker image is back on Claude Code $old. ./lab update-claude will not build ${have:-the version it left} again, only a version after it"
+  say "agents recreated since then keep ${have:-the newer one} until recreated: ./lab update-claude <name> or --all puts the idle chat agents on $old"
+}
+
+chat_active() { # chat_active <name>: a session of the chat agent wrote its transcript in the last LAB_UPDATE_IDLE minutes
+  local d; d="$(pdir "$1")/chat-home/.claude/projects"
+  [ -d "$d" ] && [ ! -L "$d" ] || return 1
+  [ -n "$(find "$d" -name '*.jsonl' -type f -mmin "-$LAB_UPDATE_IDLE" -print -quit 2>/dev/null)" ]
+}
+# What runs in a chat container beside the lab's loop (with its sleeps) and Claude Code: up
+# to three commands on one line, cut short and made printable (the agent chose them). Fails
+# when the container did not say.
+chat_jobs() { # chat_jobs <name>
+  local out
+  out="$(timeout 20 "$DOCKER" exec "$(cname "$1" chat)" ps -eo pid=,ppid=,args= 2>/dev/null)" || return 1
+  printf '%s\n' "$out" | awk '
+    NF >= 3 { pid = $1; par[pid] = $2; $1 = $2 = ""; sub(/^ +/, ""); arg[pid] = $0; order[++m] = pid }
+    END {
+      for (p in arg) if (arg[p] ~ /^([^ ]*\/)?bash \/usr\/local\/bin\/lab-loop( |$)/) loop[p] = 1
+      for (i = 1; i <= m; i++) {
+        p = order[i]; a = arg[p]
+        if (p == 1 || (p in loop) || a ~ /^ps -eo pid=,ppid=,args=$/) continue
+        if (a ~ /^sleep [0-9]+$/ && (par[p] in loop)) continue
+        if (a ~ /^([^ ]*\/)?claude( |$)/ || a ~ /^[^ ]*\/claude-code\/[^ ]*( |$)/) continue
+        n++
+        if (n > 3) continue
+        gsub(/[^ -~]/, "?", a)
+        if (length(a) > 50) a = substr(a, 1, 50) "..."
+        list = list (n > 1 ? "; " : "") a
+      }
+      if (n > 3) list = list "; and " (n - 3) " more"
+      if (n) print list
+    }'
+}
+
+cmd_update_claude() {
+  local usage="usage: lab update-claude [<name> | --all] [--check] | lab update-claude --rollback"
+  local mode=none check=0 rollback=0 name="" bad=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --all) [ "$mode" = none ] || die "$usage"; mode=all ;;
+      --check) check=1 ;;
+      --rollback) rollback=1 ;;
+      -*) die "$usage" ;;
+      *) [ "$mode" = none ] || die "$usage"; mode=one; name="$1" ;;
+    esac
+    shift
+  done
+  [[ "$LAB_UPDATE_IDLE" =~ ^[1-9][0-9]*$ ]] || die "LAB_UPDATE_IDLE must be a number of minutes, not '$LAB_UPDATE_IDLE'"
+  if [ "$rollback" = 1 ]; then [ "$mode" = none ] && [ "$check" = 0 ] || die "$usage"; fi
+  [ "$mode" != one ] || need_project "$name"
+  "$DOCKER" image inspect "$LAB_IMAGE" >/dev/null 2>&1 || die "worker image not built yet: run ./lab build"
+  # One at a time: a timer and the human may meet here.
+  mkdir -p "$PROJECTS"
+  if [ "$check" = 0 ] && command -v flock >/dev/null; then
+    exec 9> "$PROJECTS/.update-claude.lock"
+    flock -n 9 || die "another ./lab update-claude is still running: nothing was done"
+  fi
+  if [ "$rollback" = 1 ]; then claude_rollback; return; fi
+  claude_rebuild "$check" || bad=1
+  [ -n "$HAVE" ] || return 1
+
+  local n c st v reason jobs jobs_known model now list
+  NAMES=(); declare -A RECREATED=()
+  if [ "$mode" = one ]; then NAMES=("$name")
+  else
+    list="$("$DOCKER" ps -a --filter label=lab.agent=chat --format '{{.Label "lab.project"}}' 2>/dev/null)" || die "docker did not answer: ./lab doctor"
+    while read -r n; do
+      [[ "$n" =~ ^[a-z0-9][a-z0-9_-]*$ ]] && is_project "$n" && NAMES+=("$n") || true
+    done < <(printf '%s\n' "$list" | sort -u)
+  fi
+  for n in ${NAMES[@]+"${NAMES[@]}"}; do
+    c="$(cname "$n" chat)"; st="$(chat_state "$n")"
+    if [ -z "$st" ]; then echo "  $n: no chat container: ./lab chat $n creates one, on the worker image as it is now"; continue; fi
+    if [ "$st" != running ]; then echo "  $n: not running ($st), left as it is"; continue; fi
+    v="$(agent_claude "$c")"
+    if [ -z "$v" ]; then echo "  $n: LEFT ALONE, its container did not say which Claude Code it runs: ./lab status $n"; continue; fi
+    if [ "$v" = "$HAVE" ]; then echo "  $n: on Claude Code $v, like the image"; continue; fi
+    if [ "$mode" = none ]; then echo "  $n: on Claude Code $v, the image has $HAVE: ./lab update-claude $n recreates it when it is idle"; continue; fi
+    reason="" jobs="" jobs_known=1
+    jobs="$(chat_jobs "$n")" || jobs_known=0
+    if chat_asking "$n"; then reason="$ASKING"
+    elif chat_active "$n"; then reason="a session with it was active in the last $LAB_UPDATE_IDLE minutes"
+    elif [ "$jobs_known" = 0 ]; then reason="its container did not say what is running in it"
+    elif [ -n "$jobs" ] && [ "$mode" = all ]; then
+      reason="it runs jobs of its own ($jobs), which a new container would end: it is recreated only when you ask for this project by name, ./lab update-claude $n"
+    fi
+    if [ -n "$reason" ]; then echo "  $n: LEFT ALONE on Claude Code $v: $reason"; continue; fi
+    if [ "$check" = 1 ]; then echo "  $n: on Claude Code $v and idle: would be recreated${jobs:+ (ending what runs in it: $jobs)}"; continue; fi
+    say "recreating the chat agent of $n (Claude Code $v, idle)..."
+    if chat_recreate "$n"; then
+      now="$(agent_claude "$c")"
+      model="$(sed -n 's/^CHAT_MODEL=//p' "$(pdir "$n")/project.env" 2>/dev/null | tail -n 1)"
+      if [ "$now" = "$HAVE" ]; then
+        echo "  $n: recreated, Claude Code $v -> $now, model ${model:-$LAB_CHAT_MODEL} as before; its sessions were closed${jobs:+, and what ran in it has ended ($jobs)}"
+      else
+        echo "  $n: recreated, but its container says Claude Code '${now:-nothing}' and NOT $HAVE: ./lab status $n"; bad=1
+      fi
+    else
+      echo "  $n: $WHY"; bad=1
+    fi
+  done
+  [ "$mode" != none ] || [ ${#NAMES[@]} -gt 0 ] || say "no project has a chat container"
+  # Worker teams are never recreated here: stop and start is their human's call.
+  if [ "$mode" != one ]; then
+    local proj agent; declare -A behind=()
+    while IFS=$'\t' read -r c proj agent; do
+      [[ "$agent" =~ ^[0-9]+$ && "$proj" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || continue
+      v="$(agent_claude "$c")"
+      [ -z "$v" ] || [ "$v" = "$HAVE" ] || behind[$proj]=$(( ${behind[$proj]:-0} + 1 ))
+    done < <("$DOCKER" ps --filter label=lab.agent --format '{{.Names}}\t{{.Label "lab.project"}}\t{{.Label "lab.agent"}}' 2>/dev/null || true)
+    for proj in ${behind[@]+"${!behind[@]}"}; do
+      echo "  $proj: ${behind[$proj]} worker agent(s) on another Claude Code than the image, left alone: ./lab stop $proj and ./lab start $proj recreate the team"
+    done
+  fi
+  [ "$bad" = 0 ]
+}
+
+# What "lab doctor" says about it: the image's version, and each running agent on another.
+claude_report() {
+  local have c proj agent v
+  "$DOCKER" image inspect "$LAB_IMAGE" >/dev/null 2>&1 || return 0
+  have="$(image_claude)"
+  if [ -z "$have" ]; then echo "  note  the worker image did not say which Claude Code it has"; return 0; fi
+  echo "  ok    Claude Code $have in the worker image (./lab update-claude looks for a newer one)"
+  while IFS=$'\t' read -r c proj agent; do
+    [[ "$proj" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || continue
+    [[ "$agent" == chat || "$agent" =~ ^[0-9]+$ ]] || continue
+    v="$(agent_claude "$c")"
+    [ -n "$v" ] && [ "$v" != "$have" ] || continue
+    if [ "$agent" = chat ]; then
+      echo "  note  the chat agent of $proj runs Claude Code $v, $(version_newer "$have" "$v" && echo "older than the image's $have" || echo "not the image's $have"): ./lab update-claude $proj recreates it when it is idle"
+    else
+      echo "  note  worker agent $agent of $proj runs Claude Code $v, $(version_newer "$have" "$v" && echo "older than the image's $have" || echo "not the image's $have"): ./lab stop $proj and ./lab start $proj recreate the team"
+    fi
+  done < <("$DOCKER" ps --filter label=lab.agent --format '{{.Names}}\t{{.Label "lab.project"}}\t{{.Label "lab.agent"}}' 2>/dev/null || true)
+}
+
 # ---- asking a chat agent
 #
 # "lab ask" hands a message to a project's chat agent without the human relaying it: a
@@ -2717,8 +2943,12 @@ upgrade_apply() {
 
   "$DOCKER" tag "$LAB_IMAGE" "$(previous_image)" >/dev/null 2>&1 || true
   say "building the worker image..."
-  "$DOCKER" build -q -t "$LAB_IMAGE" "$UPGRADE_TMP/kit/worker" >/dev/null \
+  # With the Claude Code the image has: a newer one comes with "lab update-claude", not here.
+  claude_pin
+  "$DOCKER" build -q ${CLAUDE_PIN[@]+"${CLAUDE_PIN[@]}"} -t "$LAB_IMAGE" "$UPGRADE_TMP/kit/worker" >/dev/null \
     || die "the worker image did not build: nothing was changed"
+  # The image kept for "update-claude --rollback" holds the loop and skills of before.
+  "$DOCKER" rmi "$(claude_previous)" >/dev/null 2>&1 || true
   kit update-ref refs/lab/previous HEAD
   if ! kit merge -q --ff-only "$CAND"; then
     "$DOCKER" tag "$(previous_image)" "$LAB_IMAGE" >/dev/null 2>&1 || true
@@ -2772,7 +3002,11 @@ cmd_list() {
 }
 
 cmd_build() {
-  "$DOCKER" build -t "$LAB_IMAGE" "$LAB_ROOT/worker"
+  # An image that exists keeps its Claude Code, whatever docker's cache holds; the first build
+  # installs the newest.
+  claude_pin
+  "$DOCKER" build ${CLAUDE_PIN[@]+"${CLAUDE_PIN[@]}"} -t "$LAB_IMAGE" "$LAB_ROOT/worker"
+  [ ${#CLAUDE_PIN[@]} -eq 0 ] || say "Claude Code stays at ${CLAUDE_PIN[1]#*=}: ./lab update-claude looks for a newer one"
 }
 
 # link: make "lab" a command, so that the human can type it in any directory instead of
@@ -2854,6 +3088,7 @@ cmd_doctor() {
   check "tmux" "install tmux (needed for the control room)" command -v tmux
   check "claude on the host" "install Claude Code, then run claude and /login with your claude.ai account" claude_ok
   check "worker image" "run ./lab build" "$DOCKER" image inspect "$LAB_IMAGE"
+  claude_report
   local mode; mode="$(auth_mode)"
   check "worker credential ($(auth_name "$mode")) in secrets/worker.env" "in a terminal: ./lab auth set $mode (README, step 3)" has_token
   echo "  note  workers use the $(auth_name "$mode"): plan token $(auth_has plan && echo stored || echo missing), API key $(auth_has api && echo stored || echo missing). Switch with ./lab auth plan|api."
@@ -2911,6 +3146,7 @@ case "$cmd" in
   wait) exec "${STAT[@]}" wait "$@" ;;
   dashboard) exec "${STAT[@]}" serve --bind "$LAB_DASHBOARD_BIND" --port "$LAB_DASHBOARD_PORT" "$@" ;;
   build) cmd_build ;;
+  update-claude) cmd_update_claude "$@" ;;
   upgrade) cmd_upgrade "$@" ;;
   link) cmd_link "$@" ;;
   control) cmd_control "$@" ;;

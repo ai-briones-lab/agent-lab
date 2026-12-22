@@ -312,6 +312,18 @@ The control room asks you before the last two (`.claude/settings.json`). That ap
 
 Keep the settings of your machine in `lab.conf.local`, which git ignores: an upgrade refuses to run over tracked files that were edited by hand. The project must contain the installed version (the upgrade only moves forward), so a change made elsewhere has to be pulled into the project first.
 
+### Keeping Claude Code current
+
+The worker image holds the Claude Code that was the newest when it was built, and the containers never update themselves, so that an agent does not change under a running session. A new version therefore arrives only when you ask:
+
+- `./lab update-claude` asks the image which version it has and npm which is the newest, and builds the image again only when there is a newer one. The build names that version, so Docker's cache cannot answer with an older install; the base image and the Debian packages stay as they were. The result becomes the worker image only if it built and `claude --version` in it says that version. Otherwise the command fails, says why, and the image is untouched. The image it replaced stays as `lab-worker:claude-previous`.
+- `./lab update-claude --all` then recreates the chat agents that run another version than the image and are idle (as `./lab chat-stop` and `./lab chat` do, with each project's own model): no `./lab ask` at work, and no session that wrote anything in the last `LAB_UPDATE_IDLE` minutes (30). An agent whose container runs something besides the lab's loop and Claude Code (a trader, a download, a server you asked it to keep up) is never recreated by `--all`. It ends with one line per project, and the ones it left alone say why.
+- `./lab update-claude <name>` does the same for one project. Naming the project is how you say that its own jobs may end with the container; an ask at work or a recent session still keeps it.
+- `--check` changes nothing and says what would be built and recreated. `./lab doctor` shows the image's version and every running agent on another one. Worker teams are named and never touched: `./lab stop <name>` and `./lab start <name>` recreate them.
+- `./lab update-claude --rollback` puts the earlier image back. The version it left is noted in `projects/.claude-skip` and not built again; the version after it is. Agents that were already recreated follow with `./lab update-claude <name>` or `--all`. `./lab upgrade` builds the image from the new lab and drops the kept one.
+
+`./lab build` and `./lab upgrade` keep the version the image has. The command asks no question, takes no terminal, refuses to run beside itself and exits non-zero when something failed, so a timer can run it; the lab installs none. For example, with a systemd user timer, `ExecStart=/path/to/lab update-claude --all` and `OnCalendar=Mon 05:00`; or the same line in your crontab.
+
 ## Costs and safety
 
 - Every agent is a full Claude Code session running nonstop. Start with 2–3 agents, watch the cost line in `lab status`, then scale. The cost figures are Claude Code's own estimates. For sessions run on the plan they show the equivalent API cost, not a bill, and are labelled as plan usage.
