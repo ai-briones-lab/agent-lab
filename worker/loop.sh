@@ -388,8 +388,9 @@ if [ "${MODE:-}" = chat ]; then
   # opens it. Sessions started from the Claude app get that from --permission-mode below;
   # one that another session creates (the control room's side sessions) starts in mode
   # "default" whatever is asked for, and only these user settings give it a free hand.
-  # Other keys, and rules the human added, are kept. Known limit: the edit tools still ask
-  # before writing under .claude/, in every mode.
+  # Other keys, and rules the human added, are kept. Known limit: a write into .claude/
+  # can still ask, depending on the mode (DEVELOPING.md); the human may also change a
+  # session's mode in the app, which nothing here sees.
   free_hand() {
     local f="$HOME/.claude/settings.json"
     mkdir -p "$HOME/.claude"
@@ -433,6 +434,53 @@ if [ "${MODE:-}" = chat ]; then
     [ "$(git config --global --get-all include.path)" = "$HOME/.gitconfig-lab-keys" ] || git config --global --replace-all include.path "$HOME/.gitconfig-lab-keys"
   }
   github_keys 2>>"$LOGS/loop.err"
+  # Scripts and rules are ordinary folders of the workspace, /work/scripts and /work/rules,
+  # and .claude/scripts and .claude/rules are links to them, so every old path still leads
+  # there (the start script below, a hook in the project's settings, Claude Code reading
+  # its rules). The reason: Claude Code asks before a write into .claude/ in some permission
+  # modes (acceptEdits; auto, most surely when the path goes through a link into it, which
+  # the .agent/ links of earlier workspaces do), and a prompt that nobody is there to answer
+  # holds the whole session. A new workspace is made so (workspace_tree in lab). One from
+  # before is brought to it here: at the start of the container and before the start
+  # script, when nothing of the project runs yet. Each folder is moved as it is, with what
+  # is not committed in it, and the move is one commit of its own, of these paths alone.
+  # Where the workspace has a scripts/ or rules/ of its own already, that folder is left
+  # alone and .claude/ keeps its own: loop.err says so. Skills and agent definitions stay
+  # in .claude/, where Claude Code looks for them.
+  plain_folders() {
+    local r="$ROOT" d moved="" paths=() p
+    [ "$r" != "$WORK" ] && [ -d "$r/.claude" ] && [ -e "$r/.git" ] || return 0
+    for d in scripts rules; do
+      if [ ! -L "$r/.claude/$d" ]; then
+        if [ -e "$r/$d" ] || [ -L "$r/$d" ]; then
+          echo "plain_folders: $r/$d exists already, so $r/.claude/$d stays a folder: writes into it may ask the human" >&2; continue
+        fi
+        if [ -d "$r/.claude/$d" ]; then mv "$r/.claude/$d" "$r/$d" || continue
+        elif [ -e "$r/.claude/$d" ]; then continue
+        else mkdir "$r/$d" && : > "$r/$d/.gitkeep" || continue
+        fi
+        if ! ln -s "../$d" "$r/.claude/$d"; then
+          echo "plain_folders: no link $r/.claude/$d, the folder goes back" >&2; mv "$r/$d" "$r/.claude/$d"; continue
+        fi
+        moved="$moved $d"
+      fi
+      # The link of an earlier workspace led into .claude/: it leads to the folder itself now.
+      if [ "$(readlink "$r/.agent/$d" 2>/dev/null)" = "../.claude/$d" ] && [ "$(readlink "$r/.claude/$d")" = "../$d" ]; then
+        ln -sfn "../$d" "$r/.agent/$d" && moved="$moved .agent/$d"
+      fi
+    done
+    [ -n "$moved" ] || return 0
+    for p in scripts rules .claude/scripts .claude/rules .agent/scripts .agent/rules; do
+      if [ -e "$r/$p" ] || [ -L "$r/$p" ] || [ -n "$(git -C "$r" ls-files -- "$p" 2>/dev/null | head -n 1)" ]; then paths+=("$p"); fi
+    done
+    git -C "$r" add -A -- "${paths[@]}" \
+      && git -C "$r" -c user.name="Agent Lab" -c user.email=lab@lab.local commit -q --no-verify \
+        -m "Scripts and rules are folders of the workspace, .claude/ links to them" \
+        -m "Done by the lab at the start of the container: /work/scripts and /work/rules are ordinary folders, and .claude/scripts and .claude/rules are links to them, so the old paths still work. A write into .claude/ can stop at a prompt that holds the session; a write into these folders does not." \
+        -- "${paths[@]}" >/dev/null \
+      || echo "plain_folders: moved$moved, but could not commit it in $r: the change is in the working tree" >&2
+  }
+  plain_folders 2>>"$LOGS/loop.err"
   # The project's start script: an executable /work/.claude/scripts/on-start is run once at
   # each start of this container (a new container, a restart, a reboot of the server), for
   # what must be up before anyone opens a session. Claude Code has no such event. It runs
@@ -603,9 +651,10 @@ This block holds what is true in every session. The rest is in skills named \`la
 
 ### Your folders
 $( if [ "$ws" = 1 ]; then cat <<WS
-- \`/work\` is the **workspace**, where every session starts: a git repository for what belongs to the agents of this project (its \`CLAUDE.md\`, \`.planning/\`, \`.claude/\`), never published. Write under \`.claude/\` through the links in \`.agent/\`, which need no prompt. $( if [ "$og" = 1 ]; then echo "Its remote \`$ro\` is \`/outer\`, \`projects/$PROJECT/workspace.git\` on the server."; else echo "It has no remote: it lives in this folder and nowhere else, so commit there, and there is nothing to push."; fi )
+- \`/work\` is the **workspace**, where every session starts: a git repository for what belongs to the agents of this project (its \`CLAUDE.md\`, \`.planning/\`, \`scripts/\`, \`rules/\`, \`.claude/\`), never published. $( if [ "$og" = 1 ]; then echo "Its remote \`$ro\` is \`/outer\`, \`projects/$PROJECT/workspace.git\` on the server."; else echo "It has no remote: it lives in this folder and nowhere else, so commit there, and there is nothing to push."; fi )
 - \`/work/repo\` is the **code**, a separate repository inside it: the only thing that is published or upgraded from. $( if [ "$og" = 1 ]; then echo "Its remote \`$ru\` is \`/upstream\`, \`projects/$PROJECT/upstream.git\`."; elif [ -n "$wr" ]; then echo "Its remote is the project's repository on GitHub (skill \`lab-github-keys\`); the lab keeps no copy of it."; else echo "The lab keeps no repository for it: it is in this folder, and on GitHub once it is published (skill \`lab-github-keys\`)."; fi ) No agent file goes there (plans, notes, prompts, task lists, locks): whatever is in it gets published with it.
 - The git status shown at the start of a session is the workspace's; for the code: \`git -C /work/repo status\`. Each has its own commits and its own push.
+- Scripts go in \`/work/scripts\` and rules in \`/work/rules\`: write there, by those paths. \`.claude/scripts\` and \`.claude/rules\` are links to them, for what reads the old paths (Claude Code loads the rules through the link). Skills and agent definitions go straight into \`.claude/skills/\` and \`.claude/agents/\`. Never write through \`.agent/\`, also when \`/work/CLAUDE.md\` still says so (correct that line): depending on the session's permission mode, a write that goes into \`.claude/\` by a link asks the human, and a session nobody watches then waits for them, with everything queued behind it. Keep out of \`.claude/\` what does not have to be there.$( for n in scripts rules; do if [ -d "$wsd/.claude/$n" ] && [ ! -L "$wsd/.claude/$n" ]; then echo " In this workspace \`/work/$n\` was taken when the lab changed the layout, so \`.claude/$n\` is still a folder of its own: tell the human, who decides which of the two moves."; fi; done )
 - Further code repositories go in \`/work/repos/<REPO>\`, and data that several repositories share in \`/work/data\`, which the workspace tracks.$( pu="$(key_repos push)"; [ -z "$pu" ] || echo " This project has a key for: $(for r in $pu; do printf '`%s`, ' "$r"; done | sed 's/, $//')." ) Before you add either, or commit data: skill \`lab-more-repositories\`.
 WS
 else echo "- \`/work/repo\` is your clone of the code, and where every session starts."; fi )
@@ -614,7 +663,7 @@ $( [ ! -d "${FILES:-/files}" ] || echo "- \`${FILES:-/files}\`: documents the hu
 
 ### The work is yours to lead
 $( [ "$ws" = 0 ] || cat <<LEAD
-- For separate roles (a builder, a tester, a reviewer, someone to search or to read), start subagents of your own with the Agent tool; definitions you want to keep go in \`.agent/agents/\`. Give each one that writes code a tree of its own (below), and merge what it made yourself.
+- For separate roles (a builder, a tester, a reviewer, someone to search or to read), start subagents of your own with the Agent tool; definitions you want to keep go in \`.claude/agents/\`. Give each one that writes code a tree of its own (below), and merge what it made yourself.
 - $( [ "$og" = 1 ] && echo "This project has the shared repositories of a worker team." || echo "This project has no worker team." ) A team is optional: containers that work unattended through many sessions, for a long job with a checkable end. Before you propose one, give it directions or merge its work: skill \`lab-leading-a-team\`.
 LEAD
 )
@@ -773,7 +822,7 @@ $( [ ! -d "${FILES:-/files}" ] || echo "- \`${FILES:-/files}\`: documents the hu
 - One line is yours: the first line of $( [ "$ws" = 1 ] && echo "\`/work/.planning/HEADLINE.md\`" || echo "\`/work/repo/.planning/HEADLINE.md\`" ) is shown as the project's headline. Keep it to what the human should know at a glance (what is being worked on, what waits for them), and change it when that changes.
 
 ## What runs when the container starts
-- Nothing of yours runs by itself after this container is started or recreated (\`./lab chat-stop\` and \`./lab chat\`, new tools, a restart of the server): a Claude Code \`SessionStart\` hook runs only once someone opens a session. For what must be up before that (a watcher, a scheduler, a local server), the lab runs one script: \`/work/.claude/scripts/on-start\`, if it is a file and executable (\`chmod +x\`; write it through \`.agent/scripts/on-start\`). No setting and no word to the control room is needed, and without the file nothing changes.
+- Nothing of yours runs by itself after this container is started or recreated (\`./lab chat-stop\` and \`./lab chat\`, new tools, a restart of the server): a Claude Code \`SessionStart\` hook runs only once someone opens a session. For what must be up before that (a watcher, a scheduler, a local server), the lab runs one script: \`/work/.claude/scripts/on-start\`, if it is a file and executable (\`chmod +x\`; it is the file \`/work/scripts/on-start\`, and that is the path to write it by). No setting and no word to the control room is needed, and without the file nothing changes.
 - It runs once at each start of the container, as your user, with no arguments and no terminal, from \`/work\`, in the background: nothing waits for it. It is not run when you create or change it: run it yourself that once. So make it safe to run twice (check what is already running), and have it start long-running work detached (\`setsid nohup ... > some.log 2>&1 &\`) and return within seconds: a script still running after ${ON_START_TIMEOUT:-120} seconds is ended, together with what it had started without \`setsid\`. Programs it needs must be in \`/work\` or \`/home/chat\`: what was installed elsewhere is gone in a new container.
 - Its output is appended to \`/logs/on-start.log\`, and \`/logs/on-start.json\` says how the last run went (\`ok\`, \`failed\` with its exit code, \`timeout\`). \`./lab status\` shows the human when it last ran, and warns when it failed or was ended: exit with 0 unless something is really wrong. What it started is yours to watch; the lab does not restart it while the container runs.
 

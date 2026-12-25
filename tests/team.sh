@@ -57,11 +57,14 @@ old_origins "$P"
 [ "$(git --git-dir "$P/upstream.git" rev-parse main)" = "$(git -C "$T/src" rev-parse HEAD)" ] || fail "the code is not an unchanged copy"
 [ -d "$P/workspace.git" ] || fail "the project has no workspace repository"
 ws="$(tree "$P/workspace.git" main)"
-for f in CLAUDE.md .gitignore .agent/skills .agent/agents .agent/scripts .agent/rules .claude/skills/.gitkeep .claude/rules/.gitkeep .planning/plans/.gitkeep .planning/STATE.md .planning/HEADLINE.md; do
+for f in CLAUDE.md .gitignore scripts/.gitkeep rules/.gitkeep .claude/scripts .claude/rules .claude/skills/.gitkeep .claude/agents/.gitkeep .planning/plans/.gitkeep .planning/STATE.md .planning/HEADLINE.md; do
   grep -qxF "$f" <<< "$ws" || fail "the workspace lacks $f: $ws"
 done
-[ "$(git --git-dir "$P/workspace.git" ls-tree main .agent/skills | cut -d' ' -f1)" = 120000 ] || fail ".agent/skills is not a link into .claude/"
-[ "$(git --git-dir "$P/workspace.git" show main:.agent/skills)" = ../.claude/skills ] || fail ".agent/skills points elsewhere"
+for d in scripts rules; do   # ordinary folders, which .claude/ only links to
+  [ "$(git --git-dir "$P/workspace.git" ls-tree main ".claude/$d" | cut -d' ' -f1)" = 120000 ] || fail ".claude/$d is not a link"
+  [ "$(git --git-dir "$P/workspace.git" show "main:.claude/$d")" = "../$d" ] || fail ".claude/$d does not lead to the workspace's $d/"
+done
+! grep -q '^\.agent/' <<< "$ws" || fail "a new workspace still has links that lead into .claude/: $ws"
 git --git-dir "$P/workspace.git" show main:.gitignore | grep -qx '/repo/' || fail "the workspace does not ignore the code inside it"
 git --git-dir "$P/workspace.git" show main:CLAUDE.md | grep -q '^# Workspace of demo$' || fail "the workspace's CLAUDE.md does not name the project"
 ! grep -q '\.lab\|SPEC.md' <<< "$ws" || fail "a chat-only project got a worker team's files: $ws"
@@ -74,7 +77,7 @@ run="$(grep '^run ' "$CALLS")"
 [[ "$run" == *"$P/workspace.git:/outer:ro"* && "$run" == *"$P/workspace.git/objects:/outer/objects"* && "$run" == *"$P/workspace.git/refs:/outer/refs"* ]] \
   || fail "the chat container does not get the workspace, or gets all of it writable: $run"
 [[ "$run" == *"$P/upstream.git:/upstream:ro"* ]] || fail "the chat container lost the code repository: $run"
-ok "a project has two repositories: the code, an unchanged copy, and a workspace for its agents with CLAUDE.md, .claude/, .agent/ and .planning/"
+ok "a project has two repositories: the code, an unchanged copy, and a workspace for its agents with CLAUDE.md, scripts/, rules/, .claude/ and .planning/"
 
 # --- lab team: a worker team beside the chat agent
 : > "$CALLS"
@@ -125,7 +128,7 @@ worker 1
 [ -f SPEC.md ] && [ -f repo/app.py ] && [ ! -e left-over ] && [ ! -e .old ] || fail "a worker's folder is not the workspace with the code in repo/: $(ls -A)"
 [ "$(git -C repo symbolic-ref --short HEAD)" = team ] && [ "$(git symbolic-ref --short HEAD)" = main ] || fail "the code is not on the team's branch, or the workspace not on main"
 [ -z "$(git status --porcelain)" ] || fail "the code shows up as a change in the workspace: $(git status --porcelain)"
-[ -L .agent/skills ] && [ -d .agent/skills ] || fail "the .agent links do not lead into .claude/"
+[ -L .claude/scripts ] && [ -d .claude/scripts ] && [ -d scripts ] && [ ! -L scripts ] || fail "a worker's .claude/scripts is not a link to the workspace's scripts/"
 # Agent 1 bootstraps: code to the branch, the board to the workspace.
 printf '#!/bin/sh\nexit 0\n' > repo/test.sh; chmod +x repo/test.sh
 git -C repo add -A; git -C repo commit -q -m bootstrap; git -C repo push -q origin HEAD:team
@@ -193,7 +196,7 @@ trust_dir /work; trust_dir /work
 notes="$(sed -n -e '/^tools_text() {$/,/^}$/p' -e '/^key_repos() {$/,/^}$/p' -e '/^remote_for() {$/,/^}$/p' -e '/^  lab_facts() {$/,/^  }$/p' -e '/^  lab_notes() {$/,/^  }$/p' -e '/^  lab_topic() {$/,/^  }$/p' -e '/^  topic_skills() {$/,/^  }$/p' "$SRC/worker/loop.sh")"; eval "$notes"
 got="$(PROJECT=demo ROOT=/work LAB_TOOLS= lab_all)"
 for want in '`/work` is the **workspace**' '`/work/repo` is the **code**' 'projects/demo/workspace.git' './lab team demo --spec FILE' '/work/.lab/branch' 'git -C /work/repo log main..origin/team' \
-            '· from the lead' 'whatever is in it gets published with it' 'start subagents of your own with the Agent tool' '`.agent/agents/`' 'A worker team is optional' 'git -C /work/repo status' 'in both repositories'; do
+            '· from the lead' 'whatever is in it gets published with it' 'start subagents of your own with the Agent tool' '`.claude/agents/`' 'Scripts go in `/work/scripts` and rules in `/work/rules`' 'Never write through `.agent/`' 'A worker team is optional' 'git -C /work/repo status' 'in both repositories'; do
   [[ "$got" == *"$want"* ]] || fail "a chat agent with a workspace is not told: $want"
 done
 [[ "$(PROJECT=demo ROOT=/work/repo LAB_TOOLS= lab_all)" != *workspace* ]] || fail "a chat agent without a workspace is told about one"

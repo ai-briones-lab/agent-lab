@@ -14,7 +14,8 @@ This folder is the agents' workspace: a git repository of its own, where the age
   - `plans/<piece>.md`: for work that takes more than a session: goal, what is out of scope, steps, a check per step. Deleted when the piece closes.
   - `decisions.md`: only choices that still bind and show nowhere else, one dated line each with the reason.
   - What was done is in git (`git log`), in no file.
-- `.claude/`: skills, agent definitions, scripts and rules of this project (`rules/<part>.md` with `paths:` loads only when a file of that part is read: use it for how one part works, once this file grows). Claude Code asks before each write under `.claude/`: write through the links in `.agent/` (`.agent/skills/...`, `.agent/agents/...`, `.agent/scripts/...`, `.agent/rules/...`), which need no prompt.
+- `scripts/` and `rules/`: scripts and rules of this project (`rules/<part>.md` with `paths:` loads only when a file of that part is read: use it for how one part works, once this file grows). Write there, by those paths. `.claude/scripts` and `.claude/rules` are links to them, so Claude Code finds the rules.
+- `.claude/`: skills (`.claude/skills/`) and agent definitions (`.claude/agents/`), and nothing that does not have to be there: a write into `.claude/` can stop at a prompt, and a session nobody watches then waits for the human.
 - With a worker team: `SPEC.md`, `tasks/`, `current_tasks/` (locks), `NOTES.md`, `notes/`, `.lab/` (the team's prompts), `DONE.md`. That board is the team's and keeps its own shape. An earlier team's files are under `.planning/teams/`.
 
 ## How we work

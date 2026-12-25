@@ -82,6 +82,7 @@ agent that leads the project) asks for the clean-up, before or after seeing the 
 ## Setting up a new project
 Copy `templates/` (`CLAUDE.md`, `rule.md` to `.claude/rules/<part>.md`, `STATE.md`, `HEADLINE.md`), fill the
 brackets from what the code and the human say, delete every line that does not apply. Start small: add a rule only
-after something went wrong without it.
+after something went wrong without it. Where `.claude/rules` is a link (a lab workspace: it leads to `rules/`), write a rule
+by the folder it leads to, `rules/<part>.md`: a write that goes into `.claude/` can stop at a prompt.
 
 Where the practices come from: `SOURCES.md` beside this file (not needed to run the skill).

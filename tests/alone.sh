@@ -95,7 +95,7 @@ out="$(lab chat demo --from "$T/src" 2>&1)" || fail "lab chat --from failed: $ou
 [ ! -e "$P/upstream.git" ] && [ ! -e "$P/workspace.git" ] && [ ! -e "$P/view" ] || fail "a chat-only project got shared repositories: $(ls "$P")"
 [ "$(git -C "$P/work/repo" rev-parse main)" = "$(git -C "$T/src" rev-parse HEAD)" ] || fail "the code in the agent's folder is not an unchanged copy"
 [ -z "$(git -C "$P/work/repo" status --porcelain)" ] && [ -z "$(git -C "$P/work/repo" remote)" ] || fail "the code is not clean, or names a folder of the server as its remote: $(git -C "$P/work/repo" remote -v)"
-[ -f "$P/work/CLAUDE.md" ] && [ -L "$P/work/.agent/skills" ] && grep -qx '/repo/' "$P/work/.gitignore" && [ -z "$(git -C "$P/work" status --porcelain)" ] \
+[ -f "$P/work/CLAUDE.md" ] && [ -L "$P/work/.claude/scripts" ] && [ -d "$P/work/scripts" ] && [ ! -e "$P/work/.agent" ] && grep -qx '/repo/' "$P/work/.gitignore" && [ -z "$(git -C "$P/work" status --porcelain)" ] \
   || fail "the agent's folder is not a workspace with the code inside it: $(git -C "$P/work" status --porcelain)"
 grep -q '^# Workspace of demo$' "$P/work/CLAUDE.md" && grep -qx '/.trees/' "$P/work/.git/info/exclude" || fail "the workspace does not name the project, or would track the agent's trees"
 grep -qx "SOURCE=$T/src" "$P/project.env" && grep -q '^AGENTS=0' "$P/project.env" || fail "the project is not recorded: $(cat "$P/project.env")"
