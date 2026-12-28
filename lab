@@ -27,6 +27,8 @@ fi
 : "${LAB_RC_CAPACITY:=8}"
 : "${LAB_DASHBOARD_BIND:=127.0.0.1}"
 : "${LAB_DASHBOARD_PORT:=8787}"
+: "${LAB_DASHBOARD_URL:=}"
+: "${LAB_LOGIN_WARN:=7}"   # days before the last date of a Claude login at which the lab warns
 : "${LAB_GITHUB_OWNER:=}"
 : "${LAB_PUBLISH_LICENSE:=}"
 : "${LAB_GITHUB_API:=https://api.github.com}"
@@ -182,6 +184,12 @@ Chat
                                     then each chat agent that runs is made to use it; one started
                                     before the last upgrade, or still not signed in, is recreated
                                     (its sessions close), never while a "lab ask" to it is working
+
+  lab login [lab|agents]            when the two Claude logins end (this machine's, and the one the
+                                    chat agents share); with a name: sign in again, in a terminal.
+                                    The dashboard does the same under "logins", from a phone too
+  lab notify [on [URL]|test|off]    phone notifications a few days before a login ends (app "ntfy");
+                                    the running dashboard sends them
 
 Billing of the worker agents
   lab auth [status]                 which credential workers use (plan or API key), which are stored
@@ -3141,10 +3149,11 @@ case "$cmd" in
   source) cmd_source "$@" ;;
   origins) cmd_origins "$@" ;;
   list) cmd_list ;;
-  status) exec "${STAT[@]}" status "$@" ;;
+  status) export LAB_LOGIN_WARN; exec "${STAT[@]}" status "$@" ;;
   logs) exec "${STAT[@]}" logs "$@" ;;
   wait) exec "${STAT[@]}" wait "$@" ;;
-  dashboard) exec "${STAT[@]}" serve --bind "$LAB_DASHBOARD_BIND" --port "$LAB_DASHBOARD_PORT" "$@" ;;
+  login|notify) export LAB_LOGIN_WARN; exec python3 "$LAB_ROOT/lablogin.py" "$cmd" "$@" ;;
+  dashboard) export LAB_LOGIN_WARN LAB_DASHBOARD_URL; exec "${STAT[@]}" serve --bind "$LAB_DASHBOARD_BIND" --port "$LAB_DASHBOARD_PORT" "$@" ;;
   build) cmd_build ;;
   update-claude) cmd_update_claude "$@" ;;
   upgrade) cmd_upgrade "$@" ;;

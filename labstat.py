@@ -1200,6 +1200,11 @@ def cmd_status(args):
         print(json.dumps(projects, indent=1))
         return
     text = render_text(projects, now)
+    if not args.project:
+        import lablogin
+        for l in lablogin.logins(now):
+            if l["state"] in ("soon", "anyday", "ended"):
+                text += f"\n\nWARNING login: {l['what']} {lablogin.text(l)}. Sign in again on the dashboard, under \"logins\""
     idle = idle_containers()
     if idle:
         text += f"\n\nidle containers ({len(idle)}; ./lab prune removes them):\n" + "\n".join(

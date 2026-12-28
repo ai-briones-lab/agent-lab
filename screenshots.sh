@@ -11,6 +11,7 @@ SHOT_PROJECT="${SHOT_PROJECT:-pixel-quest}"
 CHROME="${CHROMIUM:-$(command -v chromium || command -v chromium-browser || command -v google-chrome || true)}"
 [ -n "$CHROME" ] || { echo "no Chromium found (set CHROMIUM=...)" >&2; exit 1; }
 T="$(mktemp -d)"
+export CLAUDE_CONFIG_DIR="$T/no-claude"   # this machine's own login, and its end date, are not under test
 trap 'kill "${SERVER:-}" 2>/dev/null || true; rm -rf "$T"' EXIT
 printf '[init]\n\tdefaultBranch = main\n' > "$T/gitconfig"; export GIT_CONFIG_GLOBAL="$T/gitconfig" GIT_CONFIG_NOSYSTEM=1
 python3 "$SRC/tests/fixtures.py" "$T/lab" >/dev/null

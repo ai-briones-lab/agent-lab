@@ -15,7 +15,7 @@ passed=0
 ok() { passed=$((passed + 1)); echo "ok   $*"; }
 
 mkdir -p "$T/lab/secrets"
-cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/templates" "$T/lab/"
+cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/lablogin.py" "$SRC/templates" "$T/lab/"
 echo 'LAB_GIT_COAUTHOR="Ana Example <ana@example.invalid>"' > "$T/lab/lab.conf"
 echo 'ANTHROPIC_API_KEY=test' > "$T/lab/secrets/worker.env"
 # Worker containers exist between "run" and "rm"; a chat container while $CALLS.chat does.

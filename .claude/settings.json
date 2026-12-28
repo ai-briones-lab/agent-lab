@@ -23,7 +23,9 @@
       "Bash(./lab chat-stop *--force*)",
       "Bash(./lab upgrade --*)",
       "Bash(./lab auth plan*)",
-      "Bash(./lab auth api*)"
+      "Bash(./lab auth api*)",
+      "Bash(./lab notify on*)",
+      "Bash(./lab notify off*)"
     ],
     "deny": [
       "Read(./secrets/**)",

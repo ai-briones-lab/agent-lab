@@ -15,7 +15,7 @@ passed=0
 ok() { passed=$((passed + 1)); echo "ok   $*"; }
 
 mkdir -p "$T/lab" "$T/c" "$T/n"
-cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/labdash.py" "$SRC/templates" "$T/lab/"
+cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/lablogin.py" "$SRC/labdash.py" "$SRC/templates" "$T/lab/"
 : > "$T/lab/lab.conf"
 # shellcheck source=/dev/null
 . "$SRC/tests/containers.inc"

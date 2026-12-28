@@ -10,7 +10,7 @@ It copies the setup Anthropic described in [Building a C compiler with a team of
 │ Claude app       │◄──────►│ control room: claude remote-control (tmux)  │
 │ → Code tab       │ Remote │   reads CLAUDE.md, runs ./lab               │
 │                  │ Control│                                             │
-│ browser          │◄──────►│ dashboard: ./lab dashboard (read-only)      │
+│ browser          │◄──────►│ dashboard: ./lab dashboard                  │
 │ (via Tailscale)  │        │                                             │
 └──────────────────┘        │ project "foo"                               │
                             │   upstream.git ◄─push/pull─┬ agent 1 (docker)│
@@ -84,7 +84,7 @@ The pictures show a lab with made-up projects (`tests/fixtures.py`), not a real 
    ./lab dashboard            # listens on 127.0.0.1:8787
    tailscale serve --bg 8787  # private HTTPS URL, only reachable from your tailnet
    ```
-   Put the URL in `LAB_DASHBOARD_URL` in `lab.conf` so the control room can hand it to you. The dashboard is read-only and updates live: what needs your attention, progress and pace per project, each agent's last day of sessions and commits, the task list, and a log that follows along. It comes in six themes, chosen at the foot of each page and kept in a cookie of your browser. To try it without agents: `python3 tests/fixtures.py /tmp/fakelab && LAB_ROOT=/tmp/fakelab LAB_DOCKER=/tmp/fakelab/docker python3 labstat.py serve`.
+   Put the URL in `LAB_DASHBOARD_URL` in `lab.conf` so the control room can hand it to you. The dashboard changes nothing in a project (its one page that acts is `logins`, see "When a Claude login ends") and updates live: what needs your attention, progress and pace per project, each agent's last day of sessions and commits, the task list, and a log that follows along. It comes in six themes, chosen at the foot of each page and kept in a cookie of your browser. To try it without agents: `python3 tests/fixtures.py /tmp/fakelab && LAB_ROOT=/tmp/fakelab LAB_DOCKER=/tmp/fakelab/docker python3 labstat.py serve`.
 
 7. **Optional: start at boot.** `./setup.sh --systemd` installs user services for the control room and the dashboard. Then run `sudo loginctl enable-linger $USER` so they keep running when you're logged out. Agent containers restart by themselves (`--restart unless-stopped`).
 
@@ -224,6 +224,16 @@ The dashboard and `./lab status` only observe. Of a chat agent's folder they see
 - A file named like a project of the lab is ignored: the lab's own projects are not replaced from outside.
 
 For a chat agent the file is `projects/<name>/logs/chat/status.json`. Its headline is the first line of `.planning/HEADLINE.md` in the agent's workspace, which the agent keeps; its subagents are those the sessions in the container have started and not finished.
+
+### When a Claude login ends
+
+A claude.ai login has a fixed last date, about a month after the sign-in. Using it or renewing it does not move that date; only signing in again does, and it can end at any time in the three days before. The lab has two: this machine's own (`~/.claude`, the control room's) and the one all chat agents share (`secrets/chat-login/`).
+
+- `./lab login` shows when each ends. `./lab status` and the dashboard warn from `LAB_LOGIN_WARN` days (7) before the last date.
+- **A notification on your phone:** `./lab notify on` makes a private topic at [ntfy.sh](https://ntfy.sh); subscribe to it in the app "ntfy", then `./lab notify test`. The dashboard, while it runs, sends one message per login when the warning starts, one when the login can end any day, and one when it has ended. They pass through that service, whoever knows the topic can read them, and they say only which login and which dates. `./lab notify on https://your.server/topic` uses a server of your own, `off` stops them. Nothing is sent until you turn it on.
+- **Signing in again from the dashboard:** the link `logins` at the foot of every page. It gives a sign-in link and takes the code claude.ai shows. No Claude has to be signed in for it, nor any container running, and the old login stays in use until the new one is complete, so do it before the end. The same page can restart the control room. In a terminal: `./lab login agents` or `./lab login lab`.
+
+The dashboard has no password: whoever can open it can use this page and put the lab on another Claude account. It therefore works only while the dashboard listens on `127.0.0.1` (reached through `tailscale serve` or an SSH tunnel), under `localhost`, an IP address, a `*.ts.net` name, or the name in `LAB_DASHBOARD_URL`.
 
 ### Deploy keys: the agent pushes to GitHub itself
 

@@ -15,7 +15,7 @@ passed=0
 ok() { passed=$((passed + 1)); echo "ok   $*"; }
 
 mkdir -p "$T/lab" "$T/containers"
-cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/templates" "$T/lab/"
+cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/lablogin.py" "$SRC/templates" "$T/lab/"
 : > "$T/lab/lab.conf"
 
 # The stub keeps one file per container: "<project> <agent> <auth label>".

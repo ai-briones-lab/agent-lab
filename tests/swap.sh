@@ -8,6 +8,7 @@ set -euo pipefail
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 T="$(mktemp -d)"
+export CLAUDE_CONFIG_DIR="$T/no-claude"   # this machine's own login, and its end date, are not under test
 trap 'rm -rf "$T"' EXIT
 printf '[init]\n\tdefaultBranch = main\n' > "$T/gitconfig"; export GIT_CONFIG_GLOBAL="$T/gitconfig" GIT_CONFIG_NOSYSTEM=1
 unset LAB_GIT_COAUTHOR LAB_ROOT LAB_CPUS LAB_MEMORY LAB_MEMORY_RESERVE LAB_SWAP
@@ -17,7 +18,7 @@ passed=0
 ok() { passed=$((passed + 1)); echo "ok   $*"; }
 
 mkdir -p "$T/lab/secrets" "$T/c" "$T/n" "$T/bin" "$T/disk"
-cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/labdash.py" "$SRC/templates" "$SRC/swapfile.sh" "$T/lab/"
+cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/lablogin.py" "$SRC/labdash.py" "$SRC/templates" "$SRC/swapfile.sh" "$T/lab/"
 cp "$SRC/lab.conf" "$T/lab/lab.conf"
 echo 'ANTHROPIC_API_KEY=test' > "$T/lab/secrets/worker.env"
 # shellcheck source=/dev/null

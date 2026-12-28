@@ -86,7 +86,7 @@ start; until_state ok; [ "$(stat -c %s "$LG/on-start.log")" -lt 300000 ] && grep
 ok "a removed script leaves no record, and the log is kept short"
 
 # --- the lab's side: ./lab status says when it ran, and warns when it went wrong
-mkdir -p "$T/lab"; cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/labdash.py" "$SRC/templates" "$T/lab/"; : > "$T/lab/lab.conf"
+mkdir -p "$T/lab"; cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/lablogin.py" "$SRC/labdash.py" "$SRC/templates" "$T/lab/"; : > "$T/lab/lab.conf"
 mkdir -p "$T/c" "$T/n"
 # shellcheck source=/dev/null
 . "$SRC/tests/containers.inc"

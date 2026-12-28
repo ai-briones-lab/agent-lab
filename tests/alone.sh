@@ -68,7 +68,7 @@ chmod +x "$T/docker" "$T/curl" "$T/systemctl"
 # The lab is a checkout of its "GitHub" repository, so that it can upgrade itself.
 git init -q -b main "$T/seed"
 mkdir -p "$T/seed/tests" "$T/seed/worker"
-cp "$SRC/lab" "$SRC/labstat.py" "$SRC/LICENSE" "$T/seed/"; cp -r "$SRC/templates" "$T/seed/"
+cp "$SRC/lab" "$SRC/labstat.py" "$SRC/lablogin.py" "$SRC/LICENSE" "$T/seed/"; cp -r "$SRC/templates" "$T/seed/"
 echo 'FROM scratch' > "$T/seed/worker/Dockerfile"
 printf 'LAB_GITHUB_OWNER=acme\nLAB_PUBLISH_LICENSE=LICENSE\nLAB_UPGRADE_PROJECT=kit\n' > "$T/seed/lab.conf"
 printf 'projects/\nsecrets/\nlab.conf.local\n' > "$T/seed/.gitignore"

@@ -1,24 +1,30 @@
 #!/usr/bin/env python3
-"""labdash: the read-only web dashboard for Agent Lab, started by "./lab dashboard".
+"""labdash: the web dashboard for Agent Lab, started by "./lab dashboard".
 
 Standard library only. The pages are plain server-rendered HTML that work without
 JavaScript (they reload themselves). With JavaScript, /app.js swaps in fresh content
-every few seconds and adds tooltips. Nothing here changes a project, and every string
+every few seconds and adds tooltips. Nothing here changes a project; the one page that acts
+is /login (signing in to Claude again, lablogin.py), guarded in "may_act". Every string
 that comes from an agent (commits, tasks, notes, logs, state) is escaped.
 
 The look is a terminal's: one monospace font, hairlines, no decoration. It comes in a few
 themes (THEMES); the viewer picks one with the links at the foot of a page, and the choice
 is kept in a cookie of their browser.
 """
+import hmac
 import html
+import ipaddress
 import json
+import os
 import re
+import secrets as rnd
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import quote, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
+import lablogin
 import labstat
 from labstat import BIG_CONTEXT, ago, chat_text, code_repo, plural, progress_text, repo_text, session_text, short, tokens
 
@@ -304,7 +310,7 @@ JS = r"""(() => {
 
   let shown = main.innerHTML, busy = false;
   async function tick() {
-    if (document.hidden || busy) return;
+    if (document.hidden || busy || main.hasAttribute('data-still')) return;
     busy = true;
     try {
       const r = await fetch(location.pathname, {cache: 'no-store'});
@@ -606,6 +612,7 @@ def html_outside(p, now):
 def html_overview(projects, now, outside=()):
     notes = [(lvl, f"<b><a href='/p/{e(p['name'])}'>{e(p['name'])}</a></b> · {e(text)}")
              for p in projects for lvl, text in attention(p, now)]
+    notes += [(lvl, f"<b><a href='/login'>logins</a></b> · {e(text)}") for lvl, text in login_notes(now)]
     notes.sort(key=lambda x: x[0] != "bad")
     live = [p for p in projects if p["state"] in ("running", "stuck")]
     day, day_plan = sum(p["cost_24h"] for p in projects), sum(p["cost_plan_24h"] for p in projects)
@@ -639,6 +646,58 @@ def html_overview(projects, now, outside=()):
         body.append("<h3 class=mute style='margin:18px 2px 8px'>Outside the lab</h3><div class='grid projects'>"
                     + "".join(outside_card(p, now) for p in outside) + "</div>")
     return page("Agent Lab", "<span class=logo></span>Agent Lab", "".join(body), 20, notes)
+
+
+# ---------------------------------------------------------------- the Claude logins
+
+def login_notes(now):
+    out = []
+    for l in lablogin.logins(now):
+        if l["state"] in ("soon", "anyday", "ended") or (l["state"] == "missing" and l["target"] == "agents"):
+            what = "The lab server's Claude login" if l["target"] == "lab" else "The chat agents' Claude login"
+            out.append(("bad" if l["state"] in ("ended", "missing") else "warn",
+                        f"{what}: {lablogin.text(l)}. Sign in again under logins."))
+    return out
+
+
+TOKEN = rnd.token_urlsafe(32)   # in every form of /login: another site can send a form here, but cannot read this
+
+
+def form(action, label, target="", inner=""):
+    return (f"<form method=post action='/login/{action}' style='margin:12px 0 0'><input type=hidden name=token value='{TOKEN}'>"
+            f"<input type=hidden name=target value='{e(target)}'>{inner}"
+            f"<button style='font:inherit;padding:10px 14px'>{e(label)}</button></form>")
+
+
+def html_login(now, refused="", said=""):
+    body = []
+    if said:
+        body.append(f"<section class=card>{e(said)}</section>")
+    if refused:
+        body.append(f"<section class=card>Signing in is off here: {e(refused)}</section>")
+    for l in lablogin.logins(now):
+        t, s = l["target"], lablogin.current(l["target"])
+        part = [f"<section class=card><h2>{e(l['what'][0].upper() + l['what'][1:])}</h2><p>{e(lablogin.text(l)[0].upper() + lablogin.text(l)[1:])}.</p>"]
+        if refused:
+            pass
+        elif s and s.active():
+            part.append(f"<p>1. <a href='{e(s.url)}' target=_blank rel='noopener noreferrer'>Open the sign-in page</a>, sign in, and copy the code it shows.</p>"
+                        "<p>2. Paste the code here:</p>"
+                        + form("code", "Finish", t, "<input name=code required autocomplete=off autocapitalize=off spellcheck=false "
+                               "aria-label=Code style='font:inherit;font-size:16px;padding:10px;width:100%;box-sizing:border-box;margin-bottom:10px'>")
+                        + form("cancel", "Cancel", t))
+        else:
+            if s and s.done:
+                part.append("<p><b>Signed in.</b> " + ("The chat agents take it up by themselves, usually within a minute." if t == "agents"
+                            else "If the control room does not come back in the Claude app, restart it below.") + "</p>")
+            elif s and s.error:
+                part.append(f"<p><b>Not signed in:</b> {e(s.error)}.</p>")
+            part.append(form("start", "Sign in again", t))
+            if t == "lab":
+                part.append(form("control", "Restart the control room (closes its sessions)", t))
+        body.append("".join(part) + "</section>")
+    crumbs = "<a href='/'><span class=logo></span>Agent Lab</a><span class=sep>/</span><a href='/login'>logins</a>"
+    return page("Logins", crumbs, "".join(body), 0)
 
 
 # ---------------------------------------------------------------- project page
@@ -912,7 +971,7 @@ def theme_bg(theme):
     return re.search(r"--bg:(#\w+)", PALETTES[theme]).group(1)
 
 
-def page(title, crumbs, body, refresh, notes=()):
+def page(title, crumbs, body, refresh, notes=()):   # refresh 0: a page that must not change under a form
     colour = "#dc3c3d" if any(n[0] == "bad" for n in notes) else "#fbb315" if notes else "#0aac23"
     icon = quote(f"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='4' "
                  f"fill='#191919'/><circle cx='8' cy='8' r='4' fill='{colour}'/></svg>")
@@ -928,11 +987,11 @@ def page(title, crumbs, body, refresh, notes=()):
     return (f"<!doctype html><html lang=en data-theme={theme} class=t-{THEMES[theme]}><head><meta charset=utf-8>"
             f"<meta name=viewport content='width=device-width,initial-scale=1,viewport-fit=cover'>{bar}"
             f"<meta name=apple-mobile-web-app-capable content=yes><meta name=mobile-web-app-capable content=yes>"
-            f"<noscript><meta http-equiv=refresh content={int(refresh)}></noscript>"
+            + (f"<noscript><meta http-equiv=refresh content={int(refresh)}></noscript>" if refresh else "") +
             f"<link rel=icon href=\"data:image/svg+xml,{icon}\"><title>{e(title)}</title><style>{CSS}</style></head>"
             f"<body><div class=top><div class=wrap><div class=crumbs>{crumbs}</div>"
             f"<span id=live>updated {time.strftime('%H:%M:%S')}</span></div></div>"
-            f"<div class=wrap><main>{body}</main><nav class=themes aria-label=Theme><span>theme</span>{picker}</nav></div><script src='/app.js'></script></body></html>")
+            f"<div class=wrap><main{'' if refresh else ' data-still'}>{body}</main><nav class=themes aria-label=Theme><span>theme</span>{picker}<a href='/login'>logins</a></nav></div><script src='/app.js'></script></body></html>")
 
 
 _cache, _cache_lock = {}, threading.Lock()
@@ -950,7 +1009,65 @@ def info(pdir, now, ttl=2):
 class Handler(BaseHTTPRequestHandler):
     server_version = "agent-lab"
 
-    def send(self, code, body, ctype="text/html; charset=utf-8"):
+    def may_act(self):
+        """Why /login does nothing for this request, or "". The dashboard has no password: who
+        reaches it may act. So it must listen on this machine only (a container could reach
+        any other address), and be asked for under a name that a foreign web page cannot
+        point here (DNS rebinding)."""
+        if not getattr(self.server, "local", False):
+            return "the dashboard listens beyond this machine (LAB_DASHBOARD_BIND), where anyone who reaches it could sign in."
+        host = (urlparse("//" + self.headers.get("Host", "")).hostname or "").lower()
+        own = (urlparse(os.environ.get("LAB_DASHBOARD_URL", "")).hostname or "").lower()
+        try:
+            known = bool(ipaddress.ip_address(host))
+        except ValueError:
+            known = host == "localhost" or host.endswith(".ts.net") or (own and host == own)
+        return "" if known else f"set LAB_DASHBOARD_URL in lab.conf.local to this address ({host[:80]}) and restart the dashboard."
+
+    def do_POST(self):
+        _request.theme = DEFAULT_THEME
+        self.close_connection = True
+        try:
+            size = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            size = -1
+        if not 0 < size <= 8192:
+            return self.send(400, "bad request", "text/plain")
+        self.connection.settimeout(15)
+        try:
+            data = {k: v[0] for k, v in parse_qs(self.rfile.read(size).decode("ascii", "replace")).items()}
+        except OSError:
+            return None
+        if self.may_act() or not hmac.compare_digest(data.get("token", "").encode(), TOKEN.encode()):
+            return self.send(403, html_login(time.time(), self.may_act(), "This page was out of date: try again."), login=True)
+        target, said = data.get("target", ""), ""
+        if target not in lablogin.TARGETS:
+            return self.send(400, "bad request", "text/plain")
+        s = lablogin.current(target)
+        try:
+            if self.path == "/login/start":
+                lablogin.start(target)
+            elif self.path == "/login/code":
+                if s and not s.code(data.get("code", "").strip()) and s.active():
+                    said = "That does not look like the code: copy all of it."
+            elif self.path == "/login/cancel":
+                if s:
+                    s.cancel()
+            elif self.path == "/login/control" and target == "lab":
+                said = ("The control room is restarting: open a new session in the Claude app in a moment." if lablogin.restart_control()
+                        else "The control room is not running, so there was nothing to restart: ./lab control on the server starts it.")
+            else:
+                return self.send(404, "not found", "text/plain")
+        except Exception as exc:
+            return self.send(500, html_login(time.time(), "", f"That failed ({type(exc).__name__})."), login=True)
+        if said:
+            return self.send(200, html_login(time.time(), "", said), login=True)
+        self.send_response(303)
+        self.send_header("Location", "/login")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def send(self, code, body, ctype="text/html; charset=utf-8", login=False):
         data = body.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", ctype)
@@ -960,7 +1077,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; "
-                         "connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'")
+                         "connect-src 'self'; img-src data:; base-uri 'none'; form-action " + ("'self'" if login else "'none'"))
         self.end_headers()
         self.wfile.write(data)
 
@@ -983,6 +1100,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/":
                 return self.send(200, html_overview([info(d, now) for d in labstat.project_dirs()], now, labstat.outside_infos(now)))
+            if path == "/login":
+                return self.send(200, html_login(now, self.may_act()), login=True)
             if path == "/app.js":
                 return self.send(200, JS, "text/javascript; charset=utf-8")
             if path == "/api/status":
@@ -1011,6 +1130,8 @@ def serve(bind, port):
         print(f"warning: dashboard listening on {bind}; make sure only your own devices can reach it "
               f"(Tailscale or your LAN), never the open internet.", file=sys.stderr)
     srv = ThreadingHTTPServer((bind, port), Handler)
+    srv.local = bind in ("127.0.0.1", "localhost", "::1")
+    threading.Thread(target=lablogin.watch, daemon=True).start()
     print(f"Agent Lab dashboard on http://{bind}:{port}/", file=sys.stderr)
     try:
         srv.serve_forever()

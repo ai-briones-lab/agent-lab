@@ -87,7 +87,7 @@ ok "no session starts while every open task is claimed and the human said nothin
 
 # --- the project layout
 mkdir -p "$T/lab/secrets"
-cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/templates" "$T/lab/"
+cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/lablogin.py" "$SRC/templates" "$T/lab/"
 : > "$T/lab/lab.conf"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$T/docker"; chmod +x "$T/docker"
 LAB_DOCKER="$T/docker" "$T/lab/lab" new demo --spec "$SRC/templates/SPEC.example.md" --no-start >/dev/null 2>&1 || fail "lab new failed"

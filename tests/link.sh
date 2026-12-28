@@ -15,7 +15,7 @@ passed=0
 ok() { passed=$((passed + 1)); echo "ok   $*"; }
 
 mkdir -p "$T/lab/projects/demo/upstream.git" "$T/home" "$T/elsewhere"
-cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/templates" "$T/lab/"
+cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/lablogin.py" "$SRC/templates" "$T/lab/"
 : > "$T/lab/lab.conf"
 cat > "$T/docker" <<'STUB'
 #!/usr/bin/env bash

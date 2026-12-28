@@ -5,6 +5,7 @@ description: How the control room brings every chat agent back when they show ne
 # A project's chat agent
 
 ## When chat agents show `needs-login`
+The user can also sign in again alone, on the dashboard under "logins"; before a login ends that is the way (`./lab chat-login --all` finds a login that still works and does nothing). `./lab login` shows when each login ends. `./lab notify on` and `off` (phone notifications before that) only when the user asks: they get an approval prompt.
 All chat agents share one claude.ai login. When it ends, `./lab status` shows them as `needs-login` and the user can open no chat from the Claude app. One command brings them all back, in two runs:
 1. `./lab chat-login --all` prints a sign-in link. Give the user the link, whole and on a line of its own, and ask for the code the browser shows them after signing in. (When the login turns out to be valid it asks for nothing and goes straight to step 2's work.)
 2. `./lab chat-login --all --code <the code>` signs in once, then makes every running chat agent use the login, and ends with one line per project. Pass those lines on.

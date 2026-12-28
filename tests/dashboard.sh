@@ -5,6 +5,7 @@ set -euo pipefail
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 T="$(mktemp -d)"
+export CLAUDE_CONFIG_DIR="$T/no-claude"   # this machine's own login, and its end date, are not under test
 PORT="${PORT:-8799}"
 trap 'kill "${SERVER:-}" 2>/dev/null || true; rm -rf "$T"' EXIT
 # The repositories made here must not take on the caller's git settings (in an agent's

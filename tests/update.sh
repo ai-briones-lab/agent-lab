@@ -22,7 +22,7 @@ passed=0
 ok() { passed=$((passed + 1)); echo "ok   $*"; }
 
 mkdir -p "$T/lab" "$T/c" "$T/i"
-cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/templates" "$SRC/worker" "$T/lab/"
+cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/lablogin.py" "$SRC/templates" "$SRC/worker" "$T/lab/"
 : > "$T/lab/lab.conf"
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
 git -C "$T/lab" init -q; git -C "$T/lab" add lab; git -C "$T/lab" commit -qm kit

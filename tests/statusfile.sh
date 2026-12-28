@@ -6,6 +6,7 @@ set -euo pipefail
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 T="$(mktemp -d)"
+export CLAUDE_CONFIG_DIR="$T/no-claude"   # this machine's own login, and its end date, are not under test
 trap 'rm -rf "$T"' EXIT
 printf '[init]\n\tdefaultBranch = main\n' > "$T/gitconfig"; export GIT_CONFIG_GLOBAL="$T/gitconfig" GIT_CONFIG_NOSYSTEM=1
 unset LAB_GIT_COAUTHOR LAB_STATUS_STALE
@@ -16,7 +17,7 @@ passed=0
 ok() { passed=$((passed + 1)); echo "ok   $*"; }
 
 mkdir -p "$T/lab/secrets"
-cp "$SRC/lab" "$SRC/labstat.py" "$SRC/labdash.py" "$T/lab/"; cp -r "$SRC/templates" "$T/lab/"
+cp "$SRC/lab" "$SRC/labstat.py" "$SRC/lablogin.py" "$SRC/labdash.py" "$T/lab/"; cp -r "$SRC/templates" "$T/lab/"
 : > "$T/lab/lab.conf"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$T/docker"; chmod +x "$T/docker"
 export LAB_DOCKER="$T/docker"

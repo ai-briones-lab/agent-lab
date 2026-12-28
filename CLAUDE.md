@@ -36,7 +36,7 @@ What a command does, what to say first and what to pass on is in a skill of this
 - `./lab files <name>`: the folder on the server where the user puts documents for a project's agents that are not in git, and what is in it. Agents read them in `/files`. You don't put documents there yourself: tell the user the path.
 - Backoff usually means usage limits or a bad token: check `./lab logs` and tell the user.
 - A chat agent in state `needs-login` (usually all of them at once: they share one claude.ai login, and the user can open no chat): `./lab chat-login --all` brings every one back. It is two runs with the user's sign-in between them, and it recreates some agents: `lab-chat-agent` first.
-- A line that starts with `WARNING`: always tell the user. `WARNING memory:` (processes killed for lack of memory): then see `lab-provision`. `WARNING start script:` (the project's own script for the start of its container failed): then see `lab-chat-agent`.
+- A line that starts with `WARNING`: always tell the user. `WARNING login:` (a Claude login ends soon): they sign in again on the dashboard, under "logins", which also works when you are signed out. `WARNING memory:` (processes killed for lack of memory): then see `lab-provision`. `WARNING start script:` (the project's own script for the start of its container failed): then see `lab-chat-agent`.
 - The user can type `/lab-status [name]` and `/lab-logs <name> [agent] [-n 40]` themselves: a plugin runs the command and shows them the raw output without calling you, so it uses no usage and you never see it. When they ask about something it showed, run the command yourself. Suggest these when they only want a quick look.
 
 ## Steer and control
