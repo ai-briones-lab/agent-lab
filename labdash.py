@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, quote, urlparse
 
 import lablogin
 import labstat
-from labstat import BIG_CONTEXT, ago, chat_text, code_repo, plural, progress_text, repo_text, session_text, short, tokens
+from labstat import BIG_CONTEXT, ago, code_repo, plural, progress_text, repo_text, session_text, short, tokens
 
 DAY = 86400
 STALL_SECONDS = 3 * 3600   # agents running, but no commit for this long
@@ -36,6 +36,7 @@ STATES = {
     "running": ("live", "●"), "chat": ("live", "●"), "done": ("done", "✓"),
     "backoff": ("warn", "▲"), "stuck": ("warn", "▲"), "needs-login": ("warn", "▲"),
     "error": ("bad", "✕"), "missing": ("bad", "✕"),
+    "turn": ("turn", "◆"), "quiet": ("idle", "◌"), "finished": ("idle", "✓"),
     "waiting": ("idle", "◌"), "starting": ("idle", "◌"), "stopping": ("idle", "◌"),
     "paused": ("idle", "❙❙"), "stopped": ("idle", "■"),
 }
@@ -62,9 +63,8 @@ h3{font-size:12px;margin:0 0 10px;font-weight:650;color:var(--mute);text-transfo
 code,.mono{font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;box-shadow:var(--shadow);min-width:0}
 .grid{display:grid;gap:14px}.stack{display:grid;gap:14px;align-content:start;min-width:0}
-.tiles{grid-template-columns:repeat(4,1fr);margin-bottom:14px}
+.tiles{grid-template-columns:repeat(3,1fr);margin-bottom:14px}
 .projects{grid-template-columns:repeat(auto-fill,minmax(min(100%,440px),1fr))}
-@media (max-width:760px){.tiles{grid-template-columns:repeat(2,1fr)}}
 @media (min-width:980px){.cols{grid-template-columns:minmax(0,3fr) minmax(0,2fr)}}
 .tile{padding:12px 14px}.tile .k{font-size:12px;color:var(--mute)}
 .tile .v{font-size:26px;font-weight:650;line-height:1.2;letter-spacing:-.01em}
@@ -76,7 +76,7 @@ font-weight:600;white-space:nowrap;--c:var(--idle);--ci:var(--mute);background:c
 .pill i{font-style:normal;font-size:9px;color:var(--ci)}
 .p-live{--c:var(--good);--ci:var(--good-ink)}.p-live i{animation:pulse 2s infinite}
 .p-done{--c:var(--series);--ci:var(--series)}.p-warn{--c:var(--warn);--ci:var(--warn-ink)}
-.p-bad{--c:var(--bad);--ci:var(--bad-ink)}
+.p-turn{--c:var(--series);--ci:var(--ink)}.p-bad{--c:var(--bad);--ci:var(--bad-ink)}
 @keyframes pulse{50%{opacity:.35}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important}}
 .bar{display:flex;gap:2px;height:8px;margin:12px 0 8px}.bar span{border-radius:4px;min-width:3px}
@@ -174,6 +174,26 @@ h2{font-size:15px}h3{font-size:12px;letter-spacing:.08em}
 .agent,.task,.commit,.msg,.alert,.ln{font-size:13px}
 .filters button{border-radius:0}#tip{border-radius:0}
 .spark path,.plot path{stroke-width:1.5}
+.said{margin:8px 0 0;overflow-wrap:anywhere}
+.sect{display:flex;justify-content:space-between;align-items:baseline;gap:12px;margin:26px 0 10px}.sect:first-child{margin-top:0}
+html .sect h2:before,html h2.plain:before{content:none}.sect span{font-size:12px;color:var(--mute)}
+.chats{margin-top:12px;border-top:1px solid var(--line)}
+.chat{padding:4px 0 10px;border-bottom:1px solid var(--line)}
+.chead{display:block;padding:8px 0 4px;min-height:44px}a.chead:hover{text-decoration:none}a.chead:hover b{text-decoration:underline}
+.chead .row{align-items:flex-start}.chead b{font-weight:650;overflow-wrap:anywhere}.chead .pill{line-height:1.55}
+.when{font-size:12px;color:var(--mute)}
+.sub{display:grid;grid-template-columns:14px minmax(0,1fr);gap:0 8px;padding:5px 0 5px 10px;margin-left:3px;border-left:1px solid var(--axis)}
+.sub i{font-style:normal;font-size:9px;line-height:20px;text-align:center;color:var(--mute)}.sub.live i{color:var(--good-ink);animation:pulse 2s infinite}
+.sub span{overflow-wrap:anywhere}.sub.end span{color:var(--mute)}
+.chat details{margin-left:3px}.chat summary,.alerts summary,.fold>summary{min-height:44px;padding:12px 0}
+.quiet{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0 12px;padding:10px 0;min-height:44px;border-bottom:1px solid var(--line)}
+.quiet .when:last-child{grid-column:1/3;overflow-wrap:anywhere}
+.fold>summary{font-size:15px;color:var(--ink)}
+.logins{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:2px 14px;min-height:44px;padding:10px 0;
+border-top:1px solid var(--line);font-size:13px}.logins .mute{font-size:12px}
+@media (max-width:600px){.agent{grid-template-columns:minmax(0,1fr) auto}.agent .pill{grid-area:1/2}
+.agent .now{grid-area:2/1/3/3;white-space:normal;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2}
+.themes a{padding:12px 1px}.themes{align-items:center}}
 .themes{padding:0 0 28px;font-size:12px;color:var(--mute);display:flex;flex-wrap:wrap;gap:2px 12px}
 .themes a.on{color:var(--ink)}.themes a.on:before{content:"["}.themes a.on:after{content:"]"}
 """
@@ -404,12 +424,9 @@ def spend(p, day=False):
     return "Spend (est.)", money(cost), f"{money(plan)} of it plan usage, not a bill" if plan > 0 else ""
 
 
-def chat_row(p, now):
-    c = p["chat"]
-    if not c:
-        return ""
-    return (f"<div class=agent><span class=who>chat <span>agent</span></span>"
-            f"<span class=now>{e(chat_text(c, now).partition(' · ')[2] or c['detail'])}</span>{pill(c['state'])}</div>")
+def has_team(p):
+    """Whether a project has, or had, a worker team: agents of its own or a task list."""
+    return bool(p["agents"] or counts(p)[2])
 
 
 def counts(p):
@@ -474,13 +491,13 @@ def attention(p, now):
     return sorted(out, key=lambda x: x[0] != "bad")
 
 
-def alerts_card(items):
-    """items: [(level, html)]"""
+def alerts_card(items, fold=99):
+    """items: [(level, html)], worst first; those after the first "fold" are folded away."""
     if not items:
         return ""
-    rows = "".join(f"<div class='alert a-{lvl}'><i>{'✕' if lvl == 'bad' else '▲'}</i><div>{text}</div></div>"
-                   for lvl, text in items)
-    return f"<section class='card alerts'>{rows}</section>"
+    rows = [f"<div class='alert a-{lvl}'><i>{'✕' if lvl == 'bad' else '▲'}</i><div>{text}</div></div>" for lvl, text in items]
+    more = f"<details id=d-alerts><summary>{len(rows) - fold} more</summary>{''.join(rows[fold:])}</details>" if len(rows) > fold else ""
+    return f"<section class='card alerts'>{''.join(rows[:fold])}{more}</section>"
 
 
 def progress_bar(p):
@@ -532,7 +549,8 @@ def eta_text(p):
 
 # ---------------------------------------------------------------- overview
 
-def project_card(p, now):
+def team_card(p, now):
+    """A project's worker team: its progress, and what each of its agents does."""
     done, doing, total = counts(p)
     name = e(p["name"])
     h = [f"<section class=card><div class=row><h2><a href='/p/{name}'>{name}</a></h2>{pill(p['state'])}</div>"]
@@ -541,7 +559,7 @@ def project_card(p, now):
         h.append(f"<div class=headline><div class=pct>{100 * done // total}%<small>{e(sub)}</small></div>"
                  f"{sparkline(p, now)}</div>")
     else:
-        h.append(f"<div class=headline><div class=mute>{e(p.get('headline') or progress_text(p))}</div></div>")
+        h.append(f"<div class=headline><div class=mute>{e(progress_text(p))}</div></div>")
     h.append(progress_bar(p))
     h.append("<div class=agents>")
     for a in p["agents"]:
@@ -552,25 +570,154 @@ def project_card(p, now):
             doing_now = f"no output for {ago(a['last_activity'], now)}"
         h.append(f"<a class=agent href='/log/{name}/{a['id']}'><span class=who>#{a['id']} <span>{e(a['role'])}</span></span>"
                  f"<span class=now>{e(doing_now)}</span>{pill('backoff' if a['stale'] else st, badge)}</a>")
-    h.append(chat_row(p, now))
-    h.append(subagents_html((p["chat"] or {}).get("status")))
     h.append("</div>")
     last = f"last commit {ago(p['commits'][0]['time'], now)} ago" if p["commits"] else "no commits yet"
     label, amount, note = spend(p)
-    tip = f" data-tip='{e(note)}'" if note else ""
     h.append(f"<div class=foot><span>{plural(p['commit_count'], 'commit')} · {e(last)}</span>"
-             f"<span class=num{tip}>{e(label.lower())} {amount} · 24h {money(p['cost_24h'])}</span></div></section>")
+             f"<span class=num>{e(label.lower())} {amount}{e(', ' + note if note else '')} · 24h {money(p['cost_24h'])}</span></div></section>")
     return "".join(h)
 
 
-def subagents_html(st):
-    """The subagents a status file names: how many are at work, and as what."""
-    if not st or not st["agents"]:
-        return ""
-    rows = "".join(f"<div class=agent><span class=who>sub <span>{e(a['role'])}</span></span>"
-                   f"<span class=now>{e(a['task'])}</span>{pill('running')}</div>" for a in st["agents"][:8])
-    more = len(st["agents"]) - 8
-    return rows + (f"<div class='mute small'>and {more} more</div>" if more > 0 else "")
+# The chats of a project, from its status file. What a chat is about is told by its title and its
+# subagents' short tasks. What was said in one is never read: this page has no password.
+
+QUIET = 600        # a subagent that wrote nothing for this long may sit in a long command, or be gone
+CHAT_ORDER = {"needs you": 0, "your turn": 1, "working": 2, "subagents working": 2, "open": 3}
+
+
+def chat_place(p):
+    """(status file or None, whether what it says still holds) for a chat agent or an outside project."""
+    if p["outside"]:
+        return p["outside"], not p["outside"]["stale"]
+    c = p["chat"] or {}
+    st = c.get("status")
+    return st, bool(st and not st["stale"] and c.get("state") == "running")
+
+
+def sub_state(a, now):
+    if a["finished"]:
+        return "finished"
+    return "quiet" if a["moved"] and now - a["moved"] >= QUIET else "working"
+
+
+def chat_state(c, now):
+    """(state for the pill, words). "your turn" is a chat whose last turn ended: whether it asked
+    something is not known. After a day of silence it no longer counts as waiting for anyone."""
+    if c["state"] == "waiting":
+        return "backoff", "needs you"
+    if c["state"] == "busy":
+        return "running", "working"
+    if any(sub_state(a, now) == "working" for a in c["agents"]):
+        return "running", "subagents working"
+    if c["state"] == "idle":
+        return ("turn", "your turn") if now - (c["active"] or c["since"] or 0) < DAY else ("quiet", "idle")
+    return "quiet", "open"
+
+
+def open_chats(p, now):
+    """The chats that are open as far as is known now, those that want the human first."""
+    st, holds = chat_place(p)
+    chats = (st["chats"] or []) if holds else []
+    return sorted(chats, key=lambda c: (CHAT_ORDER.get(chat_state(c, now)[1], 4), -(c["active"] or c["since"] or 0)))
+
+
+def sub_row(a, now):
+    state = sub_state(a, now)
+    if state == "finished":
+        when = f"finished {ago(a['moved'], now)} ago" + (f", took {dur(a['moved'] - a['started'])}" if a["started"] and a["moved"] else "")
+    elif state == "quiet":
+        when = f"nothing written for {ago(a['moved'], now)}"
+    else:
+        when = "working" + (f" for {dur(now - a['started'])}" if a["started"] else "")
+    glyph = {"finished": "✓", "quiet": "◌", "working": "●"}[state]
+    cls = {"finished": " end", "quiet": "", "working": " live"}[state]
+    return (f"<div class='sub{cls}'><i>{glyph}</i><div><span>{e(a['task'] or a['role'])}</span>"
+            f"<div class=when>{e(a['role'] + ' · ' if a['task'] else '')}{e(when)}</div></div></div>")
+
+
+def chat_block(p, c, now):
+    kind, words = chat_state(c, now)
+    title = c["title"] or ("Chat opened " + time.strftime("%a %d %b, %H:%M", time.localtime(c["started"])) if c["started"] else "Untitled chat")
+    since = c["active"] or c["since"]
+    when = f"working for {dur(now - c['since'])}" if words == "working" and c["since"] else f"last active {ago(since, now)} ago" if since else ""
+    inner = (f"<span class=row><b>{e(title)}</b>{pill(kind, words)}</span>"
+             f"<span class=when>{e(when)}{' · ' if when and c['url'] else ''}{'open in Claude ↗' if c['url'] else ''}</span>")
+    head = (f"<a class=chead href='{e(c['url'])}' target=_blank rel='noopener noreferrer'>{inner}</a>" if c["url"]
+            else f"<div class=chead>{inner}</div>")
+    alive = [a for a in c["agents"] if not a["finished"]]
+    ended = [a for a in c["agents"] if a["finished"]]
+    rows = "".join(sub_row(a, now) for a in alive)
+    if len(ended) > 2:
+        rows += (f"<details id='d-{e(p['name'])}-{e(c['id'])}'><summary>{len(ended)} subagents finished in the last hour</summary>"
+                 + "".join(sub_row(a, now) for a in ended) + "</details>")
+    else:
+        rows += "".join(sub_row(a, now) for a in ended)
+    return f"<div class=chat>{head}{rows}</div>"
+
+
+def chats_html(p, now, full=False):
+    """Every open chat with its subagents under it, or a line that says why there are none to show."""
+    st, holds = chat_place(p)
+    c = p["chat"] or {}
+    if not p["outside"] and c.get("state") != "running":
+        return f"<p class='said mute'>{e(c.get('detail') or 'The chat agent is ' + str(c.get('state')) + '.')}</p>"
+    if holds and st["chats"] is not None:
+        chats = open_chats(p, now)
+        return "<div class=chats>" + "".join(chat_block(p, x, now) for x in chats) + "</div>" if chats else "<p class='said mute'>No chat open.</p>"
+    # What is left when the chats are not told: a file that is old, or one from before they were listed.
+    n = st["sessions"] if p["outside"] else c.get("sessions")
+    bits = [f"{plural(n, 'chat')} open" if n is not None and (holds or not p["outside"]) else "Open chats not known"]
+    if st and not holds:
+        bits.append(f"last heard from {ago(st['written'], now)} ago")
+    out = f"<p class='said mute'>{e(', '.join(bits))}.</p>"
+    if holds and st["agents"]:
+        out += "<div class=chats>" + "".join(sub_row({**a, "finished": False, "started": None, "moved": None}, now) for a in st["agents"]) + "</div>"
+    for x in [] if p["outside"] else c.get("open_sessions") or []:
+        url = x["url"] if re.fullmatch(r"https://claude\.ai/code/[A-Za-z0-9_]+", x["url"]) else ""
+        out += chat_block(p, {"id": x["id"], "title": x["title"], "state": "", "started": None, "since": None, "active": None,
+                              "url": url, "agents": []}, now)
+    if full and not p["outside"] and (holds or not st):
+        out += (f"<p class='mute small'>This chat container is older than the list of chats. Recreating it brings the list, and closes "
+                f"its open chats: ./lab chat-stop {e(p['name'])}, then ./lab chat {e(p['name'])}.</p>")
+    return out
+
+
+def last_active(p):
+    st, _ = chat_place(p)
+    told = [c["active"] or 0 for c in (st or {}).get("chats") or []]
+    return max([(p["chat"] or {}).get("last_activity") or 0] + told)
+
+
+def is_quiet(p, now):
+    """A project with a chat agent and nothing going on: no chat open, nothing wrong."""
+    st, holds = chat_place(p)
+    if p["chat"]["state"] == "stopped":
+        return True
+    return holds and (not st["chats"] if st["chats"] is not None else st["sessions"] == 0)
+
+
+def chat_card(p, now):
+    st, holds = chat_place(p)
+    name, c = e(p["name"]), p["chat"]
+    badge = "" if c["state"] == "running" else pill(c["state"])
+    h = [f"<section class=card><div class=row><h2><a href='/p/{name}'>{name}</a></h2>{badge}</div>"]
+    if p.get("headline"):
+        h.append(f"<p class=said>{e(p['headline'])}</p>")
+    h.append(chats_html(p, now))
+    foot = [f"last commit {ago(p['commits'][0]['time'], now)} ago" if p["commits"] else "no commits yet"]
+    if st and st["unpushed"]:
+        foot.append(f"{plural(st['unpushed'], 'commit')} not pushed")
+    if has_team(p):
+        foot.append(f"worker team: {p['state'] if p['agents'] and p['state'] != 'chat' else 'not running'}")
+    return "".join(h) + f"<div class=foot>{''.join(f'<span>{e(x)}</span>' for x in foot)}</div></section>"
+
+
+def quiet_row(p, now):
+    seen = last_active(p)
+    state = "stopped" if p["chat"]["state"] == "stopped" else "no chat open"
+    return (f"<a class=quiet href='/p/{e(p['name'])}'><b>{e(p['name'])}</b><span class=when>"
+            f"{e(f'active {ago(seen, now)} ago' if seen else 'never used')}</span>"
+            f"<span class=when>{e(state)}{e(' · ' + p['headline']) if p.get('headline') else ''}</span></a>")
 
 
 def told_text(st, now):
@@ -581,32 +728,34 @@ def outside_card(p, now):
     """A project that lives outside the lab, drawn from its status file: nothing to open but its page."""
     st, name = p["outside"], e(p["name"])
     last = f"last commit {ago(p['commits'][0]['time'], now)} ago" if p["commits"] else "no commits told"
-    sessions = plural(st["sessions"], "session") + " open" if st["sessions"] is not None else "sessions not told"
     return (f"<section class=card><div class=row><h2><a href='/p/{name}'>{name}</a></h2>"
             f"{pill('waiting' if st['stale'] else 'outside', 'stale' if st['stale'] else 'outside')}</div>"
-            f"<div class=headline><div class=mute>{e(st['headline'] or 'no headline')}</div></div>"
-            f"<div class=agents>{subagents_html(st)}</div>"
-            f"<div class=foot><span>{e(sessions)} · {e(last)}</span><span class=num>{e(told_text(st, now))}</span></div></section>")
+            f"<p class=said>{e(st['headline'] or 'no headline')}</p>{chats_html(p, now)}"
+            f"<div class=foot><span>{e(last)}</span><span class=num>{e(told_text(st, now))}</span></div></section>")
 
 
 def html_outside(p, now):
     st, name = p["outside"], e(p["name"])
-    facts = [("Sessions", "not told" if st["sessions"] is None else str(st["sessions"]), "open now"),
-             ("Subagents", str(len(st["agents"])), "at work"),
-             ("Commits", str(p["commit_count"]), f"last {ago(p['commits'][0]['time'], now)} ago" if p["commits"] else "none told"),
+    facts = [("Commits", str(p["commit_count"]), f"last {ago(p['commits'][0]['time'], now)} ago" if p["commits"] else "none told"),
              ("Status file", ago(st["written"], now) + " ago", "stale: nothing newer arrived" if st["stale"] else "up to date")]
     if st["unpushed"]:
         facts.append(("Not pushed", str(st["unpushed"]), "commits"))
-    cells = "".join(f"<div><div class=k>{e(k)}</div><div class=v>{e(v)}</div><div class=k>{e(sub)}</div></div>" for k, v, sub in facts)
     body = (f"<div class='grid cols'><div class=stack><section class=card><div class=row><h2>{name}</h2>"
             f"{pill('waiting' if st['stale'] else 'outside', 'stale' if st['stale'] else 'outside')}</div>"
-            f"<p>{e(st['headline'] or 'No headline in its status file.')}</p><div class=hero><div class=facts>{cells}</div></div>"
+            f"<p class=said>{e(st['headline'] or 'No headline in its status file.')}</p>{chats_html(p, now, True)}"
+            f"<div class=facts style='margin-top:14px'>{fact_cells(facts)}</div>"
             f"<p class='mute small'>This project lives outside the lab. The lab shows what its status file says and can do nothing to it.</p>"
-            f"</section></div><div class=stack>"
-            + (f"<section class=card><h3>Subagents</h3><div class=agents>{subagents_html(st)}</div></section>" if st["agents"] else "")
-            + repos_card(st, now) + commits_card(p, now) + "</div></div>")
+            f"</section></div><div class=stack>" + repos_card(st, now) + commits_card(p, now) + "</div></div>")
     crumbs = f"<a href='/'><span class=logo></span>Agent Lab</a><span class=sep>/</span>{name}"
     return page(f"{p['name']} · Agent Lab", crumbs, body, 20)
+
+
+def fact_cells(facts):
+    return "".join(f"<div><div class=k>{e(k)}</div><div class=v>{e(v)}</div><div class=k>{e(sub)}</div></div>" for k, v, sub in facts)
+
+
+def section(title, note=""):
+    return f"<div class=sect><h2>{e(title)}</h2><span>{e(note)}</span></div>"
 
 
 def html_overview(projects, now, outside=()):
@@ -614,37 +763,44 @@ def html_overview(projects, now, outside=()):
              for p in projects for lvl, text in attention(p, now)]
     notes += [(lvl, f"<b><a href='/login'>logins</a></b> · {e(text)}") for lvl, text in login_notes(now)]
     notes.sort(key=lambda x: x[0] != "bad")
-    live = [p for p in projects if p["state"] in ("running", "stuck")]
-    day, day_plan = sum(p["cost_24h"] for p in projects), sum(p["cost_plan_24h"] for p in projects)
-    all_plan = day_plan > 0 and day_plan >= day - 0.005
-    day_note = "at API prices, not a bill" if all_plan else f"{money(day_plan)} of it plan usage" if day_plan > 0 else ""
-    agents = [a for p in live for a in p["agents"]]
-    working = sum(1 for a in agents if a["state"] == "running" and not a["stale"])
-    done = sum(counts(p)[0] for p in projects)
-    total = sum(counts(p)[2] for p in projects)
-    states = {}
-    for p in projects:
-        states[p["state"]] = states.get(p["state"], 0) + 1
-    mix = ", ".join(f"{n} {s}" for s, n in sorted(states.items(), key=lambda x: -x[1]))
-    attn = (f"<div class=v>{len(notes)}</div><div class=s>{'see below' if notes else ''}</div>" if notes
-            else "<div class='v ok'>✓</div><div class=s>all clear</div>")
-    body = ["<div class='grid tiles'>",
-            f"<div class='card tile'><div class=k>Projects</div><div class=v>{len(projects)}</div><div class=s>{e(mix)}</div></div>",
-            f"<div class='card tile'><div class=k>Agents working</div><div class=v>{working}<small> / {len(agents)}</small></div>"
-            f"<div class=s>in {plural(len(live), 'active project')}</div></div>",
-            f"<div class='card tile'><div class=k>{'Plan usage' if all_plan else 'Spend'}, last 24h</div><div class=v>{money(day)}</div>"
-            f"<div class=s>{e(day_note + ' · ' if day_note else '')}est. {money(sum(p['cost'] for p in projects))} all time"
-            f" · {done}/{total} tasks</div></div>",
-            f"<div class='card tile'><div class=k>Needs attention</div>{attn}</div></div>",
-            alerts_card(notes)]
+    everywhere = [c for p in [*projects, *outside] for c in open_chats(p, now)]
+    said = [chat_state(c, now)[1] for c in everywhere]
+    turn = sum(w in ("your turn", "needs you") for w in said)
+    subs = sum(sub_state(a, now) == "working" for c in everywhere for a in c["agents"])
+    # Containers from before the chats were listed tell only how many subagents there are.
+    subs += sum(len(chat_place(p)[0]["agents"]) for p in [*projects, *outside] if chat_place(p)[1] and chat_place(p)[0]["chats"] is None)
+
+    def tile(k, v, note):
+        return f"<div class='card tile'><div class=k>{k}</div><div class=v>{v}</div><div class=s>{note}</div></div>"
+
+    body = ["<div class='grid tiles'>", tile("Chats working", sum("working" in w for w in said), f"of {len(said)} open"),
+            tile("Your turn", turn, "for you" if turn else "nothing waits"), tile("Subagents", subs, "working now"), "</div>",
+            alerts_card(notes, fold=min(3, max(1, sum(lvl == "bad" for lvl, _ in notes))))]
     if not projects:
         body.append("<section class=card>No projects yet. Ask the control room to start one.</section>")
-    rank = {"stuck": 0, "running": 1, "chat": 2, "paused": 3, "stopped": 4, "done": 5}
-    body.append("<div class='grid projects'>" + "".join(
-        project_card(p, now) for p in sorted(projects, key=lambda p: (rank.get(p["state"], 9), p["name"]))) + "</div>")
+    chats = [p for p in projects if p["chat"]]
+    busy = sorted((p for p in chats if not is_quiet(p, now)), key=lambda p: (not open_chats(p, now), -last_active(p), p["name"]))
+    quiet = sorted((p for p in chats if is_quiet(p, now)), key=lambda p: (-last_active(p), p["name"]))
+    if chats:
+        body.append(section("Chats"))
+        body.append("<div class='grid projects'>" + "".join(chat_card(p, now) for p in busy) + "</div>" if busy
+                    else "<p class=mute>No chat is open in any project.</p>")
     if outside:
-        body.append("<h3 class=mute style='margin:18px 2px 8px'>Outside the lab</h3><div class='grid projects'>"
-                    + "".join(outside_card(p, now) for p in outside) + "</div>")
+        body.append(section("Outside the lab") + "<div class='grid projects'>" + "".join(outside_card(p, now) for p in outside) + "</div>")
+    if quiet:
+        body.append(section("Quiet projects") + "".join(quiet_row(p, now) for p in quiet))
+    rank = {"stuck": 0, "running": 1, "paused": 2, "stopped": 3, "done": 4}
+    teams = sorted((p for p in projects if has_team(p) or not p["chat"]), key=lambda p: (rank.get(p["state"], 9), p["name"]))
+    live = [p for p in teams if p["state"] in ("running", "stuck")]
+    rest = [p for p in teams if p not in live]
+    if live:
+        agents = [a for p in live for a in p["agents"]]
+        working = sum(1 for a in agents if a["state"] == "running" and not a["stale"])
+        body.append(section("Worker teams", f"{working} of {plural(len(agents), 'agent')} working")
+                    + "<div class='grid projects'>" + "".join(team_card(p, now) for p in live) + "</div>")
+    if rest:
+        body.append(f"<details class=fold id=d-teams><summary>{plural(len(rest), 'worker team')} not running</summary><div class='grid projects'>"
+                    + "".join(team_card(p, now) for p in rest) + "</div></details>")
     return page("Agent Lab", "<span class=logo></span>Agent Lab", "".join(body), 20, notes)
 
 
@@ -658,6 +814,17 @@ def login_notes(now):
             out.append(("bad" if l["state"] in ("ended", "missing") else "warn",
                         f"{what}: {lablogin.text(l)}. Sign in again under logins."))
     return out
+
+
+def login_line(now):
+    """The foot of every page: where to sign in again, and how long that can wait."""
+    order = ("ended", "missing", "anyday", "soon", "unknown", "ok")
+    l = min(lablogin.logins(now), key=lambda l: (order.index(l["state"]), l["ends"] or 0))
+    who = "lab server" if l["target"] == "lab" else "chat agents"
+    says = (f"good until {lablogin.date(l['ends'] - lablogin.EARLY)}" if l["state"] == "ok" else f"{who}: {lablogin.text(l)}")
+    calm = l["state"] in ("ok", "unknown") or (l["state"] == "missing" and l["target"] == "lab")   # as login_notes
+    warn = "" if calm else pill("error" if l["state"] in ("ended", "missing") else "backoff", "sign in again")
+    return f"<a class=logins href='/login'><span>Claude logins →</span>{warn}<span class=mute>{e(says)}</span></a>"
 
 
 TOKEN = rnd.token_urlsafe(32)   # in every form of /login: another site can send a form here, but cannot read this
@@ -702,6 +869,23 @@ def html_login(now, refused="", said=""):
 
 # ---------------------------------------------------------------- project page
 
+def chat_hero(p, now):
+    """The top of a project with a chat agent: its headline, every open chat, and a few facts."""
+    c, (st, _) = p["chat"], chat_place(p)
+    seen = last_active(p)
+    facts = [("Last active", f"{ago(seen, now)} ago" if seen else "never", "in any chat"),
+             ("Commits", str(p["commit_count"]), f"last {ago(p['commits'][0]['time'], now)} ago" if p["commits"] else "none yet")]
+    if st and st["unpushed"] is not None:
+        facts.append(("Not pushed", plural(st["unpushed"], "commit"), plural(st["dirty"] or 0, "file") + " not committed"))
+    if st:
+        facts.append(("Told", f"{ago(st['written'], now)} ago", "stale" if st["stale"] else "about once a minute"))
+    if c["model"]:
+        facts.append(("Model", c["model"], "of new chats"))
+    return (f"<section class=card><div class=row><h2>{e(p['name'])}</h2>{'' if c['state'] == 'running' else pill(c['state'])}</div>"
+            + (f"<p class=said>{e(p['headline'])}</p>" if p.get("headline") else "") + chats_html(p, now, True)
+            + f"<div class=facts style='margin-top:14px'>{fact_cells(facts)}</div></section>")
+
+
 def hero(p, now):
     done, doing, total = counts(p)
     pct = 100 * done // total if total else 0
@@ -718,22 +902,16 @@ def hero(p, now):
                       (eta_text(p) or "no pace yet").replace(" left", "") if p["state"] == "running" else p["state"],
                       f"{rate:.1f} tasks/hour lately" if rate and p["state"] == "running" else f"{doing} in progress"))
     running = sum(1 for a in p["agents"] if a["state"] == "running")
-    if p["agents"] or not p["chat"]:
+    if p["agents"]:
         facts.append(("Agents", f"{running} of {len(p['agents'])} running", p["model"] or "default model"))
-    if p["chat"]:
-        c = p["chat"]
-        facts.append(("Chat agent", c["state"] if c["sessions"] is None else plural(c["sessions"], "session") + " open",
-                      f"last active {ago(c['last_activity'], now)} ago" if c["last_activity"] else c["model"]))
     facts.append(("Commits", f"{p['commit_count']}",
                   f"last {ago(p['commits'][0]['time'], now)} ago" if p["commits"] else "none yet"))
     label, amount, note = spend(p)
     facts.append((label, amount, note or f"{money(p['cost_24h'])} in the last 24h"))
     if p["created"]:
         facts.append(("Started", ago(p["created"], now) + " ago", time.strftime("%a %d %b, %H:%M", time.localtime(p["created"]))))
-    cells = "".join(f"<div><div class=k>{e(k)}</div><div class=v>{e(v)}</div><div class='k'>{e(s)}</div></div>"
-                    for k, v, s in facts)
-    return (f"<section class=card><div class=row><h2>{e(p['name'])}</h2>{pill(p['state'])}</div>"
-            f"<div class=hero style='margin-top:14px'>{ring}<div class=facts>{cells}</div></div>{progress_bar(p)}</section>")
+    return (f"<section class=card><div class=row><h2{' class=plain' if p['chat'] else ''}>{e('Worker team' if p['chat'] else p['name'])}</h2>{pill(p['state'])}</div>"
+            f"<div class=hero style='margin-top:14px'>{ring}<div class=facts>{fact_cells(facts)}</div></div>{progress_bar(p)}</section>")
 
 
 def burnup(p, now):
@@ -853,6 +1031,8 @@ def tasks_card(p):
 
 def agents_card(p, now):
     name = e(p["name"])
+    if not p["agents"]:
+        return ""
     h = ["<section class=card><h3>Agents</h3>"]
     for a in p["agents"]:
         st = a["state"]
@@ -872,11 +1052,6 @@ def agents_card(p, now):
                  f"<span class='mute small'>· {e(meta)}</span></span>{pill('backoff' if a['stale'] else st, badge)}</div>"
                  f"<div class='acts mono'>{''.join(lines)}</div>"
                  f"<div class=small style='margin-top:4px'><a href='/log/{name}/{a['id']}' style='color:var(--series)'>Open log →</a></div></div>")
-    if p["chat"]:
-        c = p["chat"]
-        h.append(f"<div class=acard><div class=row><span><b>chat</b> agent <span class='mute small'>· {e(c['model'])}</span></span>"
-                 f"{pill(c['state'])}</div><div class='acts mono'><div>{e(chat_text(c, now))}</div></div>"
-                 f"<div class=agents>{subagents_html(c.get('status'))}</div></div>")
     h.append("</section>")
     return "".join(h)
 
@@ -930,8 +1105,8 @@ def html_project(p, now):
     name = e(p["name"])
     tail = (f"<section class=card><h3>NOTES.md</h3><details id='d-{name}-notes'><summary>Show the last lines</summary>"
             f"<pre>{e(p['notes_tail'])}</pre></details></section>" if p["notes_tail"] else "")
-    body = (alerts_card(notes) + "<div class='grid cols'><div class=stack>" + hero(p, now) + burnup(p, now)
-            + timeline(p, now) + tasks_card(p) + "</div><div class=stack>" + agents_card(p, now) + resources_card(p) + messages_card(p)
+    body = (alerts_card(notes) + "<div class='grid cols'><div class=stack>" + (chat_hero(p, now) if p["chat"] else "")
+            + (hero(p, now) + burnup(p, now) + timeline(p, now) + tasks_card(p) if has_team(p) or not p["chat"] else "") + "</div><div class=stack>" + agents_card(p, now) + resources_card(p) + messages_card(p)
             + repos_card((p["chat"] or {}).get("status"), now) + commits_card(p, now) + tail + "</div></div>")
     crumbs = f"<a href='/'><span class=logo></span>Agent Lab</a><span class=sep>/</span>{name}"
     return page(f"{p['name']} · Agent Lab", crumbs, body, 20, notes)
@@ -991,7 +1166,7 @@ def page(title, crumbs, body, refresh, notes=()):   # refresh 0: a page that mus
             f"<link rel=icon href=\"data:image/svg+xml,{icon}\"><title>{e(title)}</title><style>{CSS}</style></head>"
             f"<body><div class=top><div class=wrap><div class=crumbs>{crumbs}</div>"
             f"<span id=live>updated {time.strftime('%H:%M:%S')}</span></div></div>"
-            f"<div class=wrap><main{'' if refresh else ' data-still'}>{body}</main><nav class=themes aria-label=Theme><span>theme</span>{picker}<a href='/login'>logins</a></nav></div><script src='/app.js'></script></body></html>")
+            f"<div class=wrap><main{'' if refresh else ' data-still'}>{body}</main>{login_line(time.time())}<nav class=themes aria-label=Theme><span>theme</span>{picker}</nav></div><script src='/app.js'></script></body></html>")
 
 
 _cache, _cache_lock = {}, threading.Lock()

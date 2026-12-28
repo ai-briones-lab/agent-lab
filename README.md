@@ -23,9 +23,9 @@ It copies the setup Anthropic described in [Building a C compiler with a team of
 
 The pictures show a lab with made-up projects (`tests/fixtures.py`), not a real one.
 
-**The dashboard.** What needs your attention comes first, then every project with its progress, its agents and what each one is doing right now.
+**The dashboard.** What needs your attention comes first, then every project's open chats: which one works, which one has ended its turn and is yours, a link that opens it in the Claude app, and under each chat the subagents it started, with those that finished in the last hour. Worker teams follow, with their progress and what each agent is doing.
 
-![The dashboard's overview: four figures, the list of what needs attention, and one block per project](docs/img/overview.png)
+![The dashboard's overview: how many chats work and how many are yours, what needs attention, and each project's open chats with their subagents](docs/img/overview.png)
 
 **One project.** Progress and pace, tasks done over time, each agent's last 24 hours of sessions and commits, the task list, your messages and the latest commits.
 
@@ -84,7 +84,7 @@ The pictures show a lab with made-up projects (`tests/fixtures.py`), not a real 
    ./lab dashboard            # listens on 127.0.0.1:8787
    tailscale serve --bg 8787  # private HTTPS URL, only reachable from your tailnet
    ```
-   Put the URL in `LAB_DASHBOARD_URL` in `lab.conf` so the control room can hand it to you. The dashboard changes nothing in a project (its one page that acts is `logins`, see "When a Claude login ends") and updates live: what needs your attention, progress and pace per project, each agent's last day of sessions and commits, the task list, and a log that follows along. It comes in six themes, chosen at the foot of each page and kept in a cookie of your browser. To try it without agents: `python3 tests/fixtures.py /tmp/fakelab && LAB_ROOT=/tmp/fakelab LAB_DOCKER=/tmp/fakelab/docker python3 labstat.py serve`.
+   Put the URL in `LAB_DASHBOARD_URL` in `lab.conf` so the control room can hand it to you. The dashboard changes nothing in a project (its one page that acts is `logins`, see "When a Claude login ends") and updates live: what needs your attention, the open chats with their subagents, progress and pace per worker team, each agent's last day of sessions and commits, the task list, and a log that follows along. It comes in six themes, chosen at the foot of each page and kept in a cookie of your browser. To try it without agents: `python3 tests/fixtures.py /tmp/fakelab && LAB_ROOT=/tmp/fakelab LAB_DOCKER=/tmp/fakelab/docker python3 labstat.py serve`.
 
 7. **Optional: start at boot.** `./setup.sh --systemd` installs user services for the control room and the dashboard. Then run `sudo loginctl enable-linger $USER` so they keep running when you're logged out. Agent containers restart by themselves (`--restart unless-stopped`).
 
@@ -219,6 +219,7 @@ The dashboard and `./lab status` only observe. Of a chat agent's folder they see
 - `on_start` is optional: how the project's start script went at the last start of the container, with `state` (`running`, `ok`, `failed` or `timeout`), `at` (when it was started, seconds since 1970), `code` (its exit code) and `seconds` (how long it took).
 - `steering_bytes` and `state_lines` are optional: the size of what every session of the agent reads at its start beyond the lab's own block (the workspace's `CLAUDE.md`, rules without `paths:`, the index of its memory folder), and the length of `.planning/STATE.md`. Past 12000 bytes or 40 lines, `./lab status` and the dashboard say so: these files only grow unless the agent tidies them (its skill `tidy`), and old lines in them mislead it.
 - `branch`, `commit_count`, `unpushed`, `dirty` and `agents` are optional. `dirty` is the number of files changed and not committed. `agents` lists the subagents at work right now, each with a `role` and a short `task`.
+- `chats` is optional: the chats open right now, at most twenty, each with an `id`, a `title`, its `state` (`busy`, `idle` or `waiting`), `started`, `since` (when the state changed) and `active` (when it last wrote; all in seconds since 1970), a `link` (its id in the Claude app, `session_...`) and its own `agents`: `role`, `task`, `finished`, `started` and `moved` (when it last wrote). Without the field the dashboard says how many chats are open and not which. A chat's title and its subagents' short tasks are shown; what was said in it is never in the file, because the dashboard has no password.
 - `repos` is optional: the project's further repositories (see "Several repositories in one project"), at most twenty, each with a `name` (letters, digits, dots, dashes and underscores) and the same `branch`, `commit_count`, `unpushed`, `dirty` and `commits` as the code's. A project that has any is shown with one line per repository, the code's first.
 - A file older than five minutes (`LAB_STATUS_STALE`, in seconds, in the dashboard's environment) is shown as stale, with its age and what it last said: that is not an error. A file that is not valid, larger than 256 kB or a link is ignored, and every field is checked and shown as text.
 - A file named like a project of the lab is ignored: the lab's own projects are not replaced from outside.
@@ -231,7 +232,7 @@ A claude.ai login has a fixed last date, about a month after the sign-in. Using 
 
 - `./lab login` shows when each ends. `./lab status` and the dashboard warn from `LAB_LOGIN_WARN` days (7) before the last date.
 - **A notification on your phone:** `./lab notify on` makes a private topic at [ntfy.sh](https://ntfy.sh); subscribe to it in the app "ntfy", then `./lab notify test`. The dashboard, while it runs, sends one message per login when the warning starts, one when the login can end any day, and one when it has ended. They pass through that service, whoever knows the topic can read them, and they say only which login and which dates. `./lab notify on https://your.server/topic` uses a server of your own, `off` stops them. Nothing is sent until you turn it on.
-- **Signing in again from the dashboard:** the link `logins` at the foot of every page. It gives a sign-in link and takes the code claude.ai shows. No Claude has to be signed in for it, nor any container running, and the old login stays in use until the new one is complete, so do it before the end. The same page can restart the control room. In a terminal: `./lab login agents` or `./lab login lab`.
+- **Signing in again from the dashboard:** the line `Claude logins` at the foot of every page, which also says how long the login is good. It gives a sign-in link and takes the code claude.ai shows. No Claude has to be signed in for it, nor any container running, and the old login stays in use until the new one is complete, so do it before the end. The same page can restart the control room. In a terminal: `./lab login agents` or `./lab login lab`.
 
 The dashboard has no password: whoever can open it can use this page and put the lab on another Claude account. It therefore works only while the dashboard listens on `127.0.0.1` (reached through `tailscale serve` or an SSH tunnel), under `localhost`, an IP address, a `*.ts.net` name, or the name in `LAB_DASHBOARD_URL`.
 

@@ -27,7 +27,7 @@ lab chat demo >/dev/null 2>&1 || fail "lab chat failed"
 NOW="$(date +%s)"
 
 # --- the container's side: the file is made from the clone, the sessions and the agent's line
-fns="$(sed -n '/^  write_status() {$/,/^  }$/p' "$SRC/worker/loop.sh")"
+fns="$(sed -n '/^  open_chats() {$/,/^  }$/p; /^  write_status() {$/,/^  }$/p' "$SRC/worker/loop.sh")"
 [[ "$fns" == *"write_status() {"* ]] || fail "write_status not found in worker/loop.sh"
 eval "$fns"
 git clone -q -b main "$P/work/repo" "$T/work/repo"
@@ -51,6 +51,33 @@ rm -rf "$T/work/.planning" "$S" "$T/logs/remote-control.log"; box write_status
 [ "$(jq -c '[.headline, .sessions, .agents]' "$F")" = '["",null,[]]' ] || fail "a place without headline, sessions or subagents is not told as such: $(cat "$F")"
 grep -q 'n % 4)) != 0 \] || write_status' "$SRC/worker/loop.sh" || fail "the status file is not written again while the container runs"
 ok "a chat container writes its status file: commits, unpushed, sessions, subagents at work, the agent's headline"
+
+# --- the chats: one per running session, with the subagents it started
+C="$H/.claude/sessions"; A=aaaaaaaa-0000-4000-8000-000000000001; B=aaaaaaaa-0000-4000-8000-000000000002; D=aaaaaaaa-0000-4000-8000-000000000003
+mkdir -p "$C" "$T/proc/11" "$T/proc/12" "$T/proc/13"
+sess() { printf '{"pid":%s,"procStart":"%s","kind":"interactive","sessionId":"%s","status":"%s","startedAt":%s000,"statusUpdatedAt":%s000,"bridgeSessionId":%s,"name":"work-ab"}' "$@" > "$C/$1.json"; }
+born() { echo "$1 (my claude) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 $2 0" > "$T/proc/$1/stat"; }
+sess 11 500 "$A" busy "$NOW" "$NOW" '"session_01Abc"'; born 11 500
+sess 12 600 "$B" idle "$NOW" "$NOW" null; born 12 600
+sess 13 700 "$D" busy "$NOW" "$NOW" null; born 13 999      # the number was given to another process
+sess 14 800 "$D" busy "$NOW" "$NOW" null                   # the process is gone
+S="$H/.claude/projects/-work/$A/subagents"; mkdir -p "$S" "$H/.claude/projects/-work/$B" "$T/logs/sessions"
+echo '{"lastPrompt":"secret words"}' > "$H/.claude/projects/-work/$A.jsonl"
+echo '{"customTitle":"Tag \"names\""}' > "$H/.claude/projects/-work/$B/custom-title.json"
+echo 'Photo import' > "$T/logs/sessions/x.title"; echo 'https://claude.ai/code/session_01Abc' > "$T/logs/sessions/x.url"
+sub() { echo "{\"agentType\":\"tester\",\"description\":\"$2\"$3}" > "$S/agent-$1.meta.json"; echo '{}' > "$S/agent-$1.jsonl"; touch -d "$4" "$S/agent-$1.jsonl"; }
+sub 1 "at work" "" now; sub 2 "in a long command" "" '20 minutes ago'; sub 3 "finished" ',"finished":true' '5 minutes ago'; sub 4 "long gone" "" '2 hours ago'
+export PROC="$T/proc"; box write_status || fail "write_status failed with chats"
+[ "$(jq -c '[.sessions, (.chats[] | [.id, .title, .state, .link])]' "$F")" = "[2,[\"$A\",\"Photo import\",\"busy\",\"session_01Abc\"],[\"$B\",\"Tag \\\"names\\\"\",\"idle\",\"\"]]" ] \
+  || fail "the chats are not exactly those whose process runs, with title, state and link: $(jq -c .chats "$F")"
+[ "$(jq -c '[.chats[0].agents[] | [.task, .finished]]' "$F")" = '[["at work",false],["in a long command",false],["finished",true]]' ] || fail "a chat's subagents: $(jq -c '.chats[0].agents' "$F")"
+[ "$(jq '.chats[0] | .since == '"$NOW"' and .started == '"$NOW"' and (.active >= '"$NOW"') and (.agents[1].moved < '"$NOW"')' "$F")" = true ] || fail "a chat's times: $(jq -c '.chats[0]' "$F")"
+! grep -q 'secret words' "$F" || fail "what was said in a chat reached the status file"
+rm -rf "$C"/*; box write_status
+[ "$(jq -c '[.sessions, .chats]' "$F")" = '[0,[]]' ] || fail "no chat open is not told as such: $(cat "$F")"
+rm -rf "$C" "$S" "$T/logs/sessions"; box write_status
+[ "$(jq -c '[.sessions, has("chats")]' "$F")" = '[null,false]' ] || fail "chats that cannot be known are told as none: $(cat "$F")"
+ok "a chat container lists its open chats with state, link and subagents, not dead ones and nothing that was said"
 
 # --- the lab's side: ./lab status shows what the file tells
 status_file() { # status_file <path> <written> [jq filter]: the file above, as if written then
@@ -89,7 +116,7 @@ status_file "$P/logs/chat/status.json" "$((NOW - 3600))"
 out="$(lab status demo 2>&1)"
 [[ "$out" == *"as of 1h00m ago (stale)"* && "$out" == *"Second thing"* ]] || fail "an old file is not shown as stale, with what it told: $out"
 # The agent's container writes that folder: nothing in the file is trusted beyond text to show.
-printf '{"format":1,"name":"../x","written":"soon","headline":["a"],"sessions":-4,"commits":[{"sha":"<b>","time":1},"x",{"sha":"abc1234","time":%s,"author":7,"subject":"<script>alert(1)</script>"}],"agents":"many","unpushed":1e99}' "$NOW" > "$P/logs/chat/status.json"
+printf '{"format":1,"name":"../x","written":"soon","headline":["a"],"sessions":-4,"commits":[{"sha":"<b>","time":1},"x",{"sha":"abc1234","time":%s,"author":7,"subject":"<script>alert(1)</script>"}],"agents":"many","chats":[7,{"id":"<i>","title":["x"],"state":"<b>","link":"session_01Abc/../x","agents":[3,{"task":5}]}],"unpushed":1e99}' "$NOW" > "$P/logs/chat/status.json"
 out="$(lab status demo 2>&1)" || fail "a malformed status file breaks lab status: $out"
 [[ "$out" == *"abc1234"* && "$out" != *"<b>"* && "$out" != *"not pushed"* && "$out" != *subagent* ]] || fail "a malformed file is not reduced to its valid parts: $out"
 for bad in 'not json' '[1]' '{"format":2,"commits":[{"sha":"abc1234","time":9999999999,"subject":"other format"}]}'; do
@@ -120,6 +147,9 @@ if lab chat-stop ankivm >/dev/null 2>&1 || lab stop ankivm >/dev/null 2>&1 || la
 ok "a project outside the lab is listed from its status file, read-only, stale when the file is old"
 
 # --- the dashboard draws both
+# A container that runs: the subagents of a stopped one are not shown, whatever its last file said.
+printf '#!/usr/bin/env bash\n[[ "$*" != *label=lab.project=demo* ]] || printf "chat\\tlab-demo-chat\\trunning\\tUp 2 hours\\t\\n"\n' > "$T/docker"
+echo '{"state":"running","detail":"","since":1}' > "$P/logs/chat/state.json"
 status_file "$P/logs/chat/status.json" "$NOW" '.headline = "Parser <i>half</i> done" | .agents = [{"role":"tester","task":"suite <x>"}]'
 status_file "$L/status/ankivm.json" "$NOW" '.name = "ankivm" | .headline = "Deck export <b>works</b>" | .agents = [{"role":"importer","task":"media"}] | .sessions = 1'
 page() { (cd "$L" && LAB_ROOT="$L" python3 -c '
@@ -135,7 +165,7 @@ else:
 ' "$1"); }
 html="$(page /)" || fail "the overview failed"
 [[ "$html" == *"Outside the lab"*"/p/ankivm"*"Deck export &lt;b&gt;works&lt;/b&gt;"*"importer"* ]] || fail "the overview does not draw the outside project, or does not escape its text"
-[[ "$html" == *"Parser &lt;i&gt;half&lt;/i&gt; done"*"tester"*"suite &lt;x&gt;"* ]] || fail "the overview does not draw the chat agent's headline and subagents, escaped"
+[[ "$html" == *"Parser &lt;i&gt;half&lt;/i&gt; done"*"suite &lt;x&gt;"*"tester"* ]] || fail "the overview does not draw the chat agent's headline and subagents, escaped"
 [[ "$html" != *"<b>works"* && "$html" != *"<i>half"* ]] || fail "text from a status file reached the page unescaped"
 html="$(page ankivm)" || fail "the outside project's page failed"
 [[ "$html" == *"lives outside the lab"* && "$html" == *"Second thing"* && "$html" == *"importer"* ]] || fail "the outside project's page does not show its commits and subagents"

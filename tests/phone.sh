@@ -23,4 +23,4 @@ for path in / /p/pixel-quest; do
     && fail "$path: a fixed width wider than a 390px phone" || true
   echo "ok   $path: viewport tag and phone layout"
 done
-grep -Eq 'grid-template-columns:repeat\(2,1fr\)' "$T/page" || fail "phone: tiles do not drop to 2 columns"
+grep -Eq '\.chead\{[^}]*min-height:44px' "$T/page" || fail "phone: a chat's row is too small to tap"

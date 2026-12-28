@@ -294,6 +294,27 @@ def chat_project(root, name, *, age_h, sessions=1, model="claude-fable-5-2"):
     (root / "docker.d" / name).write_text(f"chat\tlab-{name}-chat\trunning\tUp 2 hours\t\n")
 
 
+def sub(role, task, started_min, moved_s, finished=False):
+    return {"role": role, "task": task, "finished": finished, "started": NOW - started_min * 60, "moved": NOW - moved_s}
+
+
+def told(root, name, headline, chats, unpushed=0, written=NOW - 25, where=None):
+    """The status file a chat container writes about itself (worker/loop.sh, write_status)."""
+    f = where or root / "projects" / name / "logs" / "chat" / "status.json"
+    f.parent.mkdir(exist_ok=True)
+    f.write_text(json.dumps({
+        "format": 1, "name": name, "written": written, "headline": headline, "sessions": len(chats), "branch": "main",
+        "commit_count": 87, "unpushed": unpushed, "dirty": 1, "repos": [], "chats": chats,
+        "commits": [{"sha": "4e9e667", "time": NOW - 1500, "author": f"{name}/agent-0", "subject": "Scale ingredients by servings"}],
+        "agents": [{"role": a["role"], "task": a["task"]} for c in chats for a in c["agents"] if not a["finished"]]}))
+
+
+def chat(n, title, state, opened_min, active_s, agents=(), link=True):
+    return {"id": f"0000000{n}-0000-4000-8000-000000000000", "title": title, "state": state, "started": NOW - opened_min * 60,
+            "since": NOW - active_s - (700 if state == "busy" else 0), "active": NOW - active_s,
+            "link": f"session_01Fixture{n}" if link else "", "agents": list(agents)}
+
+
 def build(root, evil=False):
     root = Path(root)
     (root / "projects").mkdir(parents=True)
@@ -306,6 +327,25 @@ def build(root, evil=False):
     project(root, "tiny-db", age_h=70, roles=["builder", "builder", "tester", "docs"], tasks=TINYDB, done=30,
             state="done", last_commit_min=11 * 60, seed=5, model="claude-opus-5-5", layout="dir", auth="plan")
     chat_project(root, "house-docs", age_h=30)
+    # Projects whose chat containers list their chats: at work, waiting, quiet, stopped.
+    chat_project(root, "recipe-box", age_h=200)
+    told(root, "recipe-box", "Import from photos works; waits for your word on the tag names", unpushed=2, chats=[
+        chat(1, "Import recipes from photos", "busy", 95, 8, [
+            sub("general-purpose", "Test the importer on forty handwritten cards and list what it misreads", 9, 5),
+            sub("Explore", "Find every caller of the unit converter", 3, 11),
+            sub("reviewer", "Review the photo upload", 31, 840),
+            sub("tester", "Run the parser suite", 50, 1300, True)]),
+        chat(2, "Tag names", "idle", 300, 2600, [
+            sub("Explore", f"Look at how others name tags, part {i}", 70, 2700 + i, True) for i in (1, 2, 3)]),
+        chat(3, "", "idle", 60 * 50, 86400 * 2, link=False)])
+    chat_project(root, "garden-bot", age_h=400)
+    told(root, "garden-bot", "Watering plan is live", [chat(4, "Frost warning", "idle", 200, 700)])
+    chat_project(root, "tax-helper", age_h=900)
+    told(root, "tax-helper", "2026 forms are done", [])
+    chat_project(root, "old-blog", age_h=2000)
+    told(root, "old-blog", "Moved to the new host", [chat(5, "Left open", "busy", 900, 7200, [sub("builder", "Left behind", 130, 7200)])],
+         written=NOW - 7200)
+    (root / "docker.d" / "old-blog").write_text("chat\tlab-old-blog-chat\texited\tExited (0) 2 hours ago\t\n")
     # Both worker credentials are stored (fake ones), and the plan is the one in use.
     (root / "secrets").mkdir()
     (root / "secrets" / "worker.env").write_text("CLAUDE_CODE_OAUTH_TOKEN=fake-plan-token\nANTHROPIC_API_KEY=fake-api-key\n")
@@ -315,6 +355,8 @@ def build(root, evil=False):
     if evil:
         project(root, "evil", age_h=5, roles=["builder", "tester"], tasks=GAME[:8], done=4, doing=1, seed=2, evil=True,
                 messages=[(5, EVIL)])
+        chat_project(root, "evil-chat", age_h=5)
+        told(root, "evil-chat", EVIL, [{**chat(6, EVIL, "busy", 9, 9, [sub(EVIL, EVIL, 5, 5)]), "link": "session_x'onclick=alert(3)"}])
     stub = root / "docker"
     stub.write_text('#!/bin/sh\n# stub "docker ps": prints the agents of the project named in --filter\n'
                     'for a in "$@"; do case "$a" in label=lab.project=*) cat "$(dirname "$0")/docker.d/${a#label=lab.project=}" 2>/dev/null;; esac; done\n')

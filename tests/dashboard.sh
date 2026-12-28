@@ -90,7 +90,7 @@ grep -q '^X-Frame-Options: DENY' <<<"$hdr" || fail "missing X-Frame-Options"
 ok "security headers are set"
 
 # Agent-controlled text (tasks, commits, notes, state, logs) must never reach the page as markup.
-for path in / /p/evil /log/evil/1; do
+for path in / /p/evil /p/evil-chat /log/evil/1; do
   get "$path" > "$T/page"
   ! grep -q '<script>alert\|<img src=x' "$T/page" || fail "$path: unescaped agent text"
   [ "$(grep -o '<script' "$T/page" | wc -l)" = 1 ] || fail "$path: expected exactly one script tag (app.js)"
@@ -105,14 +105,50 @@ grep -q '<title>(' "$T/page" || fail "overview: title should count what needs at
 grep -q 'tokens of context' "$T/page" || fail "overview: a very long session is not flagged"
 ok "overview flags what needs attention"
 
-grep -q 'house-docs</a></h2>.*chat <span>agent</span>' "$T/page" || fail "overview: the chat agent is missing from its project"
-get /p/house-docs | grep >/dev/null 'Chat agent</div><div class=v>1 session open' || fail "project page: open chat sessions missing"
+# Chats come first: each open one with its state, its link into the Claude app and its subagents under it.
+python3 - "$T/page" <<'PY' || fail "overview: chats and their subagents"
+import re, sys
+page = open(sys.argv[1]).read()
+at = [page.index(x) for x in ("<h2>Chats</h2>", "<h2>Quiet projects</h2>", "<h2>Worker teams</h2>", "worker team not running")]
+assert at == sorted(at), at
+chats, quiet, teams = page[at[0]:at[1]], page[at[1]:at[2]], page[at[2]:]
+box = chats[chats.index("/p/recipe-box"):]
+box = box[:box.index("</section>")]
+tags, photos = box.index("<b>Tag names</b>"), box.index("<b>Import recipes from photos</b>")
+assert tags < photos, "a chat that waits for the human comes before one at work"
+assert "your turn" in box[tags:photos] and "3 subagents finished in the last hour" in box[tags:photos]
+rest = box[photos:]
+assert "working</span>" in rest and "href='https://claude.ai/code/session_01Fixture1'" in box
+for want in ("reads</span><div class=when>general-purpose · working for 9m", "photo upload</span><div class=when>reviewer · nothing written for 14m",
+             "parser suite</span><div class=when>tester · finished 21m ago", "Chat opened ", "idle</span>"):
+    assert want in rest, want
+assert "2 commits not pushed" in box
+assert "1 chat open" in chats[chats.index("/p/house-docs"):], "a container that does not list its chats"
+assert "/p/tax-helper" in quiet and "/p/old-blog" in quiet and "stopped" in quiet
+assert "Left behind" not in page, "a stopped container's subagents are shown"
+assert "/p/pixel-quest" in teams and "/p/recipe-box" not in teams
+tile = lambda k: re.search(k + r"</div><div class=v>(\d+)", page).group(1)
+assert (tile("Chats working"), tile("Your turn"), tile("Subagents")) == ("2", "2", "3"), "with the one of evil-chat"
+assert "onclick=alert(3)" not in page
+PY
+get /p/recipe-box > "$T/page"
+for no in 'class=ring' 'Spend (est.)' 'Plan usage' 'Last 24 hours' "class=bar"; do
+  ! grep -q "$no" "$T/page" || fail "project page: a project without a team shows a team's $no"
+done
+grep -q 'Import recipes from photos' "$T/page" || fail "project page: chats missing"
+get /p/house-docs | grep >/dev/null '1 chat open.*older than the list of chats' || fail "project page: a container from before the list is not explained"
+# The logins have a line of their own, not a place among the themes.
+python3 - "$T/page" <<'PY' || fail "the logins are not on a line of their own"
+import re, sys
+page = open(sys.argv[1]).read()
+assert "/login" not in re.search("<nav class=themes.*?</nav>", page).group(0) and "<a class=logins href='/login'>" in page
+PY
 get /p/tiny-db > "$T/page"
 grep -q 'Plan usage</div>' "$T/page" || fail "project page: plan usage is shown as spend"
 grep -q 'last session: [0-9]* turns, context 19k→' "$T/page" || fail "project page: context of the last session missing"
 grep -q 'Done · 30' "$T/page" || fail "project page: tasks from tasks/ missing"
 get /p/invoice-parser | grep >/dev/null 'Spend (est.)' || fail "project page: API spend label"
-ok "pages show the chat agent, plan usage and context sizes"
+ok "pages show chats first with their subagents, plan usage and context sizes"
 
 get /p/pixel-quest > "$T/page"
 for want in 'Tasks done over time' 'Last 24 hours' 'In progress · 3' 'Up next · 15' 'Done · 23' 'Your messages' \

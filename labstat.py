@@ -27,6 +27,7 @@ BIG_CONTEXT = 120_000    # tokens: a session this large pays several times more 
 # Status files: what a place where agents work says about itself, for the lab to show (README,
 # "Status files"). A chat agent's container writes logs/chat/status.json; projects that live
 # outside the lab are shown from status/<name>.json, which whoever runs them puts there.
+CHAT_RE = re.compile(r"session_[A-Za-z0-9]{8,80}")   # a chat's id in the Claude app
 STATUS_DIR = LAB_ROOT / "status"
 try:
     STATUS_STALE = max(60, int(os.environ.get("LAB_STATUS_STALE") or 300))  # seconds: older is shown as stale
@@ -562,6 +563,21 @@ def read_status(path, now):
                           "unpushed": num(r.get("unpushed")), "dirty": num(r.get("dirty")), "commits": commit_list(r.get("commits"))})
     agents = [{"role": text(a.get("role"), 40) or "agent", "task": text(a.get("task"), 100)}
               for a in (raw.get("agents") if isinstance(raw.get("agents"), list) else [])[:30] if isinstance(a, dict)]
+    # The chats open there, each with the subagents it started. None: not told, which is not "none open".
+    chats = None
+    if isinstance(raw.get("chats"), list):
+        chats = []
+        for c in raw["chats"][:20]:
+            if not isinstance(c, dict):
+                continue
+            subs = [{"role": text(a.get("role"), 40) or "agent", "task": text(a.get("task"), 100), "finished": a.get("finished") is True,
+                     "started": num(a.get("started")), "moved": num(a.get("moved"))}
+                    for a in (c.get("agents") if isinstance(c.get("agents"), list) else [])[:30] if isinstance(a, dict)]
+            link = c.get("link") if isinstance(c.get("link"), str) and CHAT_RE.fullmatch(c["link"]) else ""
+            chats.append({"id": re.sub(r"[^0-9a-zA-Z-]", "", text(c.get("id"), 40)), "title": text(c.get("title"), 100),
+                          "state": c["state"] if c.get("state") in ("busy", "idle", "waiting") else "",
+                          "started": num(c.get("started")), "since": num(c.get("since")), "active": num(c.get("active")),
+                          "url": "https://claude.ai/code/" + link if link else "", "agents": subs})
     name = raw.get("name") if isinstance(raw.get("name"), str) and NAME_RE.match(raw["name"]) else ""
     # The project's start script, as the container's last start ran it: one of four words, two numbers.
     hook = raw.get("on_start")
@@ -573,7 +589,7 @@ def read_status(path, now):
     return {"name": name, "written": written, "age": age, "stale": age > STATUS_STALE,
             "headline": text(raw.get("headline"), 200), "sessions": num(raw.get("sessions"), 1000),
             "commits": commits, "commit_count": num(raw.get("commit_count")), "branch": text(raw.get("branch"), 60),
-            "unpushed": num(raw.get("unpushed")), "dirty": num(raw.get("dirty")), "agents": agents, "repos": repos,
+            "unpushed": num(raw.get("unpushed")), "dirty": num(raw.get("dirty")), "agents": agents, "chats": chats, "repos": repos,
             "oom_kills": num(raw.get("oom_kills")), "oom_at": num(raw.get("oom_at")), "on_start": hook,
             "steering_bytes": num(raw.get("steering_bytes"), 10 ** 8), "state_lines": num(raw.get("state_lines"), 10 ** 6)}
 
@@ -956,6 +972,8 @@ def project_info(pdir, now=None, rich=False):
     status = read_status(pdir / "logs" / "chat" / "status.json", now) if chat else None
     if chat:
         chat["status"] = status
+        if status and status["chats"] is not None and not status["stale"] and chat["state"] == "running":
+            chat["sessions"] = len(status["chats"])   # counted by process, not read off a screen
     told = bool(status and status["commits"] and (not commits or status["commits"][0]["time"] >= commits[0]["time"]))
     if told:
         commits = status["commits"]

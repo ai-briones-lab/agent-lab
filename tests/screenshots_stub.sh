@@ -31,7 +31,7 @@ for v in main project; do for w in desktop phone; do for s in light dark; do
 done; done; done
 [ "$(wc -l < "$T/stdout")" -eq 8 ] || fail "should print the 8 file names"
 grep -q '^1240,[0-9]* preferredColorScheme=1 http://127.0.0.1:[0-9]*/$' "$T/log" || fail "main view, desktop, light not requested"
-grep -q '^390,[0-9]* preferredColorScheme=0 http://127.0.0.1:[0-9]*/p/pixel-quest$' "$T/log" || fail "project view, 390, dark not requested"
+grep -q '^390,[0-9]* preferredColorScheme=0 http://127.0.0.1:[0-9]*/p/recipe-box$' "$T/log" || fail "project view, 390, dark not requested"
 echo "ok   screenshots.sh writes main and project views, desktop and 390 px, light and dark"
 
 # no browser: a clear failure

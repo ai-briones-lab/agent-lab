@@ -462,13 +462,50 @@ if [ "${MODE:-}" = chat ]; then
     ) > /dev/null 2>&1 &
   }
   on_start 2>>"$LOGS/loop.err"
+  # The chats open here, one JSON object a line: Claude Code keeps a file per running session
+  # (~/.claude/sessions/<pid>.json) and leaves it behind when the process dies, so only one whose
+  # process still runs, and was started when the file says, counts. A chat is told by its title,
+  # whether it works, its id in the Claude app and its subagents: never by what was said in it.
+  # These files are Claude Code's own and undocumented: what is missing is left out.
+  open_chats() {
+    local f pid born sid bridge dir title t m log first made moved subs
+    for f in "$HOME"/.claude/sessions/*.json; do
+      [ -f "$f" ] || continue
+      IFS=$'\t' read -r pid born sid bridge < <(jq -r 'select(.kind == "interactive" or .kind == null) | [.pid, .procStart, .sessionId, (.bridgeSessionId // "-")] | map(tostring) | @tsv' "$f" 2>/dev/null)
+      [[ "$pid" =~ ^[0-9]+$ && "$sid" =~ ^[0-9a-f-]{36}$ ]] || continue
+      # Field 22 of the process's stat is its start; the name before it may hold spaces.
+      [ "$(sed 's/.*) //' "${PROC:-/proc}/$pid/stat" 2>/dev/null | awk '{ print $20 }')" = "$born" ] || continue
+      title=""; dir=""; log=""
+      for t in "$HOME"/.claude/projects/*/"$sid"; do [ ! -d "$t" ] || dir="$t"; done
+      for t in "$HOME"/.claude/projects/*/"$sid.jsonl"; do [ ! -f "$t" ] || log="$t"; done
+      [ ! -f "$dir/custom-title.json" ] || title="$(jq -r '.customTitle // "" | tostring' "$dir/custom-title.json" 2>/dev/null)"
+      if [ -z "$title" ] && [[ "$bridge" =~ ^session_[A-Za-z0-9]+$ ]]; then   # one opened with "lab chat --new" has its title here
+        for t in "$LOGS"/sessions/*.url; do
+          if [ -f "${t%.url}.title" ] && grep -q "$bridge" "$t" 2>/dev/null; then title="$(head -n 1 "${t%.url}.title")"; fi
+        done
+      fi
+      # Its subagents: those not finished that wrote within the hour (a long command writes
+      # nothing), and those that finished within the hour. The file's times are theirs.
+      subs="$(for m in "$dir"/subagents/agent-*.meta.json; do
+          t="${m%.meta.json}.jsonl"; [ -n "$dir" ] && [ -f "$m" ] && [ -f "$t" ] || continue
+          read -r made moved < <(stat -c '%W %Y' "$t" 2>/dev/null)
+          [ "$(( $(date +%s) - ${moved:-0} ))" -lt 3600 ] || continue
+          jq -c --arg made "$made" --arg moved "$moved" '{role: (.agentType // "agent" | tostring), task: (.description // "" | tostring), finished: (.finished == true),
+            started: (($made | tonumber? | select(. > 0)) // null), moved: ($moved | tonumber)}' "$m" 2>/dev/null
+        done | jq -s -c 'sort_by(.finished, -.moved) | .[:30]' 2>/dev/null)"
+      jq -c --arg title "$title" --arg active "$(stat -c %Y "$log" 2>/dev/null)" --argjson agents "${subs:-[]}" \
+        'def sec: if type == "number" then (. / 1000 | floor) else null end;
+         {id: .sessionId, title: $title, state: (.status // "" | tostring), started: (.startedAt | sec), since: (.statusUpdatedAt | sec),
+          active: ($active | tonumber? // null), link: (.bridgeSessionId // "" | tostring), agents: $agents}' "$f" 2>/dev/null
+    done
+  }
   # The status file: what this agent's place looks like right now, for the lab to show
   # (./lab status, the dashboard). The lab never looks into /work, which is the agent's: it
   # reads this file instead, the same format as for projects outside the lab (README,
   # "Status files"). Subagents are those of the sessions here whose transcript moved in the
   # last ten minutes and is not marked finished; the headline is the agent's own line.
   write_status() {
-    local out="$LOGS/status.json" commits agents headline="" sessions count branch ahead dirty repos d f m oom oom_at="" was steer="" state="" hook
+    local out="$LOGS/status.json" commits agents chats=null headline="" sessions count branch ahead dirty repos d f m oom oom_at="" was steer="" state="" hook
     # What every session of this project reads at its start, beyond the lab's own block: the
     # workspace's CLAUDE.md, rules without "paths:" and the index of the memory folder. And
     # how long the state file is. Both only grow unless someone tidies: the lab shows them.
@@ -511,14 +548,16 @@ if [ "${MODE:-}" = chat ]; then
       done | jq -s -c '.[:30]' 2>/dev/null)"
     [ ! -f "$ROOT/.planning/HEADLINE.md" ] || headline="$(grep -m 1 '[^[:space:]]' "$ROOT/.planning/HEADLINE.md" 2>/dev/null | sed 's/^#* *//' | cut -c1-200)"
     sessions="$(tail -c 16384 "$LOGS/remote-control.log" 2>/dev/null | grep -o 'Capacity: [0-9]*/' | tail -n 1 | tr -dc 0-9)"
+    # Without the folder this Claude Code keeps no such files: the chats are then not told, which is not "none".
+    [ ! -d "$HOME/.claude/sessions" ] || chats="$(open_chats | jq -s -c '.[:20]' 2>/dev/null)"
     jq -n -c --arg name "$PROJECT" --arg headline "$headline" \
       --argjson written "$(date +%s)" --argjson code "$commits" --argjson agents "${agents:-[]}" \
-      --argjson repos "${repos:-[]}" --arg sessions "$sessions" --arg oom "$oom" --arg oom_at "$oom_at" --arg steer "$steer" --arg state "$state" --argjson hook "${hook:-null}" \
-      '{format: 1, name: $name, written: $written, headline: $headline, sessions: ($sessions | tonumber? // null),
+      --argjson repos "${repos:-[]}" --arg sessions "$sessions" --arg oom "$oom" --arg oom_at "$oom_at" --arg steer "$steer" --arg state "$state" --argjson hook "${hook:-null}" --argjson chats "${chats:-null}" \
+      '{format: 1, name: $name, written: $written, headline: $headline, sessions: (if $chats then ($chats | length) else ($sessions | tonumber? // null) end),
         branch: ($code.branch // ""), commit_count: $code.commit_count, unpushed: $code.unpushed, dirty: $code.dirty,
         commits: ($code.commits // []), agents: $agents, repos: $repos, oom_kills: ($oom | tonumber? // null), oom_at: ($oom_at | tonumber? // null),
         steering_bytes: ($steer | tonumber? // null), state_lines: ($state | tonumber? // null)}
-        + (if $hook then {on_start: $hook} else {} end)' > "$out.tmp.$$" 2>/dev/null && mv -f "$out.tmp.$$" "$out" || rm -f "$out.tmp.$$"
+        + (if $hook then {on_start: $hook} else {} end) + (if $chats then {chats: $chats} else {} end)' > "$out.tmp.$$" 2>/dev/null && mv -f "$out.tmp.$$" "$out" || rm -f "$out.tmp.$$"
   }
   write_status 2>>"$LOGS/loop.err"
   # A chat agent has no session header: what it must know about its surroundings (what

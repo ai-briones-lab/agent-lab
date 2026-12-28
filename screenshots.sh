@@ -7,7 +7,7 @@ set -euo pipefail
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT="${1:-$SRC/screenshots}"
 PORT="${PORT:-8791}"
-SHOT_PROJECT="${SHOT_PROJECT:-pixel-quest}"
+SHOT_PROJECT="${SHOT_PROJECT:-recipe-box}"
 CHROME="${CHROMIUM:-$(command -v chromium || command -v chromium-browser || command -v google-chrome || true)}"
 [ -n "$CHROME" ] || { echo "no Chromium found (set CHROMIUM=...)" >&2; exit 1; }
 T="$(mktemp -d)"
