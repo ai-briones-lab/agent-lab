@@ -231,7 +231,11 @@ _COMMAND = re.compile(r"<command-name>(.*?)</command-name>", re.S)
 _NOTE = re.compile(r"<note>(.*?)</note>", re.S)
 _STOPPED = re.compile(r"\[Request interrupted by user[^\]]*\]")
 _CODE = re.compile(r"```.*?(?:```|\Z)|`[^`\n]*`|https?://\S+", re.S)
-_QUESTION = re.compile(r"\?(?=[\s*_)\"'»”]|$)|\b(?:please|let me know|tell me|s'il (?:te|vous) pla[iî]t|dis-moi|dites-moi)\b", re.I)
+_QUESTION = re.compile(
+    r"\?(?=[\s*_)\"'»”]|$)|\b(?:please|let me know|tell me|up to you|you (?:decide|choose)|(?:waits?|waiting) (?:for|on) you|needs? you"
+    r"|your (?:explicit |final |own )?(?:yes|ok|okay|go|go-ahead|approval|permission|confirmation|decision|choice|call|word|answer|reply)"
+    r"|s['’]il (?:te|vous) pla[iî]t|dis-moi|dites-moi|(?:ton|votre) (?:accord|feu vert|avis|choix)|(?:ta|votre) (?:décision|réponse)|à (?:toi|vous) de)\b", re.I)
+_REPLY = re.compile(r"(?:yes|yep|ok|okay|no|sure|go|do it|oui|non|d['’]accord|vas-y)\b(?:\W+\w+){0,7}\W*", re.I)      # a first message that only answers something
 _ASKED = re.compile(r"\[This message comes from the lab's control room.*?\]\s*", re.S)   # how "lab ask" begins its message
 _ARGS = re.compile(r"<command-args>(.*?)</command-args>", re.S)
 
@@ -346,13 +350,14 @@ class Transcript:
                 if b.get("type") == "tool_use":
                     self.uses[str(b["id"])] = at
                     given = b["input"] if isinstance(b.get("input"), dict) else {}
-                    tool = str(b.get("name")).rpartition("__")[2] if str(b.get("name")).startswith("mcp__") else ""
+                    tool = str(b.get("name")).rpartition("__")[2] if str(b.get("name")).startswith("mcp__hearthbot__") else ""
+                    self.thread = self.thread or bool(tool)
                     if tool == "rename_thread" and isinstance(given.get("title"), str):
-                        self.renamed, self.thread = given["title"], True
+                        self.renamed = given["title"]
                     elif tool == "set_thread_resolved":
-                        self.resolved, self.thread = given.get("resolved") is True, True
+                        self.resolved = given.get("resolved") is True
                     elif tool == "no_reply_needed":
-                        self.silent = self.thread = True
+                        self.silent = True
                     elif tool in ("post_message", "post_widget", "request_decision"):
                         self.silent = False
                         self.asked = self.asked or tool != "post_message" or asks(given.get("text") or "")
@@ -390,7 +395,7 @@ class Transcript:
                 if said[0] == "note":
                     if said[2].startswith(("<relay", "<project_claude_message")):
                         self.thread = True
-                        words, told = _CITED.search(said[2]), _NOTE.search(said[2])
+                        words, told = _CITED.search(said[2]), _NOTE.search(said[2]) if 'reason="spawn"' in said[2][:400] else None
                         self.note = self.note or (short(html.unescape(told.group(1)), 200) if told else "")
                         self.cited = self.cited or (short(html.unescape(words.group(1)), 200) if words else "")
                     return
@@ -401,7 +406,8 @@ class Transcript:
                     self.first = short(re.sub(r"\[(?:image|file): [^\]\n]*\]", "", said[2]), 200)
 
     def name(self, place=""):
-        return next((x for x in (self.renamed, self.named, self.title, self.first, self.cited, self.note, self.spoke) if x and not says_little(place, x)), "")
+        first = "" if self.note and _REPLY.fullmatch(self.first) else self.first
+        return next((x for x in (self.renamed, self.named, self.title, first, self.cited, self.note, self.spoke) if x and not says_little(place, x)), "")
 
 
 def says_little(place, title):
@@ -510,10 +516,10 @@ def facts(base, s, place):
     if not hit or hit[0] != seen:
         try:
             with transcript(base, (*s["parts"], s["sid"] + ".jsonl")) as (_, tr):
-                out = {"title": tr.name(place), "thread": tr.thread, "resolved": tr.resolved, "asked": tr.asked, "silent": tr.silent,
+                out = {"title": tr.name(place), "thread": tr.thread, "resolved": tr.resolved, "asked": tr.asked, "silent": tr.silent, "link": tr.link,
                        "note": "" if tr.renamed or tr.named or tr.title else tr.note}
         except (OSError, ValueError):
-            out = {"title": (peek(base, s, place) or ("",))[0], "note": "", "thread": False, "resolved": False, "asked": False, "silent": False}
+            out = {"title": (peek(base, s, place) or ("",))[0], "note": "", "thread": False, "resolved": False, "asked": False, "silent": False, "link": ""}
         if len(_facts) > 2000:
             _facts.clear()
             NAMES.clear()
@@ -594,18 +600,20 @@ def open_now(place, now):
 
 def paused(place, chats, now):
     """Threads of Claude projects that wrote within a day, did not close themselves and have no process:
-    [{id, active}]. The app ends the process of a silent thread and starts one when a message
+    chats as open_now tells them, with "paused". The app ends the process of a silent thread and starts one when a message
     comes. That a person closed a thread in the app is not written anywhere here."""
     base, _ = base_dir(place)
     there = {c["id"] for c in chats}
     out = []
     for s in sessions(place):
-        if now - s["mtime"] >= DAY or len(out) == 20:
+        if now - s["mtime"] >= DAY or len(out) == 50:
             break
         if s["sid"] not in there:
             f = facts(base, s, place)
             if f["thread"] and not f["resolved"]:
-                out.append({"id": s["sid"], "active": int(s["mtime"])})
+                out.append({"id": s["sid"], "title": "", "state": "idle", "started": None, "since": None, "active": int(s["mtime"]), "paused": True,
+                            "url": "https://claude.ai/code/" + f["link"] if f["link"] else "", "background": False,
+                            "asked": f["asked"], "silent": f["silent"], "agents": []})
     return out
 
 

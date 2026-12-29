@@ -670,9 +670,10 @@ def unknown(p):
     return known_chats(p) is None and bool(p["outside"] or (p["chat"] and p["chat"]["state"] == "running"))
 
 
-def open_chats(p, now):
-    """The chats that are open as far as is known now, those that want the human first."""
-    chats = known_chats(p) or []
+def open_chats(p, now, asking=False):
+    """The chats that are open as far as is known now, those that want the human first. asking: with the
+    paused threads that asked the human something, for the app ends the process of one that waits long."""
+    chats = (known_chats(p) or []) + ([c for c in p.get("paused") or [] if c["asked"]] if asking else [])
     return sorted(chats, key=lambda c: (CHAT_ORDER.get(chat_state(c, now)[1], 5), -(c["active"] or c["since"] or 0)))
 
 
@@ -717,6 +718,7 @@ def chat_block(p, c, now):
     title = opened_title(c, p["name"])
     since = c["active"] or c["since"]
     when = f"working for {dur(now - c['since'])}" if words == "working" and c["since"] else f"last active {ago(since, now)} ago" if since else ""
+    when = "paused, " + when if c.get("paused") else when
     inner = (f"<span class=row><b>{e(title)}</b>{pill(kind, words)}</span>"
              f"<span class=when>{e(when)}</span>")
     here = not p["outside"] and labchat.SID_RE.fullmatch(c["id"])
@@ -741,7 +743,7 @@ def chats_html(p, now, full=False):
     if not p["outside"] and c.get("state") != "running":
         return f"<p class='said mute'>{e(c.get('detail') or 'The chat agent is ' + str(c.get('state')) + '.')}</p>"
     if known_chats(p) is not None:
-        chats = open_chats(p, now)
+        chats = open_chats(p, now, True)
         return ("<div class=chats>" + "".join(chat_block(p, x, now) for x in chats) + "</div>" if chats else "<p class='said mute'>No chat open.</p>") + paused_html(p, now)
     # What is left when the chats are not told: a file that is old, or one from before they were listed.
     n = st["sessions"] if p["outside"] else c.get("sessions")
@@ -762,10 +764,12 @@ def chats_html(p, now, full=False):
 
 
 def paused_html(p, now):
-    """The threads that have no process now, folded: they are neither at work nor counted as open."""
-    rows = "".join(f"<a class=chead href='/chat/{e(p['name'])}/{c['id']}'><span class=row><b>{e(opened_title({'title': '', 'started': None, **c}, p['name']))}</b>"
-                   f"{pill('paused')}</span><span class=when>last active {e(ago(c['active'], now))} ago</span></a>" for c in p.get("paused") or [])
-    return (f"<div class=chat><details id='d-{e(p['name'])}-paused'><summary>{plural(len(p['paused']), 'paused thread')}</summary>{rows}"
+    """The threads that have no process now, folded: they are neither at work nor counted as open.
+    Those that asked something stand among the open chats instead (open_chats)."""
+    rest = [c for c in p.get("paused") or [] if not c["asked"]]
+    rows = "".join(f"<a class=chead href='/chat/{e(p['name'])}/{c['id']}'><span class=row><b>{e(opened_title(c, p['name']))}</b>"
+                   f"{pill('paused')}</span><span class=when>last active {e(ago(c['active'], now))} ago</span></a>" for c in rest)
+    return (f"<div class=chat><details id='d-{e(p['name'])}-paused'><summary>{plural(len(rest), 'paused thread')}</summary>{rows}"
             "<p class='mute small'>Not running now: a message in the thread starts it again. One you closed in the Claude app can be among them for a day.</p>"
             "</details></div>") if rows else ""
 
@@ -869,7 +873,7 @@ def html_overview(projects, now, outside=()):
     server = server_chats(now)
     everywhere = [c for p in [*projects, *outside, server] for c in open_chats(p, now)]
     said = [chat_state(c, now)[1] for c in everywhere]
-    turn = sum(w in ("your turn", "needs you") for w in said)
+    turn = sum(chat_state(c, now)[1] in ("your turn", "needs you") for p in [*projects, *outside, server] for c in open_chats(p, now, True))
     subs = sum(sub_state(a, now) == "working" for c in everywhere for a in c["agents"])
     # Containers from before the chats were listed tell only how many subagents there are.
     subs += sum(len(chat_place(p)[0]["agents"]) for p in [*projects, *outside] if known_chats(p) is None and chat_place(p)[1])
@@ -1256,10 +1260,10 @@ def chat_crumbs(place, *more):
 
 
 def open_state(place, now):
-    """{session: its chat} of what is open in a place; empty when that is not known."""
+    """{session: its chat} of what is open in a place or waits for the human; empty when that is not known."""
     d = labstat.project_dir(place)
     p = server_chats(now) if place == labchat.SERVER else info(d, now) if d else None
-    return {c["id"]: c for c in open_chats(p, now)} if p and p["chat"] else {}
+    return {c["id"]: c for c in open_chats(p, now, True)} if p and p["chat"] else {}
 
 
 def stamp(ts):

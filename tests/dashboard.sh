@@ -128,7 +128,7 @@ assert "/p/tax-helper" in quiet and "/p/old-blog" in quiet and "stopped" in quie
 assert "Left behind" not in page, "a stopped container's subagents are shown"
 assert "/p/pixel-quest" in teams and "/p/recipe-box" not in teams
 tile = lambda k: re.search(k + r"</div><div class=v>(\d+)", page).group(1)
-assert (tile("Chats working"), tile("Your turn"), tile("Subagents")) == ("3", "6", "4"), "with evil-chat, and trail-map, whose container lists no chats"
+assert (tile("Chats working"), tile("Your turn"), tile("Subagents")) == ("3", "7", "4"), "with evil-chat, and trail-map, whose container lists no chats"
 assert "onclick=alert(3)" not in page
 PY
 # A container from before the list of chats: read from the agent's home and the machine's processes.
@@ -138,18 +138,29 @@ page = open(sys.argv[1]).read()
 box = page[page.index("/p/trail-map'>"):]
 box = box[:box.index("</section>")]
 at = [box.index(x) for x in ("Draw contour lines</b><span class='pill p-warn'><i>▲</i>needs you", "Why is the north arrow &lt;wrong&gt;?</b><span class='pill p-turn'><i>◆</i>your turn",
-                             "Make the map work offline</b><span class='pill p-live'><i>●</i>working", "Compare tile formats</span><div class=when>Explore · working for", "2 paused threads</summary>", "Colour the lakes</b><span class='pill p-idle'>",
+                             "Make the map work offline</b><span class='pill p-live'><i>●</i>working", "Compare tile formats</span><div class=when>Explore · working for", "3 paused threads</summary>", "Give the peaks their heights</b><span class='pill p-idle'>", "Colour the lakes</b><span class='pill p-idle'>",
                              "Print a map on paper</b><span class='pill p-idle'>")]
 assert at == sorted(at), at
 for no in ("Fix the legend", "An old thread", "Can the map work", "Trail-map", "a b.png", "not known", "interrupted", "Check the trails and the huts", "Untitled"):
     assert no not in box, no
 for title, state in (("Chat opened [^<]*", "empty"), ("Render all the tiles", "background work"), ("Only the trails.", "idle"), ("Only the huts.", "your turn"),
-                     ("The scale bar is next.", "your turn")):
+                     ("The scale bar is next.", "your turn"), ("The bridge data is ready, [^<]*", "your turn")):
     assert re.search(f"<b>{title}</b><span class='pill p-\\w+'><i>.</i>{state}</span>", box), (title, state)
+assert "paused, last active 1h" in box and box.index("The bridge data") < box.index("3 paused threads"), "a paused thread that asked something is folded away"
 assert box.count("working</span>") == 1, "a chat without a process is shown at work"
 line = page[page.index("Not in these totals"):]
 line = line[:line.index("</p>")]
 assert "/p/house-docs" in line and line.count("<a ") == 1, line
+PY
+python3 - "$SRC" <<'PY' || fail "what counts as asking the human"
+import sys
+sys.path.insert(0, sys.argv[1])
+from labchat import asks
+for x in ("The fix is ready, but it restarts the server, so it needs your yes", "It still waits for your yes to restart the queue.", "You decide.", "This waits for you.",
+          "Your decision: A or B", "Which one?", "Please look.", "Il me faut ton accord."):
+    assert asks(x), x
+for x in ("The fix is on main.", "See https://a.example/?q=1 or `what?`", "Your chats are listed.", "It waits for the build."):
+    assert not asks(x), x
 PY
 # Where a container could ask, a chat's own words are no title: neither under a foreign name nor in the status.
 curl -s -H 'Host: evil.example' "localhost:$PORT/" > "$T/closed"; get /api/status >> "$T/closed"
