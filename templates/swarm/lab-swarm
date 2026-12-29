@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# lab-swarm: ask the lab for a swarm, from a project's chat container. Put here by the lab
+# ("lab swarm <project> on") and replaced when it changes. It only writes a request into
+# /logs/swarms and reads the answers in /control/swarms: the lab, outside, does the rest.
+set -euo pipefail
+OUT="${LAB_SWARM_OUT:-/logs/swarms}"; IN="${LAB_SWARM_IN:-/control/swarms}"; REPO="${LAB_SWARM_REPO:-/work/repo}"
+usage() { cat >&2 <<'EOF'
+usage: lab-swarm request --agents N --budget USD [--task FILE]   the task from FILE or standard input; prints the key
+       lab-swarm status [KEY]       where a request stands (all of them without a key)
+       lab-swarm wait KEY           wait until it is over, then print where the result is
+       lab-swarm fetch KEY          bring its code into /work/repo as the branch swarm/KEY; merges nothing
+       lab-swarm stop KEY           end it early; the report is still written
+       lab-swarm check-secrets      names of files under /work that may hold keys or passwords
+EOF
+exit 2; }
+die() { echo "lab-swarm: $*" >&2; exit 1; }
+key_ok() { [[ "${1:-}" =~ ^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$ ]] || die "not a key: ${1:-}"; }
+field() { jq -r --arg f "$2" '.[$f] // empty' "$IN/$1/status.json" 2>/dev/null || true; }
+line() { # line <key>
+  [ -f "$IN/$1/status.json" ] || { echo "$1  sent, not looked at yet (the lab looks every minute)"; return; }
+  jq -r '"\(.key)  \(.state)  \(.agents) agents, $\(.spent_usd // 0) of $\(.budget_usd)" + (if (.reason // "") != "" then "  (\(.reason))" else "" end)' "$IN/$1/status.json"
+}
+result() {
+  line "$1"
+  [ ! -f "$IN/$1/REPORT.md" ] || echo "report: $IN/$1/REPORT.md, findings: $IN/$1/findings/"
+  [ "$(field "$1" code)" != true ] || echo "code: lab-swarm fetch $1 brings it into $REPO as the branch swarm/$1"
+}
+cmd="${1:-}"; [ $# -eq 0 ] || shift
+case "$cmd" in
+  request)
+    agents="" budget="" task=/dev/stdin
+    while [ $# -gt 0 ]; do
+      case "$1" in --agents) agents="${2:-}" ;; --budget) budget="${2:-}" ;; --task) task="${2:-}" ;; *) usage ;; esac
+      shift; [ $# -gt 0 ] || usage; shift
+    done
+    [[ "$agents" =~ ^[0-9]{1,3}$ && "$budget" =~ ^[0-9]+(\.[0-9]+)?$ ]] || usage
+    key="$(date -u +%Y%m%d-%H%M%S)-$(od -An -N2 -tx1 /dev/urandom | tr -d ' \n')"
+    mkdir -p "$OUT"
+    jq -Rs --argjson a "$agents" --argjson b "$budget" '{task: ., agents: $a, budget_usd: $b}' "$task" > "$OUT/$key.tmp"
+    mv "$OUT/$key.tmp" "$OUT/$key.json"
+    echo "$key" ;;
+  status)
+    if [ $# -gt 0 ]; then key_ok "$1"; result "$1"; exit; fi
+    { ls "$OUT" 2>/dev/null | sed -n 's/\.json$//p'; ls "$IN" 2>/dev/null; } | sort -u | while read -r k; do line "$k"; done ;;
+  wait)
+    key_ok "${1:-}"; [ -f "$OUT/$1.json" ] || [ -d "$IN/$1" ] || die "no such request: $1"
+    while :; do
+      case "$(field "$1" state)" in done | stopped | refused | failed) result "$1"; exit 0 ;; esac
+      sleep "${LAB_SWARM_POLL:-20}"
+    done ;;
+  fetch)
+    key_ok "${1:-}"; [ -f "$IN/$1/code.bundle" ] || die "$1 has no code to fetch"
+    git -C "$REPO" fetch -q --no-tags "$IN/$1/code.bundle" "main:refs/heads/swarm/$1"
+    base="$(field "$1" base)"
+    echo "branch swarm/$1 in $REPO, from ${base:0:12}. Review it: git -C $REPO log -p ${base:0:12}..swarm/$1" ;;
+  stop) key_ok "${1:-}"; mkdir -p "$OUT"; : > "$OUT/$1.stop"; echo "asked: it ends within a minute or two" ;;
+  check-secrets)
+    # Names only. What is inside is never printed, and neither is a line that matched.
+    cd "${LAB_SWARM_WORK:-/work}"
+    {
+      find . -name node_modules -prune -o \( -type f -o -type l \) \( -iname '.env*' -o -iname '*.pem' -o -iname '*.key' -o -iname '*.p12' -o -iname '*.pfx' -o -iname 'id_rsa*' -o -iname 'id_ed25519*' \
+        -o -iname '*credential*' -o -iname '*secret*' -o -iname '*password*' -o -iname '*apikey*' -o -iname '*api_key*' -o -iname '*token*' -o -iname '.netrc' -o -iname '.pgpass' -o -iname '.git-credentials' \) -print
+      rg -l --hidden --no-ignore --no-messages --max-filesize 2M -g '!node_modules' -g '!.git/objects' \
+        -e '-----BEGIN [A-Z ]*PRIVATE KEY' -e '(?i)(api[_-]?key|secret|passw(or)?d|token|access[_-]?key)[a-z0-9_]*["'"'"']?\s*[:=]\s*["'"'"']?[A-Za-z0-9/+_.-]{12,}' \
+        -e 'https?://[^/\s:@]+:[^/\s@]+@' -e 'sk-ant-[A-Za-z0-9_-]{8}' -e 'AKIA[0-9A-Z]{16}' -e 'gh[pousr]_[A-Za-z0-9]{20}' . || true
+    } | sed 's|^\./||' | sort -u ;;
+  *) usage ;;
+esac

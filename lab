@@ -66,6 +66,7 @@ SWAPS="${LAB_SWAPS:-/proc/swaps}"           # the same
 FSTAB="${LAB_FSTAB:-/etc/fstab}"            # the same
 DEVDIR="${LAB_DEV:-/dev}"                   # the same
 STAT=(python3 "$LAB_ROOT/labstat.py")
+SWARM=(python3 "$LAB_ROOT/labswarm.py")
 HUMAN=(-c user.name=human -c user.email=human@lab.local)
 # The message of a commit the lab makes for the human, credited like the agents' commits.
 human_msg() { printf '%s\n' "$1"; [ -z "$LAB_GIT_COAUTHOR" ] || printf '\nCo-authored-by: %s\n' "$LAB_GIT_COAUTHOR"; }
@@ -107,6 +108,15 @@ Projects
   lab service <name> restart <service>
   lab service <name> rm <service> [--purge]
                                     stop and remove it; its data stays unless --purge deletes it
+  lab swarm                         swarms that projects asked for, what they cost, and the limits
+  lab swarm <name> on | off         whether the project's chat agent may ask for a swarm: a worker team
+                                    on a copy of its code, on the API key, within the limits; it gets a
+                                    report and a branch back. Off unless turned on
+  lab swarm <name> data on [--hide PATH...] | data off
+                                    whether its swarms may read the project's whole folder (read-only,
+                                    also what git ignores); .env* files and each PATH are hidden
+  lab swarm limits [--swarm USD] [--month USD] [--agents N] [--hours H] [--memory SIZE]
+  lab swarm stop <id> [--now]       end a swarm: with a report, or at once without one
   lab limits [name]                 cores and memory of this machine, and what each container may use
                                     (default: all cores, and the machine's memory less a reserve)
   lab limits <name> [--cpus N|all] [--memory SIZE] [--swap SIZE|none|auto] | --default
@@ -748,7 +758,7 @@ cmd_start() {
   local name="${1:-}"; [ -n "$name" ] || die "usage: lab start <name> [--agents N]"; shift
   need_project "$name"
   local p; p="$(pdir "$name")"
-  local AGENTS=1 ROLES="" MODEL="" CHAT_MODEL="" BRANCH=main
+  local AGENTS=1 ROLES="" MODEL="" CHAT_MODEL="" BRANCH=main SWARM_OF="" SWARM_SHARE="" SWARM_PHASE="" SWARM_DATA=""
   # shellcheck source=/dev/null
   . "$p/project.env"
   [ $# -eq 0 ] || [ "$1" = "--agents" ] || die "usage: lab start <name> [--agents N]"
@@ -762,9 +772,9 @@ cmd_start() {
 
   local roles=() i role c st mode have
   IFS=',' read -r -a roles <<< "${ROLES:-}"
-  mode="$(auth_mode)"
+  mode="$(auth_mode)"; [ -z "$SWARM_OF" ] || mode=api   # a swarm never falls back to the plan
   if [ "$AGENTS" -gt 0 ]; then
-    has_token || die "no $(auth_name "$mode") stored for the workers: see ./lab auth status (README, step 3)"
+    auth_has "$mode" || die "no $(auth_name "$mode") stored for the workers: see ./lab auth status (README, step 3)"
     auth_run_env "$mode"
   fi
   for ((i = 1; i <= AGENTS; i++)); do
@@ -780,8 +790,10 @@ cmd_start() {
     fi
     mkdir -p "$p/logs/agent-$i"
     upstream_mounts "$p" team
-    project_image "$name"
+    project_image "${SWARM_OF:-$name}"
     project_limits "$name"
+    local swarm=()
+    if [ -n "$SWARM_OF" ]; then swarm_args "$SWARM_OF" "$SWARM_DATA"; LIMIT_ARGS+=(--cpu-shares 256 --oom-score-adj 900); fi   # behind every other agent for the cores, and the first to go when memory runs out (the later value counts)
     "$DOCKER" run -d --init --name "$c" \
       --restart unless-stopped --stop-timeout 60 \
       --user "$(id -u):$(id -g)" \
@@ -791,8 +803,9 @@ cmd_start() {
       -e "AGENT_ID=$i" -e "AGENT_COUNT=$AGENTS" -e "ROLE=$role" -e "PROJECT=$name" \
       -e "MODEL=$MODEL" -e "BRANCH=$BRANCH" -e "SESSION_TIMEOUT=$LAB_SESSION_TIMEOUT" \
       -e "MAX_BUDGET_USD=$LAB_MAX_BUDGET_USD" -e "KEEP_LOGS=$LAB_KEEP_LOGS" \
-      -e "LAB_TOOLS=$(tools_list "$name" | tr '\n' ' ' | sed 's/ $//')" \
+      -e "LAB_TOOLS=$(tools_list "${SWARM_OF:-$name}" | tr '\n' ' ' | sed 's/ $//')" \
       -e "LAB_GIT_COAUTHOR=$LAB_GIT_COAUTHOR" \
+      ${swarm[@]+"${swarm[@]}"} \
       "${UPSTREAM_MOUNTS[@]}" \
       -v "$p/logs/agent-$i:/logs" \
       -v "$p/control:/control:ro" \
@@ -907,7 +920,10 @@ running_workers() { # lines "<project> <agent> <mode or ->" for every running wo
 }
 
 projects_not_on() { # projects_not_on <mode>: projects with running workers started with another credential
-  running_workers | awk -v m="$1" '$3 != m { print $1 }' | sort -u
+  local n
+  for n in $(running_workers | awk -v m="$1" '$3 != m { print $1 }' | sort -u); do
+    grep -qs '^SWARM_OF=.' "$(pdir "$n")/project.env" || echo "$n"   # a swarm is on the API key whatever is chosen
+  done
 }
 
 auth_status() {
@@ -2815,6 +2831,120 @@ cmd_ask() {
   ask_show "$name" "$id"
 }
 
+# ---- swarms: a project's own agent asks for a team
+#
+# "lab swarm" (labswarm.py) reads the requests, checks them against the human's limits and
+# decides when a swarm starts and ends. What needs the lab's own functions is here. A swarm
+# is a project of its own (<project>-swarm-N) on a copy of the project's committed main, with
+# SWARM_* in its project.env, so that status, logs and stop work on it as on any other.
+
+# swarm_args <project> <1 when it may read the data>: fills the array "swarm" of cmd_start.
+# The data is the whole of the project's work/, read-only, and never a folder inside it that
+# somebody named: docker follows links on this machine when it mounts, and the agent could
+# put a link to secrets/ in that place between a check and the mount. A link inside work/ is
+# followed in the container only, where it leads nowhere. Files to hide get /dev/null (a
+# folder: an empty one) on top.
+swarm_args() {
+  local of="$1" kind rel hide="$PROJECTS/.swarm/empty"
+  swarm=(-e "SWARM_OF=$of" -e "SWARM_SHARE=$SWARM_SHARE" -e "SWARM_PHASE=$SWARM_PHASE")
+  [ "$2" = 1 ] || return 0
+  swarm+=(-v "$(pdir "$of")/work:/source:ro")
+  mkdir -p "$hide"
+  "${SWARM[@]}" _hidden "$of" > "$PROJECTS/.swarm/hidden.$$" || { rm -f "$PROJECTS/.swarm/hidden.$$"; die "what to hide in the folder of $of could not be told: nothing was started"; }
+  while IFS=$'\t' read -r kind rel; do
+    if [ "$kind" = dir ]; then swarm+=(-v "$hide:/source/$rel:ro"); else swarm+=(-v "/dev/null:/source/$rel:ro"); fi
+  done < "$PROJECTS/.swarm/hidden.$$"
+  rm -f "$PROJECTS/.swarm/hidden.$$"
+}
+
+apply_swarm() { # apply_swarm <workspace clone> <spec file> <base commit>
+  apply_team "$1" "$2" main
+  cp "$LAB_ROOT/templates/swarm/"*_PROMPT.md "$1/.lab/"
+  echo "$3" > "$1/.lab/base"
+  mkdir -p "$1/findings"; touch "$1/findings/.gitkeep"
+}
+# _swarm-up <project> <swarm> <agents> <share> <data 0|1> <memory> <spec file>: prints "base <commit>"
+swarm_up() {
+  local of="$1" id="$2" agents="$3" share="$4" data="$5" memory="$6" spec="$7" p base
+  valid_name "$of"; valid_name "$id"; need_project "$of"
+  p="$(pdir "$id")"; [ ! -e "$p" ] || die "project already exists: $id"
+  auth_has api || die "no API key is stored, and a swarm never runs on the plan: ./lab auth set api"
+  view_sync "$of"
+  base="$(git -C "$(pdir "$of")/view" rev-parse origin/main)"
+  create_project "$id" "$(pdir "$of")/view"
+  # Written before anything starts: "lab start" on this project can then only start a swarm.
+  { echo "SWARM_OF=$of"; echo "SWARM_SHARE=$share"; echo "SWARM_PHASE=work"; echo "SWARM_DATA=$data"; echo "MEMORY=$memory"; echo "SWAP=none"; } >> "$p/project.env"
+  set_env "$p" AGENTS "$agents"; set_env "$p" MODEL "$LAB_MODEL"
+  with_state "$id" "swarm for $of" apply_swarm "$spec" "$base" >/dev/null
+  echo "base $base"
+  cmd_start "$id"
+}
+# _swarm-report <swarm> <share>: the work ends, and agent 1 alone writes the report
+swarm_report() {
+  need_project "$1"
+  local p; p="$(pdir "$1")"
+  grep -q '^SWARM_OF=.' "$p/project.env" || die "$1 is not a swarm"
+  cmd_stop "$1"
+  set_env "$p" SWARM_PHASE report; set_env "$p" SWARM_SHARE "$2"; set_env "$p" AGENTS 1
+  cmd_start "$1"
+}
+# _swarm-collect <swarm> <base commit> <bundle file>: stops what still runs, brings both
+# clones up to date, and packs the code the swarm added (no file when it added none)
+swarm_collect() {
+  need_project "$1"
+  local v; v="$(pdir "$1")/view"
+  cmd_stop "$1"
+  view_sync "$1"; state_sync "$1"
+  rm -f "$3"
+  if [ -n "$(git -C "$v" rev-list -n 1 "$2..main")" ]; then git -C "$v" bundle create -q "$3" "$2..main" || die "couldn't pack the code of $1"; fi
+}
+# _swarm-client <project> <install|remove>: the request command and its skill, in the home of
+# the project's chat agent. Written from inside its container, as its user: nothing of the
+# lab follows a path the agent made. A container from before an upgrade gets them too.
+swarm_client() {
+  local c; c="$(cname "$1" chat)"
+  chat_running "$1" || die "the chat agent of $1 is not running: ./lab chat $1"
+  if [ "$2" = remove ]; then
+    "$DOCKER" exec -e HOME=/home/chat "$c" sh -c 'rm -rf "$HOME/.local/bin/lab-swarm" "$HOME/.claude/skills/lab-swarm"'
+    return
+  fi
+  has_mount "$c" /logs && has_mount "$c" /control || die "the chat container of $1 lacks the folders for requests: recreate it (./lab chat-stop $1, ./lab chat $1)"
+  "$DOCKER" exec -i -e HOME=/home/chat "$c" sh -c 'mkdir -p "$HOME/.local/bin" && cat > "$HOME/.local/bin/lab-swarm.tmp" && chmod 755 "$HOME/.local/bin/lab-swarm.tmp" && mv -f "$HOME/.local/bin/lab-swarm.tmp" "$HOME/.local/bin/lab-swarm"' < "$LAB_ROOT/templates/swarm/lab-swarm" \
+    && "$DOCKER" exec -i -e HOME=/home/chat "$c" sh -c 'mkdir -p "$HOME/.claude/skills/lab-swarm" && cat > "$HOME/.claude/skills/lab-swarm/SKILL.md"' < "$LAB_ROOT/templates/swarm/SKILL.md" \
+    || die "couldn't put the command into the container of $1"
+}
+# _swarm-timer: runs "lab swarm tick" every minute, as this user's systemd timer
+swarm_timer() {
+  local u="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  mkdir -p "$u"
+  cat > "$u/agent-lab-swarm.service" <<EOF
+[Unit]
+Description=Agent Lab: swarms that projects asked for
+
+[Service]
+Type=oneshot
+WorkingDirectory=$LAB_ROOT
+Environment=PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=$LAB_ROOT/lab swarm tick
+TimeoutStartSec=30min
+EOF
+  cat > "$u/agent-lab-swarm.timer" <<EOF
+[Unit]
+Description=Agent Lab: look for swarm requests every minute
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+EOF
+  "$SYSTEMCTL" --user daemon-reload && "$SYSTEMCTL" --user enable --now agent-lab-swarm.timer >/dev/null 2>&1 \
+    || die "couldn't start the timer that looks for requests (systemctl --user enable --now agent-lab-swarm.timer): no request would be read"
+}
+
 # ---- upgrading the lab itself
 #
 # The kit is developed like any other project: a chat agent works on it in the project
@@ -3146,6 +3276,12 @@ case "$cmd" in
   key) cmd_key "$@" ;;
   repo) cmd_repo "$@" ;;
   service) cmd_service "$@" ;;
+  swarm) exec "${SWARM[@]}" "$@" ;;
+  _swarm-up) swarm_up "$@" ;;
+  _swarm-report) swarm_report "$@" ;;
+  _swarm-collect) swarm_collect "$@" ;;
+  _swarm-client) swarm_client "$@" ;;
+  _swarm-timer) swarm_timer ;;
   limits) cmd_limits "$@" ;;
   swap) cmd_swap "$@" ;;
   source) cmd_source "$@" ;;

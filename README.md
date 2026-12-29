@@ -126,6 +126,17 @@ Projects created before workspaces keep their layout (a team's files in the code
 
 You can edit `.lab/AGENT_PROMPT.md` in a project's workspace to change how its agents behave, or `templates/` to change it for future projects. A project keeps the prompts it was created with: a change to `templates/` (also one that comes with an upgrade) only reaches new projects.
 
+### A swarm: a team that a project's own agent asks for
+
+`./lab swarm <name> on` lets a project's chat agent ask for a worker team by itself, within limits you set. It gets no `./lab` command, no Docker and no key: its command `lab-swarm` writes a request file (a task, a number of agents, a budget), and a timer on the server (`./lab swarm tick`, every minute, a systemd user timer that `on` installs) does the rest. No container is restarted for it.
+
+- **The limits** (`./lab swarm limits`): $20 per swarm, $100 per calendar month, 7 agents, 4 hours of work, 2 GB of memory per agent, one swarm at a time on the whole server. A request over a limit is refused with the reason; one that has to wait for memory or for another swarm keeps its place for 24 hours.
+- **The work** happens in a project of its own (`<name>-swarm-N`) on a copy of what the project has committed on `main`, so `./lab status`, `logs` and `steer` work on it. Agent 1 splits the task, the others work through it and check each other, and at the end agent 1 writes the report.
+- **The result** goes to the project's agent: a report, the findings, and the code as a branch (`swarm/<key>`) that it reviews and merges. The project's files are never changed. The copy is then removed.
+- **The money**: always the API key, never your plan. 15% is kept for the report and the rest is divided evenly; a session can spend at most what is left of its agent's share, and one that was killed counts as its whole allowance. Claude Code goes by its own estimate and can pass the cap a little, and a worker holds the key, so the hard stop is a spend limit or prepaid credits in the Claude Console. Teams you start by hand don't count towards the month.
+- **The data**: `./lab swarm <name> data on` also lets its swarms read the project's whole `/work` folder, read-only, with what git ignores. Files named `.env*` (down to four folders deep) and what you name with `--hide` are covered. Everything else in there can be read by agents with Internet access: look for stored keys first (`~/.local/bin/lab-swarm check-secrets` in the project's container lists names of files, never their content).
+- `./lab swarm` shows the month and the last requests, `./lab swarm stop <id>` ends one with a report (`--now`: without), `./lab swarm <name> off` takes the command away. The timer needs `sudo loginctl enable-linger $USER` to run while you are logged out.
+
 ### Keeping sessions cheap
 
 A session pays for its whole context again at every step, so cost grows with the square of a session's length: a session of 40 steps costs a dollar or two, one that chains several tasks and reaches 150k tokens costs several times that. The prompts and the loop are built around this:

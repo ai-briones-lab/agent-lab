@@ -266,6 +266,7 @@ header() {
 $( [ "$ROOT" != /work ] || echo "- The code branch of this team is \`$BRANCH\`: \`/work/repo\` has it checked out, and code is pushed with \`git -C /work/repo push origin HEAD:$BRANCH\`." )
 $(facts_lines)
 $(files_line)
+$(swarm_lines)
 
 ---
 
@@ -316,6 +317,57 @@ prune_logs() {
   old="$(ls -1t "$LOGS"/*.jsonl 2>/dev/null | tail -n +"$((KEEP_LOGS + 1))")" || true
   [ -n "$old" ] || return 0
   while IFS= read -r f; do rm -f -- "$f" "${f%.jsonl}.stderr"; done <<< "$old"
+}
+
+# A swarm ("lab swarm"): a worker team that a project's own agent asked for, with a total to
+# spend. Each agent has a fixed share of it (SWARM_SHARE), a session may spend what is left of
+# the share, and so the sum over the agents holds without anyone adding it up. Two phases: work,
+# and then agent 1 alone for the report, with a share of its own (SWARM_PHASE).
+#
+# /logs/session.open holds what the session at work may spend, from before it starts until its
+# line is in sessions.tsv. One still there at the next start belongs to a session that was
+# killed: it counts as spent in full, for nobody knows what it cost.
+swarm_settle() {
+  local open="$LOGS/session.open" t amount kind
+  [ -s "$open" ] || return 0
+  read -r t amount kind < "$open"
+  printf '%s\t%s\t137\t%s\t0\ttrue\t%s\t-\t%s\t0\t0\n' "$t" "$(date +%s)" "$amount" "$kind" "$LAB_AUTH" >> "$LOGS/sessions.tsv"
+  rm -f "$open"
+}
+# swarm_left: what is left of this agent's share in this phase, in dollars; empty when it is
+# too little for a session to do anything.
+swarm_left() {
+  touch "$LOGS/sessions.tsv"
+  awk -F'\t' -v share="$SWARM_SHARE" -v phase="${SWARM_PHASE:-work}" \
+    '($7 == "report") == (phase == "report") { n += $4 } END { left = share - n; if (left >= 0.3) printf "%.2f\n", left }' "$LOGS/sessions.tsv"
+}
+# swarm_cost <log> <cost told, or empty> <allowance>: a session that ended without telling its
+# cost counts as its whole allowance, unless the model never answered it.
+swarm_cost() {
+  if [[ "$2" =~ ^[0-9]+(\.[0-9]+)?([eE]-?[0-9]+)?$ ]]; then echo "$2"
+  elif grep -q '"type":"assistant"' "$1" 2>/dev/null; then echo "$3"
+  else echo 0; fi
+}
+# True when the swarm has a task list and nothing on it is open.
+swarm_finished() {
+  compgen -G 'tasks/*.json' >/dev/null || return 1
+  [ -z "$(jq -r 'select(.status != "done") | .id' tasks/*.json 2>/dev/null || echo unreadable)" ]
+}
+# An agent whose share is spent gives its unfinished task back, for one that can still pay.
+swarm_release() {
+  local f i mine=()
+  for f in current_tasks/*.txt; do
+    [ -f "$f" ] && [ "$(git log -1 --format=%an -- "$f" 2>/dev/null)" = "$PROJECT/agent-$AGENT_ID" ] && mine+=("$f")
+  done
+  [ "${#mine[@]}" -gt 0 ] || return 0
+  git rm -q -- "${mine[@]}" && git commit -q -m "agent $AGENT_ID has spent its share: its task is free again" || return 1
+  for i in 1 2 3; do git push -q origin HEAD:main 2>/dev/null && return 0; git pull -q --rebase || return 1; done
+  return 1
+}
+swarm_lines() { # for the session header
+  [ -n "${SWARM_SHARE:-}" ] || return 0
+  echo "- This is a swarm: the agent of the project \"${SWARM_OF:-}\" asked for this work and gets the report and the code branch back. This session may spend about \$${allowance:-$SWARM_SHARE}, and is cut off there: push what you have early."
+  [ ! -d "${SOURCE_DIR:-/source}" ] || echo "- \`/source\` is the live folder of that project, read-only, with the data git does not track (the code there may change while you read: use \`/work/repo\` for code). You have little memory: read large files in pieces. Never copy passwords or keys you come across, and never use them: name the file in the report instead."
 }
 
 nap() { sleep "$1" & wait $! || true; }   # interruptible sleep
@@ -927,20 +979,34 @@ export BASH_MAX_OUTPUT_LENGTH="${BASH_MAX_OUTPUT_LENGTH:-10000}"                
 export CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS="${CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS:-10000}"
 
 backoff=60
+allowance=""
 while [ "$stopping" = 0 ]; do
   if [ -e "$CONTROL/PAUSE" ]; then state paused; nap 20; continue; fi
+  [ -z "${SWARM_SHARE:-}" ] || swarm_settle
 
   if ! fresh_clones 2>>"$LOGS/loop.err"; then
     state error "git clone failed, see loop.err"; nap 60; continue
   fi
   cd "$ROOT" || continue
 
-  if [ -e DONE.md ]; then
+  if [ -n "${SWARM_SHARE:-}" ]; then
+    # The lab reads these states to end a phase (labswarm.py): "done", "spent" and "reported".
+    if [ "${SWARM_PHASE:-work}" = report ] && [ -e REPORT.md ]; then state reported "the report is written"; idle 300; continue; fi
+    if [ "${SWARM_PHASE:-work}" = work ] && swarm_finished; then state "done" "every task is done"; idle 300; continue; fi
+    allowance="$(swarm_left)"
+    if [ -z "$allowance" ]; then
+      swarm_release 2>>"$LOGS/loop.err"
+      state spent "this agent's share of the budget (\$$SWARM_SHARE) is used up"; idle 300; continue
+    fi
+    if [ -n "${MAX_BUDGET_USD:-}" ]; then allowance="$(awk -v a="$allowance" -v b="$MAX_BUDGET_USD" 'BEGIN { print (b > 0 && b < a ? b : a) }')"; fi
+  elif [ -e DONE.md ]; then
     # Finished. Idle cheaply; resume if someone deletes DONE.md.
     state "done" "DONE.md present"; idle 300; continue
   fi
 
-  if [ -e .lab/bootstrapped ]; then
+  if [ "${SWARM_PHASE:-}" = report ]; then
+    prompt_file=.lab/REPORT_PROMPT.md; kind=report
+  elif [ -e .lab/bootstrapped ]; then
     prompt_file=.lab/AGENT_PROMPT.md; kind=work
   elif [ "$AGENT_ID" = 1 ]; then
     prompt_file=.lab/INIT_PROMPT.md; kind=init
@@ -960,10 +1026,12 @@ while [ "$stopping" = 0 ]; do
   args=(-p "$prompt" --dangerously-skip-permissions --permission-prompts none
         --output-format stream-json --verbose)
   [ -n "${MODEL:-}" ] && args+=(--model "$MODEL")
-  [ -n "${MAX_BUDGET_USD:-}" ] && args+=(--max-budget-usd "$MAX_BUDGET_USD")
+  budget="${allowance:-${MAX_BUDGET_USD:-}}"
+  [ -n "$budget" ] && args+=(--max-budget-usd "$budget")
 
   state running "$kind session from $head"
   start=$(date +%s)
+  [ -z "$allowance" ] || echo "$start $allowance $kind" > "$LOGS/session.open"
   timeout --signal=INT --kill-after=120 "$SESSION_TIMEOUT" \
     claude "${args[@]}" >"$log" 2>"${log%.jsonl}.stderr" </dev/null &
   cpid=$!
@@ -973,11 +1041,13 @@ while [ "$stopping" = 0 ]; do
   end=$(date +%s)
 
   cost="$(result_field "$log" '.total_cost_usd // 0')"
+  [ -z "$allowance" ] || cost="$(swarm_cost "$log" "$(result_field "$log" '.total_cost_usd // empty')" "$allowance")"
   turns="$(result_field "$log" '.num_turns // 0')"
   is_error="$(result_field "$log" '.is_error // false')"
   read -r ctx_start ctx_peak <<< "$(context_stats "$log")"
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$start" "$end" "$rc" "${cost:-0}" "${turns:-0}" \
     "${is_error:-unknown}" "$kind" "$(basename "$log")" "$LAB_AUTH" "${ctx_start:-0}" "${ctx_peak:-0}" >> "$LOGS/sessions.tsv"
+  rm -f "$LOGS/session.open"
   [ -s "${log%.jsonl}.stderr" ] || rm -f "${log%.jsonl}.stderr"
   prune_logs
 

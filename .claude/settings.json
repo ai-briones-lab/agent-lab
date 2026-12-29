@@ -20,6 +20,8 @@
       "Bash(./lab podman * on*)",
       "Bash(./lab service *--purge*)",
       "Bash(./lab origins *--retire*)",
+      "Bash(./lab swarm * on*)",
+      "Bash(./lab swarm limits *)",
       "Bash(./lab chat-stop *--force*)",
       "Bash(./lab upgrade --*)",
       "Bash(./lab auth plan*)",
