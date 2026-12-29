@@ -57,12 +57,20 @@ case "$cmd" in
   check-secrets)
     # Names only. What is inside is never printed, and neither is a line that matched.
     cd "${LAB_SWARM_WORK:-/work}"
+    # Plain find and grep, which every system has. Each pattern is tried on a sample first: a search
+    # that cannot find anything must never read as "no keys here".
+    ci='(api[_-]?key|secret|passw(or)?d|token|access[_-]?key)[a-z0-9_]*["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"']?[A-Za-z0-9/+_.-]{12,}'
+    cs=(-e '-----BEGIN [A-Z ]*PRIVATE KEY' -e 'https?://[^/[:space:]:@]+:[^/[:space:]@]+@' -e 'sk-ant-[A-Za-z0-9_-]{8}' -e 'AKIA[0-9A-Z]{16}' -e 'gh[pousr]_[A-Za-z0-9]{20}')
+    for t in find grep sed sort; do command -v "$t" > /dev/null || die "check-secrets needs $t, which is not installed: nothing was checked"; done
+    for t in '-----BEGIN OPENSSH PRIVATE KEY' 'http://u:p@h' 'sk-ant-abcdefgh' 'AKIAABCDEFGHIJKLMNOP' 'ghp_abcdefghijklmnopqrst'; do
+      grep -qIsE "${cs[@]}" <<< "$t" || die "check-secrets: this system's grep does not find a sample key: nothing was checked"
+    done
+    grep -qIsiE -e "$ci" <<< 'API_KEY = "abcdefghijkl"' || die "check-secrets: this system's grep does not find a sample key: nothing was checked"
     {
       find . -name node_modules -prune -o \( -type f -o -type l \) \( -iname '.env*' -o -iname '*.pem' -o -iname '*.key' -o -iname '*.p12' -o -iname '*.pfx' -o -iname 'id_rsa*' -o -iname 'id_ed25519*' \
         -o -iname '*credential*' -o -iname '*secret*' -o -iname '*password*' -o -iname '*apikey*' -o -iname '*api_key*' -o -iname '*token*' -o -iname '.netrc' -o -iname '.pgpass' -o -iname '.git-credentials' \) -print
-      rg -l --hidden --no-ignore --no-messages --max-filesize 2M -g '!node_modules' -g '!.git/objects' \
-        -e '-----BEGIN [A-Z ]*PRIVATE KEY' -e '(?i)(api[_-]?key|secret|passw(or)?d|token|access[_-]?key)[a-z0-9_]*["'"'"']?\s*[:=]\s*["'"'"']?[A-Za-z0-9/+_.-]{12,}' \
-        -e 'https?://[^/\s:@]+:[^/\s@]+@' -e 'sk-ant-[A-Za-z0-9_-]{8}' -e 'AKIA[0-9A-Z]{16}' -e 'gh[pousr]_[A-Za-z0-9]{20}' . || true
+      find . \( -name node_modules -o -path '*/.git/objects' \) -prune -o -type f -size -2049k -exec grep -lIsE "${cs[@]}" {} + || true
+      find . \( -name node_modules -o -path '*/.git/objects' \) -prune -o -type f -size -2049k -exec grep -lIsiE -e "$ci" {} + || true
     } | sed 's|^\./||' | sort -u ;;
   *) usage ;;
 esac

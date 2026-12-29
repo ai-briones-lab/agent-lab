@@ -169,7 +169,15 @@ ok "with the data on, the whole folder is read-only and .env files and named pat
 printf 'broker = 1\napi_key = "abcdefghijklmnop1234"\n' > "$P/work/repo/conf.py"
 names="$(client check-secrets)"
 grep -qx 'repo/conf.py' <<< "$names" && grep -qx 'repo/.env' <<< "$names" && ! grep -q 'abcdefgh\|KEY=1' <<< "$names" || fail "check-secrets: $names"
-ok "check-secrets lists names and never what is inside"
+printf 'x = 1\n-----BEGIN OPENSSH PRIVATE KEY-----\n' > "$P/work/data/note.txt"; mkdir -p "$P/work/repo/node_modules/m"; cp "$P/work/repo/conf.py" "$P/work/repo/node_modules/m/"
+names="$(client check-secrets)"
+grep -qx 'data/note.txt' <<< "$names" && ! grep -q node_modules <<< "$names" || fail "check-secrets, a key in a plain file: $names"
+# the server and a project's image need not have the same tools: only what every system has, and never "clean" without a search
+mkdir "$T/fewbin" "$T/deafbin"; for t in bash find sed sort; do ln -s "$(command -v $t)" "$T/fewbin/$t"; ln -s "$(command -v $t)" "$T/deafbin/$t"; done
+out="$(PATH="$T/fewbin" client check-secrets 2>&1)" && fail "check-secrets without grep says: $out"; [[ "$out" == *"nothing was checked"* ]] || fail "check-secrets without grep: $out"
+printf '#!/bin/sh\nexit 1\n' > "$T/deafbin/grep"; chmod +x "$T/deafbin/grep"
+out="$(PATH="$T/deafbin" client check-secrets 2>&1)" && fail "check-secrets with a grep that finds nothing says: $out"; [[ "$out" == *"nothing was checked"* ]] || fail "check-secrets with a deaf grep: $out"
+ok "check-secrets lists names and never what is inside, and refuses to answer without a working search"
 
 lab swarm limits --month 100 > /dev/null; lab swarm demo off > /dev/null; [ ! -e "$P/chat-home/.local/bin/lab-swarm" ] || fail "off leaves the command"
 echo '{"task":"a task that is long enough","agents":1,"budget_usd":5}' | put 20260201-000000-aaaa; tick; [ ! -e "$ANS/20260201-000000-aaaa" ] || fail "off still answers"
