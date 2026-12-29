@@ -17,7 +17,7 @@ passed=0
 ok() { passed=$((passed + 1)); echo "ok   $*"; }
 
 mkdir -p "$T/lab/secrets"
-cp "$SRC/lab" "$SRC/labstat.py" "$SRC/lablogin.py" "$SRC/labdash.py" "$T/lab/"; cp -r "$SRC/templates" "$T/lab/"
+cp "$SRC/lab" "$SRC/labstat.py" "$SRC/lablogin.py" "$SRC/labdash.py" "$SRC/labchat.py" "$T/lab/"; cp -r "$SRC/templates" "$T/lab/"
 : > "$T/lab/lab.conf"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$T/docker"; chmod +x "$T/docker"
 export LAB_DOCKER="$T/docker"

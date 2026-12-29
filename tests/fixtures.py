@@ -315,6 +315,70 @@ def chat(n, title, state, opened_min, active_s, agents=(), link=True):
             "link": f"session_01Fixture{n}" if link else "", "agents": list(agents)}
 
 
+class Talk:
+    """Writes a chat's transcript the way Claude Code does (the fields the dashboard reads)."""
+
+    def __init__(self, home, sid, start, folder="-work", agent=None):
+        d = Path(home) / "projects" / folder
+        self.file = d / sid / "subagents" / f"agent-{agent}.jsonl" if agent else d / f"{sid}.jsonl"
+        self.file.parent.mkdir(parents=True, exist_ok=True)
+        self.at, self.n = start, 0
+
+    def row(self, **fields):
+        self.at += 7
+        self.n += 1
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(self.at))
+        with self.file.open("a") as f:
+            f.write(json.dumps({"parentUuid": None, "uuid": f"00000000-{self.n:04d}", "timestamp": stamp, **fields}) + "\n")
+
+    def you(self, text, **more):
+        self.row(type="user", origin={"kind": "human"}, message={"role": "user", "content": text}, **more)
+
+    def say(self, text):
+        self.row(type="assistant", message={"role": "assistant", "content": [{"type": "text", "text": text}]})
+
+    def call(self, call, name, **given):
+        self.row(type="assistant", message={"role": "assistant", "content": [{"type": "tool_use", "id": call, "name": name, "input": given}]})
+
+    def result(self, call, text, failed=False, told=None):
+        block = {"type": "tool_result", "tool_use_id": call, "content": text, **({"is_error": True} if failed else {})}
+        self.row(type="user", message={"role": "user", "content": [block]}, **({"toolUseResult": told} if told is not None else {}))
+
+    def meta(self, **fields):
+        self.file.with_suffix(".meta.json").write_text(json.dumps(fields))
+
+
+def photo_chat(root):
+    """What was said in the first chat of recipe-box, and by one of its subagents."""
+    home, sid = root / "projects" / "recipe-box" / "chat-home" / ".claude", "00000001-0000-4000-8000-000000000000"
+    t = Talk(home, sid, NOW - 95 * 60)
+    t.row(type="ai-title", aiTitle="Import recipes from photos")
+    t.you('<wake reason="mention"><project><message trigger="true" from="human" trust="principal" id="cmsg_1">'
+          "Read recipes from photos of handwritten cards &amp; keep the units</message></project></wake>")
+    t.say("I'll look at how the importer reads **typed** recipes first, then add photos to `importer.py`.")
+    t.call("toolu_01", "Bash", command="rg -n 'def parse' src && cat .env", description="Find the parsers")
+    t.result("toolu_01", "src/importer.py:12:def parse_card(text):\nsrc/units.py:4:def parse_unit(word):\nOCR_API_KEY=k9f2-very-secret-value\n")
+    t.call("toolu_02", "Edit", file_path="/work/repo/src/importer.py", old_string="x", new_string="y")
+    t.result("toolu_02", "The file has been updated.", told={"filePath": "/work/repo/src/importer.py", "structuredPatch": [
+        {"oldStart": 10, "oldLines": 5, "newStart": 10, "newLines": 8, "lines": [
+            " ", " ", "-def parse_card(text):", "-    lines = text.splitlines()", "+def parse_card(source):", '+    """A card as text, or as a photo that is read first."""',
+            "+    text = read_photo(source) if is_photo(source) else source", "+    lines = text.splitlines()", "     return Card(title=lines[0], steps=lines[1:])"]}]})
+    t.call("toolu_03", "Bash", command="python3 tools/add_units.py", description="Teach the converter the units on the cards")
+    t.result("toolu_03", "3 units added", told={"stdout": "3 units added", "stderr": "", "bashEditDiff": {"files": [
+        {"filePath": "/work/repo/src/units.py", "hunks": [{"oldStart": 21, "oldLines": 2, "newStart": 21, "newLines": 5, "lines": [
+            '     "tbsp": 15,', '+    "pinch": 0.3,', '+    "knob": 15,', '+    "glass": 200,', " }"]}]}], "moreFiles": 0}})
+    t.call("toolu_04", "Bash", command="pytest -q", description="Run the tests")
+    t.result("toolu_04", "FAILED tests/test_units.py::test_knob - assert 15 == 20\n1 failed, 41 passed in 2.31s", failed=True)
+    t.say("One test fails: a *knob* of butter is 20 g on your cards, and I had written 15. I'll correct it and let a subagent try the importer on all forty cards.")
+    t.call("toolu_05", "Agent", description="Test the importer on forty handwritten cards", prompt="Run the importer on cards/*.jpg", subagent_type="general-purpose")
+    a = Talk(home, sid, NOW - 9 * 60, agent="a1b2c3")
+    a.meta(agentType="general-purpose", description="Test the importer on forty handwritten cards", toolUseId="toolu_05")
+    a.row(type="user", isSidechain=True, message={"role": "user", "content": "Run the importer on cards/*.jpg and list what it misreads."})
+    a.call("toolu_a1", "Write", file_path="/work/repo/reports/cards.md", content="# Cards\n\n38 of 40 read right\n")
+    a.result("toolu_a1", "File created")
+    a.say("Two cards are misread: the 1 in *1/2 cup* is taken for a 7.")
+
+
 def build(root, evil=False):
     root = Path(root)
     (root / "projects").mkdir(parents=True)
@@ -338,6 +402,7 @@ def build(root, evil=False):
         chat(2, "Tag names", "idle", 300, 2600, [
             sub("Explore", f"Look at how others name tags, part {i}", 70, 2700 + i, True) for i in (1, 2, 3)]),
         chat(3, "", "idle", 60 * 50, 86400 * 2, link=False)])
+    photo_chat(root)
     chat_project(root, "garden-bot", age_h=400)
     told(root, "garden-bot", "Watering plan is live", [chat(4, "Frost warning", "idle", 200, 700)])
     chat_project(root, "tax-helper", age_h=900)

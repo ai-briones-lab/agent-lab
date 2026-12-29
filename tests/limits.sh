@@ -16,7 +16,7 @@ passed=0
 ok() { passed=$((passed + 1)); echo "ok   $*"; }
 
 mkdir -p "$T/lab/secrets" "$T/c" "$T/n"
-cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/lablogin.py" "$SRC/labdash.py" "$SRC/templates" "$T/lab/"
+cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/lablogin.py" "$SRC/labdash.py" "$SRC/labchat.py" "$SRC/templates" "$T/lab/"
 cp "$SRC/lab.conf" "$T/lab/lab.conf"   # the settings as published
 echo 'ANTHROPIC_API_KEY=test' > "$T/lab/secrets/worker.env"
 # shellcheck source=/dev/null

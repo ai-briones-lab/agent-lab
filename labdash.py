@@ -4,13 +4,16 @@
 Standard library only. The pages are plain server-rendered HTML that work without
 JavaScript (they reload themselves). With JavaScript, /app.js swaps in fresh content
 every few seconds and adds tooltips. Nothing here changes a project; the one page that acts
-is /login (signing in to Claude again, lablogin.py), guarded in "may_act". Every string
-that comes from an agent (commits, tasks, notes, logs, state) is escaped.
+is /login (signing in to Claude again, lablogin.py), guarded in "may_act". The pages that
+show what was said in a chat (/chats, /chat; labchat.py) are for signed-in devices only.
+Every string that comes from an agent (commits, tasks, notes, logs, state) is escaped.
 
 The look is a terminal's: one monospace font, hairlines, no decoration. It comes in a few
 themes (THEMES); the viewer picks one with the links at the foot of a page, and the choice
 is kept in a cookie of their browser.
 """
+import gzip
+import hashlib
 import hmac
 import html
 import ipaddress
@@ -24,6 +27,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
 
+import labchat
 import lablogin
 import labstat
 from labstat import BIG_CONTEXT, ago, code_repo, plural, progress_text, repo_text, session_text, short, tokens
@@ -191,7 +195,33 @@ html .sect h2:before,html h2.plain:before{content:none}.sect span{font-size:12px
 .fold>summary{font-size:15px;color:var(--ink)}
 .logins{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:2px 14px;min-height:44px;padding:10px 0;
 border-top:1px solid var(--line);font-size:13px}.logins .mute{font-size:12px}
-@media (max-width:600px){.agent{grid-template-columns:minmax(0,1fr) auto}.agent .pill{grid-area:1/2}
+.acts2{display:flex;flex-wrap:wrap;gap:0 18px;font-size:12px}.acts2 a{color:var(--mute);min-height:44px;display:inline-flex;align-items:center}
+.acts2 a:first-child{color:var(--ink)}
+.read{max-width:920px;margin:0 auto}.read .card{margin-bottom:14px}
+.ev{margin:0 0 4px;min-width:0;overflow-wrap:anywhere}.ev-say{margin:18px 0}
+.who{font-size:12px;color:var(--mute);margin-bottom:4px}.at{float:right;margin-left:10px;font-size:11px;color:var(--mute);font-weight:400;font-variant-numeric:tabular-nums}
+.prose{white-space:pre-wrap;font-size:14px;line-height:1.6}.prose+.prose,.prose+pre,pre+.prose{margin-top:8px}.lk{text-decoration:underline;text-underline-offset:2px}
+.prose code{background:var(--line);padding:0 4px}
+.ev-you{border-left:3px solid var(--good);padding:2px 0 2px 12px}
+.read pre{padding:8px 10px;border-left:1px solid var(--axis);margin:0 0 6px;color:var(--ink)}.read pre.out{color:var(--mute)}.read pre.code{border:1px solid var(--line);margin-top:8px}
+.read pre.in{max-height:none}.gap,.hk{display:block;color:var(--mute);font-size:11px;padding:4px 0}
+.read summary{padding:7px 0;min-height:34px;overflow-wrap:anywhere}.tool>summary b{color:var(--ink);font-weight:600}.td{color:var(--mute)}
+.ev-note{color:var(--mute)}.ev-note>summary{font-size:12px}.mid{text-align:center;font-size:12px;border-top:1px dashed var(--axis);padding-top:6px}
+.bad,.read pre.bad{color:var(--bad-ink)}.now{color:var(--good-ink);margin-left:8px}.tool .bad,.tool .mute{margin-left:8px}
+.day{text-align:center;font-size:12px;color:var(--mute);margin:20px 0 10px}
+.read{--add:#2ea043;--del:#e5484d}.plus{color:var(--add);font-weight:600}.minus{color:var(--del);font-weight:600}.pm{margin-left:10px;white-space:nowrap}
+.chg>summary,.flatrow{color:var(--ink)}.flatrow{padding:7px 0;font-size:13px}.path{font-weight:600}
+.diff{border:1px solid var(--line);font:12px/1.55 var(--mono);margin-bottom:6px;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:4}
+.diff span{display:block;padding:0 8px;border-left:3px solid transparent}.diff .hk{background:var(--line);padding:2px 8px}
+.diff .add{background:color-mix(in srgb,var(--add) 17%,transparent);border-left-color:var(--add)}
+.diff .del{background:color-mix(in srgb,var(--del) 17%,transparent);border-left-color:var(--del)}
+.go{display:flex;align-items:center;gap:8px;min-height:44px;flex-wrap:wrap}.go:hover{text-decoration:underline}
+.pick{display:block;padding:10px 0;min-height:44px;border-bottom:1px solid var(--line)}.pick b{font-weight:650;overflow-wrap:anywhere}
+.older{display:block;text-align:center;padding:14px;border:1px solid var(--line);color:var(--mute);margin-bottom:14px}
+body[data-f=edit] .filters [data-f=edit]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+body[data-f=say] .ev:not(.ev-say),body[data-f=tool] .ev:not(.ev-tool),body[data-f=edit] .ev:not(.ev-edit),body[data-f=error] .ev:not(.ev-err){display:none}
+.read .filters button{min-height:36px}
+@media (max-width:600px){.read .filters button{padding:4px 8px;font-size:12px}.agent{grid-template-columns:minmax(0,1fr) auto}.agent .pill{grid-area:1/2}
 .agent .now{grid-area:2/1/3/3;white-space:normal;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2}
 .themes a{padding:12px 1px}.themes{align-items:center}}
 .themes{padding:0 0 28px;font-size:12px;color:var(--mute);display:flex;flex-wrap:wrap;gap:2px 12px}
@@ -328,13 +358,19 @@ JS = r"""(() => {
   try { const f = sessionStorage.getItem('f'); if (f) document.body.dataset.f = f; } catch (e) {}
   if (tail()) scrollTo(0, document.body.scrollHeight);
 
-  let shown = main.innerHTML, busy = false;
+  let shown = main.innerHTML, busy = false, seen = '';
+  function on() {
+    busy = false;
+    live.className = 'on';
+    live.textContent = 'live · ' + new Date().toLocaleTimeString([], {hour12: false});
+  }
   async function tick() {
     if (document.hidden || busy || main.hasAttribute('data-still')) return;
     busy = true;
     try {
-      const r = await fetch(location.pathname, {cache: 'no-store'});
-      if (!r.ok) throw 0;
+      const r = await fetch(location.pathname, {cache: 'no-store', headers: seen ? {'X-Seen': seen} : {}});
+      if (r.status !== 204 && !r.ok) throw 0;
+      if (r.status === 204) return on();
       const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
       const next = doc.querySelector('main');
       if (next && next.innerHTML !== shown) {
@@ -348,8 +384,8 @@ JS = r"""(() => {
       document.title = doc.title;
       const a = document.querySelector('link[rel=icon]'), b = doc.querySelector('link[rel=icon]');
       if (a && b && a.href !== b.href) a.href = b.href;
-      live.className = 'on';
-      live.textContent = 'live · ' + new Date().toLocaleTimeString([], {hour12: false});
+      seen = r.headers.get('X-Main') || '';
+      on();
     } catch (e) {
       live.className = 'off';
       live.textContent = 'offline, retrying';
@@ -635,15 +671,27 @@ def sub_row(a, now):
             f"<div class=when>{e(a['role'] + ' · ' if a['task'] else '')}{e(when)}</div></div></div>")
 
 
+def read_links(p, c):
+    """Under a chat: read it here, or go on with it in the Claude app. Who is not signed in is asked to."""
+    links = []
+    if not p["outside"] and labchat.SID_RE.fullmatch(c["id"]):
+        links.append(f"<a href='/chat/{e(p['name'])}/{c['id']}'>read the chat →</a>")
+    if c["url"]:
+        links.append(f"<a href='{e(c['url'])}' target=_blank rel='noopener noreferrer'>open in Claude ↗</a>")
+    return f"<div class=acts2>{''.join(links)}</div>" if links else ""
+
+
 def chat_block(p, c, now):
     kind, words = chat_state(c, now)
     title = c["title"] or ("Chat opened " + time.strftime("%a %d %b, %H:%M", time.localtime(c["started"])) if c["started"] else "Untitled chat")
     since = c["active"] or c["since"]
     when = f"working for {dur(now - c['since'])}" if words == "working" and c["since"] else f"last active {ago(since, now)} ago" if since else ""
     inner = (f"<span class=row><b>{e(title)}</b>{pill(kind, words)}</span>"
-             f"<span class=when>{e(when)}{' · ' if when and c['url'] else ''}{'open in Claude ↗' if c['url'] else ''}</span>")
-    head = (f"<a class=chead href='{e(c['url'])}' target=_blank rel='noopener noreferrer'>{inner}</a>" if c["url"]
-            else f"<div class=chead>{inner}</div>")
+             f"<span class=when>{e(when)}</span>")
+    here = not p["outside"] and labchat.SID_RE.fullmatch(c["id"])
+    head = (f"<a class=chead href='/chat/{e(p['name'])}/{c['id']}'>{inner}</a>" if here
+            else f"<a class=chead href='{e(c['url'])}' target=_blank rel='noopener noreferrer'>{inner}</a>" if c["url"]
+            else f"<div class=chead>{inner}</div>") + read_links(p, c)
     alive = [a for a in c["agents"] if not a["finished"]]
     ended = [a for a in c["agents"] if a["finished"]]
     rows = "".join(sub_row(a, now) for a in alive)
@@ -704,6 +752,7 @@ def chat_card(p, now):
     if p.get("headline"):
         h.append(f"<p class=said>{e(p['headline'])}</p>")
     h.append(chats_html(p, now))
+    h.append(f"<div class=acts2><a href='/chats/{name}'>all chats, also closed ones →</a></div>")
     foot = [f"last commit {ago(p['commits'][0]['time'], now)} ago" if p["commits"] else "no commits yet"]
     if st and st["unpushed"]:
         foot.append(f"{plural(st['unpushed'], 'commit')} not pushed")
@@ -785,6 +834,7 @@ def html_overview(projects, now, outside=()):
         body.append(section("Chats"))
         body.append("<div class='grid projects'>" + "".join(chat_card(p, now) for p in busy) + "</div>" if busy
                     else "<p class=mute>No chat is open in any project.</p>")
+    body.append(f"<a class=logins href='/chats/{labchat.SERVER}'><span>Chats on the lab server →</span><span class=mute>the control room and others outside the projects</span></a>")
     if outside:
         body.append(section("Outside the lab") + "<div class='grid projects'>" + "".join(outside_card(p, now) for p in outside) + "</div>")
     if quiet:
@@ -883,6 +933,7 @@ def chat_hero(p, now):
         facts.append(("Model", c["model"], "of new chats"))
     return (f"<section class=card><div class=row><h2>{e(p['name'])}</h2>{'' if c['state'] == 'running' else pill(c['state'])}</div>"
             + (f"<p class=said>{e(p['headline'])}</p>" if p.get("headline") else "") + chats_html(p, now, True)
+            + f"<div class=acts2><a href='/chats/{e(p['name'])}'>all chats, also closed ones →</a></div>"
             + f"<div class=facts style='margin-top:14px'>{fact_cells(facts)}</div></section>")
 
 
@@ -1137,6 +1188,151 @@ def html_log(pdir, agent):
     return page(f"agent {agent} · {pdir.name}", crumbs, body, 10)
 
 
+# ---------------------------------------------------------------- the chats, to read (labchat.py)
+
+def chat_crumbs(place, *more):
+    name = "lab server" if place == labchat.SERVER else place
+    links = [f"<a href='/'><span class=logo></span>Agent Lab</a>", f"<a href='/chats/{e(place)}'>{e(name)}</a>", *more]
+    return "<span class=sep>/</span>".join(links)
+
+
+def open_state(place, now):
+    """{session: its chat} of what a project's container says is open; empty when it does not say."""
+    d = labstat.project_dir(place)
+    p = info(d, now) if d else None
+    return {c["id"]: c for c in open_chats(p, now)} if p and p["chat"] else {}
+
+
+def stamp(ts):
+    return time.strftime("%a %d %b, %H:%M", time.localtime(ts))
+
+
+def writing(s, now):
+    """Whether a session that nobody reports on is at work: a guess from its file."""
+    return now - s["mtime"] < 90
+
+
+def html_chats(place, now):
+    base, _ = labchat.base_dir(place)
+    every = labchat.sessions(place)
+    told = open_state(place, now)
+    rows = []
+    for s in every[:labchat.LISTED]:
+        seen = labchat.peek(base, s)
+        if not seen:
+            continue
+        c = told.get(s["sid"])
+        badge = pill(*chat_state(c, now)) if c else pill("running", "writing") if writing(s, now) else ""
+        title = short(labchat.mask(seen[0]), 100) or (c and c["title"]) or "Untitled chat"
+        rows.append(f"<a class=pick href='/chat/{e(place)}/{s['sid']}'><span class=row><b>{e(title)}</b>{badge}</span>"
+                    f"<span class=when>last wrote {e(stamp(s['mtime']))}</span></a>")
+    more = f"<p class='mute small'>The {labchat.LISTED} latest of {len(every)}.</p>" if len(every) > labchat.LISTED else ""
+    body = ("<div class=read><section class=card><h3>Chats, the latest first</h3>"
+            + ("".join(rows) or "<p class=mute>No chat has been kept here.</p>") + more + "</section></div>")
+    return page("Chats · Agent Lab", chat_crumbs(place), body, 20)
+
+
+FILTERS = ("<div class=filters><button data-f=all>All</button><button data-f=say>Messages</button><button data-f=tool>Tools</button>"
+           "<button data-f=edit>Changes</button><button data-f=error>Errors</button></div>")
+HIDES = ("<p class='mute small'>What looks like a key, token or password is shown as " + labchat.HIDDEN
+         + ". That catches the usual forms, not every secret.</p>")
+
+
+def html_chat(place, sid, agent, what, call, start, now):
+    """A chat, or with "agent" one of its subagents: its entries, or with "what" its code changes, or
+    one tool call in full. None when there is no such thing."""
+    base, _ = labchat.base_dir(place)
+    s = next((x for x in labchat.sessions(place) if x["sid"] == sid), None)
+    if not s:
+        return None
+    subs = labchat.subagents(base, s["parts"], sid)
+    a = next((x for x in subs if x["id"] == agent), None)
+    if agent and not a:
+        return None
+    chat_url = f"/chat/{place}/{sid}"
+    url = f"{chat_url}/agent/{agent}" if agent else chat_url
+    c = open_state(place, now).get(sid)
+    if a:
+        live = not a["finished"] and now - a["moved"] < QUIET
+    else:
+        live = chat_state(c, now)[1] in ("working", "needs you") if c else writing(s, now)
+    chat_title = (labchat.peek(base, s) or ("",))[0] or (c and c["title"]) or "Untitled chat"
+    with labchat.transcript(base, a["parts"] if a else (*s["parts"], sid + ".jsonl")) as (fd, tr):
+        title = short(labchat.mask((a["task"] or a["role"]) if a else tr.name() or chat_title), 140)
+        view = labchat.View(url, chat_url, fd, tr, subs, live)
+        up = [f"<a href='{chat_url}'>{e(short(labchat.mask(chat_title), 40))}</a>"] if agent or what else ["chat"]
+        if agent:
+            up.append(f"<a href='{url}'>subagent</a>" if what else "subagent")
+        if what == "tool":
+            use = view.use(call)
+            if not use:
+                return None
+            body = f"<div class=read>{view.tool(use, '', True)}{HIDES}</div>"
+            return page("Tool call", chat_crumbs(place, *up, "tool"), body, 0)
+        if what == "changes":
+            files = view.changes()
+            plus, minus = (sum(labchat.count(d)[k] for v in files.values() for _, d, _ in v) for k in (0, 1))
+            h = [f"<div class=read><section class=card><h2 class=plain>{e(title)}</h2>"
+                 f"<p>{plural(len(files), 'file')} changed <span class=pm><b class=plus>+{plus}</b> <b class=minus>−{minus}</b></span></p>"
+                 "<p class='mute small'>Every change this " + ("subagent" if agent else "chat") + " made, in the order it was made, file by file. "
+                 "What a later step or a command undid is still listed."
+                 + (" Its subagents' changes are on their own pages." if subs and not agent else "") + "</p></section>"]
+            for n, (path, made) in enumerate(files.items()):
+                h.append(f"<section class=card><h3>{labchat.t(labchat.path_text(path))}</h3>")
+                h += [labchat.diff_html(d, f"c-{n}-{i}", True, f"<span class=at>{e(stamp(at)) if at else ''}</span>") for i, (at, d, _) in enumerate(made)]
+                h.append("</section>")
+            return page("Code changes", chat_crumbs(place, *up, "changes"), "".join(h) + HIDES + "</div>", 0)
+        total = len(tr.rows)
+        newest = start is None
+        first = max(0, total // labchat.PAGE - 1) * labchat.PAGE if newest else min(start, total) // labchat.PAGE * labchat.PAGE
+        last = total if newest else min(total, first + labchat.PAGE)
+        badge = (pill(*{"finished": ("done", "finished"), "quiet": ("quiet", "quiet"), "working": ("running", "working")}[sub_state(a, now)]) if a
+                 else pill(*chat_state(c, now)) if c else pill("running", "writing") if live else "")
+        links = [f"<a href='{url}/changes'>code changes →</a>"] if tr.edits else []
+        link = (c and c["url"]) or (tr.link and "https://claude.ai/code/" + tr.link)
+        if a:
+            links.append(f"<a href='{chat_url}'>the chat that started it →</a>")
+        elif link:
+            links.append(f"<a href='{e(link)}' target=_blank rel='noopener noreferrer'>open in Claude ↗</a>")
+        h = [f"<div class=read data-chat><section class=card><div class=row><h2 class=plain>{e(title)}</h2>{badge}</div>"]
+        if a:
+            h.append(f"<div class=when>subagent · {labchat.t(a['role'])}</div>")
+        h.append(f"<div class=acts2>{''.join(links)}</div>")
+        if subs and not a:
+            h.append(f"<details id=d-subs><summary>{plural(len(subs), 'subagent')}</summary>" + "".join(
+                f"<a class=pick href='{chat_url}/agent/{x['id']}'><b>{labchat.t(short(x['task'] or x['role'], 120))}</b><br><span class=when>"
+                f"{labchat.t(short(x['role'], 40))} · {'finished' if x['finished'] else 'last wrote'} {e(stamp(x['moved']))}</span></a>" for x in subs) + "</details>")
+        h.append("</section>" + FILTERS)
+        if first:
+            h.append(f"<a class=older href='{url}?from={first - labchat.PAGE}'>↑ earlier ({first} entries)</a>")
+        h.append(view.entries(first, last, bool(a)) or "<p class=mute>Nothing to show yet.</p>")
+        if last < total:
+            nxt = first + labchat.PAGE
+            h.append(f"<a class=older href='{url}{f'?from={nxt}' if nxt < (total // labchat.PAGE - 1) * labchat.PAGE else ''}'>↓ later ({total - last} entries)</a>")
+        h.append(("<div data-tail class='mute small'>" + ("At work: this page follows along while you stay at the end." if live else "The end, for now.") + "</div>"
+                  if newest else "") + HIDES + "</div>")
+        return page(title, chat_crumbs(place, *up), "".join(h), 10 if newest else 0)
+
+
+def html_device(back, code="", said=""):
+    """Where a device signs in to read chats, with a code from the server."""
+    body = (f"<div class=read><section class=card><h2 class=plain>Sign in this device to read chats</h2>"
+            + (f"<p class=bad>{e(said)}</p>" if said else "")
+            + "<p>Chats show everything that was said and done in them, so they need more than the address of this page.</p>"
+              "<p>Ask the control room: <b>give me a dashboard sign-in code</b>. It runs <code>./lab dashboard sign-in</code> and shows you one, "
+              "good for ten minutes. This device then stays signed in for 90 days.</p>"
+              f"<form method=post action='/device'><input type=hidden name=token value='{TOKEN}'><input type=hidden name=back value='{e(back)}'>"
+              f"<input name=code value='{e(code)}' required autocomplete=off autocapitalize=characters spellcheck=false placeholder='XXXX-XXXX' aria-label=Code "
+              "style='font:inherit;font-size:18px;padding:10px;width:100%;box-sizing:border-box;margin:6px 0 10px'>"
+              "<button style='font:inherit;padding:12px 16px'>Sign in</button></form></section></div>")
+    return page("Sign in", "<a href='/'><span class=logo></span>Agent Lab</a><span class=sep>/</span>sign in", body, 0)
+
+
+def back_path(x):
+    """Where to go after signing in: a page of a chat, never another site."""
+    return x if re.fullmatch(r"/chats?/[A-Za-z0-9_/-]{1,300}", x or "") and "//" not in x else "/"
+
+
 # ---------------------------------------------------------------- page shell and server
 
 _request = threading.local()   # the theme of the request being answered (each request has its thread)
@@ -1213,6 +1409,8 @@ class Handler(BaseHTTPRequestHandler):
             data = {k: v[0] for k, v in parse_qs(self.rfile.read(size).decode("ascii", "replace")).items()}
         except OSError:
             return None
+        if self.path == "/device":
+            return self.device(data)
         if self.may_act() or not hmac.compare_digest(data.get("token", "").encode(), TOKEN.encode()):
             return self.send(403, html_login(time.time(), self.may_act(), "This page was out of date: try again."), login=True)
         target, said = data.get("target", ""), ""
@@ -1242,9 +1440,58 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def device(self, data):
+        back = back_path(data.get("back"))
+        if not hmac.compare_digest(data.get("token", "").encode(), TOKEN.encode()):
+            return self.send(403, html_device(back, data.get("code", "")[:20], "This page was out of date: try again."), login=True)
+        value = labchat.sign_in(data.get("code", "")[:100], self.headers.get("User-Agent", ""))
+        if not value:
+            return self.send(403, html_device(back, "", "That code is not right, was used already, or is older than ten minutes. Ask for a new one if it was copied well."), login=True)
+        safe = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
+        self.send_response(303)
+        self.send_header("Location", back)
+        self.send_header("Set-Cookie", f"{labchat.COOKIE}={value}; Path=/; Max-Age={labchat.DEVICE_TTL}; SameSite=Lax; HttpOnly{safe}")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def chat_page(self, path, query, now):
+        """The pages under /chats and /chat: nothing of them, not even whether one exists, without a signed-in device."""
+        if not labchat.signed_in(self.headers.get("Cookie")):
+            return self.send(403, html_device(back_path(path)), login=True)
+        m = re.fullmatch(r"/chats/(_server|[a-z0-9-]+)", path)
+        if m and labchat.base_dir(m.group(1)):
+            return self.send(200, html_chats(m.group(1), now))
+        m = re.fullmatch(r"/chat/(_server|[a-z0-9-]+)/([0-9a-f-]{36})(?:/agent/([A-Za-z0-9_-]{1,80}))?(?:/(changes)|/(tool)/([A-Za-z0-9_-]{1,100}))?", path)
+        if m and labchat.base_dir(m.group(1)) and labchat.SID_RE.fullmatch(m.group(2)):
+            place, sid, agent, changes, tool, call = m.groups()
+            start = re.fullmatch(r"from=(\d{1,9})", query)
+            try:
+                body = html_chat(place, sid, agent, changes or tool, call, int(start.group(1)) if start else None, now)
+            except FileNotFoundError:
+                body = None
+            if body:
+                return self.send(200, body)
+        return self.send(404, page("Not found", "<a href='/'><span class=logo></span>Agent Lab</a>",
+                                   "<section class=card>No such chat: it may have been deleted. <a href='/'>Back to the overview</a></section>", 0))
+
     def send(self, code, body, ctype="text/html; charset=utf-8", login=False):
-        data = body.encode("utf-8")
+        data = body.encode("utf-8", "replace")
+        # A page that polls says which content it has: the same again costs it nothing.
+        main = re.search(rb"<main.*</main>", data, re.S) if ctype.startswith("text/html") else None
+        mark = hashlib.sha256(main.group(0)).hexdigest()[:32] if main else ""
+        if code == 200 and mark and self.headers.get("X-Seen") == mark:
+            self.send_response(204)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        zipped = len(data) > 2000 and "gzip" in self.headers.get("Accept-Encoding", "")
+        if zipped:
+            data = gzip.compress(data, 5)
         self.send_response(code)
+        if mark:
+            self.send_header("X-Main", mark)
+        if zipped:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
@@ -1277,6 +1524,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, html_overview([info(d, now) for d in labstat.project_dirs()], now, labstat.outside_infos(now)))
             if path == "/login":
                 return self.send(200, html_login(now, self.may_act()), login=True)
+            if path == "/device":
+                code = re.fullmatch(r"code=([A-Za-z0-9-]{1,20})", url.query)
+                return self.send(200, html_device("/", code.group(1) if code else ""), login=True)
+            if path.startswith(("/chats/", "/chat/")):
+                return self.chat_page(path, url.query, now)
             if path == "/app.js":
                 return self.send(200, JS, "text/javascript; charset=utf-8")
             if path == "/api/status":

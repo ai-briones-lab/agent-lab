@@ -14,7 +14,7 @@ ok() { passed=$((passed + 1)); echo "ok   $*"; }
 port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
 
 mkdir -p "$T/lab/secrets/chat-login" "$T/home/.claude" "$T/bin"
-cp "$SRC/lab" "$SRC/labstat.py" "$SRC/lablogin.py" "$SRC/labdash.py" "$T/lab/"; cp -r "$SRC/templates" "$T/lab/"
+cp "$SRC/lab" "$SRC/labstat.py" "$SRC/lablogin.py" "$SRC/labdash.py" "$SRC/labchat.py" "$T/lab/"; cp -r "$SRC/templates" "$T/lab/"
 : > "$T/lab/lab.conf"
 export HOME="$T/home" PATH="$T/bin:$PATH" LAB_ROOT="$T/lab" LAB_DOCKER="$T/bin/docker" LAB_TMUX="$T/bin/tmux" T
 unset CLAUDE_CONFIG_DIR LAB_LOGIN_WARN LAB_DASHBOARD_URL ANTHROPIC_API_KEY

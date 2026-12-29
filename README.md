@@ -43,6 +43,10 @@ The pictures show a lab with made-up projects (`tests/fixtures.py`), not a real 
 
 ![Output of ./lab status: per project its state, tasks, commits and cost, and per agent what it is doing](docs/img/status.png)
 
+**A chat, to read.** What was said, each tool call with its result, and every code change as a diff, also those a shell command made; the subagents one tap away. See "Reading the chats".
+
+<img src="docs/img/chat.png" width="640" alt="A chat at phone width: messages, tool calls and a diff; and the same chat's code changes by file">
+
 **Themes.** The dashboard looks like a terminal. `mono` is the default and follows your system's light or dark setting; the links at the foot of every page switch to `paper`, `tokyo`, `ember`, `sand` or `phosphor`, and your browser remembers the choice.
 
 ![The same project page in the six themes](docs/img/themes.png)
@@ -156,6 +160,7 @@ agent-lab/
   lab, labstat.py, lab.conf     CLI, status, settings
   lab.conf.local                optional: settings of this machine, not tracked by git
   labdash.py                    the web dashboard (./lab dashboard)
+  labchat.py                    the chats on the dashboard: reading them, hiding secrets, signed-in devices
   docs/img/                     the pictures in this README
   CLAUDE.md, .claude/           instructions and permissions for the control room
   .claude/lab-local/            plugin: slash commands that run without a model call (/lab-status, /lab-logs)
@@ -209,6 +214,14 @@ Each agent is told how things stand around it, so that it does not have to ask: 
 
 `./lab files <name>` prints the folder of a project where you put documents for its agents that do not belong in the repository (papers, exports, data), and lists what is there. Copy files into it on the server. Every container of the project sees the folder read-only at `/files`: worker sessions are told when it holds something, a chat agent has a note in its memory. The documents are never committed, published or run by the lab. Containers created before a project had the folder don't see it until they are recreated; the command says so.
 
+### Reading the chats
+
+A thread in a Claude project shows what the agent posts, not what it does. On the dashboard, "read the chat" under an open chat shows all of it: messages, each tool call with its input and result, code changes as diffs, and each subagent's own chat. "All chats" on a project lists closed ones too, for as long as Claude Code keeps them, and "Chats on the lab server" the control room and other sessions of this machine's user. A page follows a chat at work while you stay at its end. "Code changes" lists every change of a chat by file. Nothing can be written to a chat from there.
+
+- **Sign in each device once.** These pages show everything that was said and done, so the address of the dashboard is not enough. `./lab dashboard sign-in` (or ask the control room for a dashboard sign-in code) prints a code for one device, good once and for ten minutes; that device then reads chats for 90 days. `./lab dashboard devices` lists the devices, `./lab dashboard sign-out` ends the access of all of them. The other pages stay open to whoever reaches the dashboard, and show of a chat its title, its state and its subagents' short tasks.
+- **Likely secrets are hidden.** Known forms of keys and tokens, private keys, passwords in addresses, values named `password`, `token`, `secret` and the like, and the values in the lab's own `secrets/*.env` and `secrets/services/` are shown as `••••••`. This is a guess by form: a secret that looks like ordinary text is shown.
+- **Where it comes from.** The transcripts Claude Code writes in the agent's home (`projects/<name>/chat-home`), read on this machine. No container has to be recreated for it, and an agent's `/work` is still never opened. A change that a command made is a diff only when Claude Code recorded it (recent versions do). Projects outside the lab have no transcripts here.
+
 ### Status files: what the dashboard shows of a place it does not look into
 
 The dashboard and `./lab status` only observe. Of a chat agent's folder they see nothing directly: that folder is the agent's, and its code may go straight to GitHub. Instead the agent's container writes, every minute, a small file about its own place, and the lab shows what the file says. The same file format serves projects that live outside the lab altogether (another machine, another VM): put `<name>.json` into the folder `status/` of the lab, by whatever means you have, and the project appears on the dashboard under "Outside the lab" and in `./lab status`, read-only. Nothing in the lab can act on it.
@@ -230,7 +243,7 @@ The dashboard and `./lab status` only observe. Of a chat agent's folder they see
 - `on_start` is optional: how the project's start script went at the last start of the container, with `state` (`running`, `ok`, `failed` or `timeout`), `at` (when it was started, seconds since 1970), `code` (its exit code) and `seconds` (how long it took).
 - `steering_bytes` and `state_lines` are optional: the size of what every session of the agent reads at its start beyond the lab's own block (the workspace's `CLAUDE.md`, rules without `paths:`, the index of its memory folder), and the length of `.planning/STATE.md`. Past 12000 bytes or 40 lines, `./lab status` and the dashboard say so: these files only grow unless the agent tidies them (its skill `tidy`), and old lines in them mislead it.
 - `branch`, `commit_count`, `unpushed`, `dirty` and `agents` are optional. `dirty` is the number of files changed and not committed. `agents` lists the subagents at work right now, each with a `role` and a short `task`.
-- `chats` is optional: the chats open right now, at most twenty, each with an `id`, a `title`, its `state` (`busy`, `idle` or `waiting`), `started`, `since` (when the state changed) and `active` (when it last wrote; all in seconds since 1970), a `link` (its id in the Claude app, `session_...`) and its own `agents`: `role`, `task`, `finished`, `started` and `moved` (when it last wrote). Without the field the dashboard says how many chats are open and not which. A chat's title and its subagents' short tasks are shown; what was said in it is never in the file, because the dashboard has no password.
+- `chats` is optional: the chats open right now, at most twenty, each with an `id`, a `title`, its `state` (`busy`, `idle` or `waiting`), `started`, `since` (when the state changed) and `active` (when it last wrote; all in seconds since 1970), a `link` (its id in the Claude app, `session_...`) and its own `agents`: `role`, `task`, `finished`, `started` and `moved` (when it last wrote). Without the field the dashboard says how many chats are open and not which. A chat's title and its subagents' short tasks are shown; what was said in it is never in the file, because the pages that show it have no sign-in.
 - `repos` is optional: the project's further repositories (see "Several repositories in one project"), at most twenty, each with a `name` (letters, digits, dots, dashes and underscores) and the same `branch`, `commit_count`, `unpushed`, `dirty` and `commits` as the code's. A project that has any is shown with one line per repository, the code's first.
 - A file older than five minutes (`LAB_STATUS_STALE`, in seconds, in the dashboard's environment) is shown as stale, with its age and what it last said: that is not an error. A file that is not valid, larger than 256 kB or a link is ignored, and every field is checked and shown as text.
 - A file named like a project of the lab is ignored: the lab's own projects are not replaced from outside.
@@ -245,7 +258,7 @@ A claude.ai login has a fixed last date, about a month after the sign-in. Using 
 - **A notification on your phone:** `./lab notify on` makes a private topic at [ntfy.sh](https://ntfy.sh); subscribe to it in the app "ntfy", then `./lab notify test`. The dashboard, while it runs, sends one message per login when the warning starts, one when the login can end any day, and one when it has ended. They pass through that service, whoever knows the topic can read them, and they say only which login and which dates. `./lab notify on https://your.server/topic` uses a server of your own, `off` stops them. Nothing is sent until you turn it on.
 - **Signing in again from the dashboard:** the line `Claude logins` at the foot of every page, which also says how long the login is good. It gives a sign-in link and takes the code claude.ai shows. No Claude has to be signed in for it, nor any container running, and the old login stays in use until the new one is complete, so do it before the end. The same page can restart the control room. In a terminal: `./lab login agents` or `./lab login lab`.
 
-The dashboard has no password: whoever can open it can use this page and put the lab on another Claude account. It therefore works only while the dashboard listens on `127.0.0.1` (reached through `tailscale serve` or an SSH tunnel), under `localhost`, an IP address, a `*.ts.net` name, or the name in `LAB_DASHBOARD_URL`.
+This page has no password: whoever can open the dashboard can use it and put the lab on another Claude account. It therefore works only while the dashboard listens on `127.0.0.1` (reached through `tailscale serve` or an SSH tunnel), under `localhost`, an IP address, a `*.ts.net` name, or the name in `LAB_DASHBOARD_URL`.
 
 ### Deploy keys: the agent pushes to GitHub itself
 
