@@ -231,10 +231,18 @@ _COMMAND = re.compile(r"<command-name>(.*?)</command-name>", re.S)
 _NOTE = re.compile(r"<note>(.*?)</note>", re.S)
 _STOPPED = re.compile(r"\[Request interrupted by user[^\]]*\]")
 _CODE = re.compile(r"```.*?(?:```|\Z)|`[^`\n]*`|https?://\S+", re.S)
-_QUESTION = re.compile(
-    r"\?(?=[\s*_)\"'»”]|$)|\b(?:please|let me know|tell me|up to you|you (?:decide|choose)|(?:waits?|waiting) (?:for|on) you|needs? you"
+_QUOTED = re.compile(r'"[^"\n]*"|“[^”\n]*”|«[^»\n]*»|^[ \t]*>.*$', re.M)
+_QUESTION = re.compile(r"\?(?=[\s*_)]|$)")
+# A request made without a question mark, in one sentence.
+_REQUEST = re.compile(
+    r"\b(?:please(?! (?:re-?open|reload|refresh|note|ignore)\b)|let me know|tell me|up to you|you (?:decide|choose)|(?:waits?|waiting) (?:for|on) you|needs? you"
     r"|your (?:explicit |final |own )?(?:yes|ok|okay|go|go-ahead|approval|permission|confirmation|decision|choice|call|word|answer|reply)"
     r"|s['’]il (?:te|vous) pla[iî]t|dis-moi|dites-moi|(?:ton|votre) (?:accord|feu vert|avis|choix)|(?:ta|votre) (?:décision|réponse)|à (?:toi|vous) de)\b", re.I)
+# The same words about another day, about nothing to do, or about an answer that was given.
+_NOT_YET = re.compile(
+    r"^\W*(?:if|when|whenever|once|after|as soon as|si|quand|dès que|après) (?!you\b|tu\b|vous\b)|\b(?:you['’]ll|you will) be asked\b|\bI(?:['’]ll| will) ask\b"
+    r"|\b(?:nothing|no longer|does(?:n['’]t| not)|do(?:n['’]t| not)) (?:needs?|waits?|waiting)\b|\b(?:threads|chats|those|ones) that (?:waits?|needs?)\b|\basks for your\b|\b(?:thanks|thank you) for your\b|\b(?:got|received|following|per) your\b", re.I)
+_NO_HURRY = re.compile(r"\byou (?:do(?:n['’]t| not) (?:need|have) to|need(?:n['’]t| not)) (?:do|decide|answer)\b|\bnothing (?:for you )?to do\b|\bno action\b|\bnothing (?:is )?needed\b", re.I)
 _REPLY = re.compile(r"(?:yes|yep|ok|okay|no|sure|go|do it|oui|non|d['’]accord|vas-y)\b(?:\W+\w+){0,7}\W*", re.I)      # a first message that only answers something
 _ASKED = re.compile(r"\[This message comes from the lab's control room.*?\]\s*", re.S)   # how "lab ask" begins its message
 _ARGS = re.compile(r"<command-args>(.*?)</command-args>", re.S)
@@ -278,8 +286,20 @@ def heard(row):
 
 
 def asks(text):
-    """Whether a message seems to ask its reader for something: a guess from its words, code and links left out."""
-    return bool(_QUESTION.search(_CODE.sub(" ", str(text))))
+    """Whether a message seems to wait for its reader: a guess from its words, sentence by sentence,
+    with code, links and quotations left out."""
+    lines = [x for x in re.split(r"(?<=[.!?…])\s+|\n+", _QUOTED.sub(" ", _CODE.sub(" ", str(text)))) if x.strip()]
+    return any(_QUESTION.search(x) or (_REQUEST.search(x) and not _NOT_YET.search(x) and not _NO_HURRY.search(" ".join(lines[n:n + 2])))
+               for n, x in enumerate(lines))
+
+
+def answered(text, since):
+    """Whether a message of another session carries words of the human that are newer than "since"."""
+    for tag in re.findall(r"<cited\b[^>]*\bauthor=\"user\"[^>]*>", text):
+        at = re.search(r"\bat=\"([^\"]*)\"", tag)
+        if not at or when({"timestamp": at.group(1)}) >= since:
+            return True
+    return False
 
 
 class Transcript:
@@ -302,8 +322,9 @@ class Transcript:
         self.renamed = self.cited = ""       # of a thread of a Claude project: the title it gave itself, the words it was started for
         self.note = self.spoke = ""          # what the coordinator told it to do, the first thing Claude said
         self.thread = self.resolved = False  # whether it is such a thread, and whether it closed itself
-        self.asked = False     # whether Claude asked the human something they have not answered
-        self.silent = False    # whether a thread's last turn ended with "nothing to tell the human"
+        self.asked = 0         # when Claude asked the human something they have not answered, else 0
+        self.card = False      # whether this turn put a card with a choice or a draft before them
+        self.owed = False      # whether a thread has not reacted yet to what the human wrote in it
 
     def feed(self, fd):
         st = os.fstat(fd)
@@ -356,11 +377,12 @@ class Transcript:
                         self.renamed = given["title"]
                     elif tool == "set_thread_resolved":
                         self.resolved = given.get("resolved") is True
-                    elif tool == "no_reply_needed":
-                        self.silent = True
-                    elif tool in ("post_message", "post_widget", "request_decision"):
-                        self.silent = False
-                        self.asked = self.asked or tool != "post_message" or asks(given.get("text") or "")
+                    if tool and tool != "update_progress_checklist":
+                        self.owed = False
+                    if tool in ("post_message", "post_widget", "request_decision"):
+                        # The last post decides; a card stays open through what is posted after it in its turn.
+                        self.card = self.card or tool == "request_decision" or given.get("widget") in ("message_compose_v1", "writing_draft_v0")
+                        self.asked = (when(row) or 1) if self.card or asks(given.get("text") or "") else 0
                         self.spoke = self.spoke or short(str(given.get("text") or ""), 200)
                     if b.get("name") in ("Edit", "Write"):
                         self.writes.add(str(b["id"]))
@@ -370,7 +392,7 @@ class Transcript:
                     if str(b.get("text") or "").strip():
                         self.spoke = self.spoke or short(str(b["text"]), 200)
                         if not self.thread:        # what a thread writes outside its tools reaches nobody
-                            self.asked = asks(b["text"])
+                            self.asked = (when(row) or 1) if asks(b["text"]) else 0
             if show:
                 self.rows.append(at)
         elif kind in ("user", "attachment"):
@@ -391,16 +413,18 @@ class Transcript:
                     return
                 self.said.add(mark)
                 self.rows.append(at)
-                self.silent = False
+                self.card = False
                 if said[0] == "note":
                     if said[2].startswith(("<relay", "<project_claude_message")):
                         self.thread = True
+                        if self.asked and answered(said[2], self.asked):
+                            self.asked = 0
                         words, told = _CITED.search(said[2]), _NOTE.search(said[2]) if 'reason="spawn"' in said[2][:400] else None
                         self.note = self.note or (short(html.unescape(told.group(1)), 200) if told else "")
                         self.cited = self.cited or (short(html.unescape(words.group(1)), 200) if words else "")
                     return
                 if said[0] == "you":
-                    self.resolved = self.asked = False      # the human wrote again
+                    self.resolved, self.asked, self.owed = False, 0, True      # the human wrote again
                     self.thread = self.thread or '<message trigger="true"' in flat(row["message"]["content"] if kind == "user" else row["attachment"].get("prompt"))
                 if not said[2].startswith("/") and not self.first:
                     self.first = short(re.sub(r"\[(?:image|file): [^\]\n]*\]", "", said[2]), 200)
@@ -516,7 +540,7 @@ def facts(base, s, place):
     if not hit or hit[0] != seen:
         try:
             with transcript(base, (*s["parts"], s["sid"] + ".jsonl")) as (_, tr):
-                out = {"title": tr.name(place), "thread": tr.thread, "resolved": tr.resolved, "asked": tr.asked, "silent": tr.silent, "link": tr.link,
+                out = {"title": tr.name(place), "thread": tr.thread, "resolved": tr.resolved, "asked": bool(tr.asked), "silent": tr.thread and not tr.owed, "link": tr.link,
                        "note": "" if tr.renamed or tr.named or tr.title else tr.note}
         except (OSError, ValueError):
             out = {"title": (peek(base, s, place) or ("",))[0], "note": "", "thread": False, "resolved": False, "asked": False, "silent": False, "link": ""}

@@ -638,9 +638,8 @@ def sub_state(a, now):
 
 def chat_state(c, now):
     """(state for the pill, words). "your turn" is a chat whose last turn ended. It is not the human's when
-    nothing was said in it, when a command it started still runs, or when a thread ended its turn by
-    saying that there is nothing to tell; but the last two are, while a question waits for the answer
-    (labchat.asks, a guess). After a day of silence it no longer counts as waiting for anyone."""
+    nothing was said in it, when a command it started still runs, or when it is a thread that has
+    answered them; but the last two are, while its last post asks something (labchat.asks, a guess). After a day of silence it no longer counts as waiting for anyone."""
     if c["state"] == "waiting":
         return "backoff", "needs you"
     if c["state"] == "busy":

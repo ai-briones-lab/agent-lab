@@ -461,7 +461,6 @@ def trail_map(root):
     t = Talk(home, sid("d"), NOW - 5030)
     post(t, "The bridge data is ready, but it changes the live map, so it needs your yes.")
     t.say("Posted the result in the thread.")
-    post(t, "The backup is finished.")
     mute(t)
     touch(t, 5000)
     touch(thread(home, "e", "Yes, make that this.", 6900, note="Give the peaks their heights"), 6900)

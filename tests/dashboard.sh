@@ -155,12 +155,39 @@ PY
 python3 - "$SRC" <<'PY' || fail "what counts as asking the human"
 import sys
 sys.path.insert(0, sys.argv[1])
-from labchat import asks
+from labchat import Transcript, asks
 for x in ("The fix is ready, but it restarts the server, so it needs your yes", "It still waits for your yes to restart the queue.", "You decide.", "This waits for you.",
-          "Your decision: A or B", "Which one?", "Please look.", "Il me faut ton accord."):
+          "Shall I have it set up?", "**What I'd do on your yes**\n- move the data", "Your decision: A or B", "Please approve the next prompt.", "If you agree, tell me.",
+          "You don't need to do anything for the backup. It runs. The restart needs your yes.", "Il me faut ton accord."):
     assert asks(x), x
-for x in ("The fix is on main.", "See https://a.example/?q=1 or `what?`", "Your chats are listed.", "It waits for the build."):
+for x in ("The fix is on main.", "See https://a.example/?q=1 or `what?`", "It waits for the build.", 'Requests such as "it needs your yes" and “which one?” now count.',
+          "The switch itself is your decision. You don't need to do anything now.", "After two matching evenings, you'll be asked for your yes.",
+          "If a chat drops out of auto again, tell me.", "Fixed and live, please reopen the page once.", "Nothing waits for you.",
+          "The dashboard was missing some threads that wait for your answer.", "The command installs it, and asks for your approval if the control room runs it.", "Thanks for your answer."):
     assert not asks(x), x
+
+def after(*steps):
+    """(asked, owed) after these steps of a thread, a minute apart from 13:00."""
+    tr = Transcript()
+    for n, (what, text) in enumerate((("you", "Start"), *steps)):
+        row = {"type": "user", "timestamp": f"2026-12-29T13:{n:02d}:00.000Z", "message": {"content": text}}
+        if what == "you":
+            row["origin"] = {"kind": "human"}
+        elif what != "relay":
+            use = {"type": "tool_use", "id": str(n), "name": "mcp__hearthbot__" + what, "input": text if isinstance(text, dict) else {"text": text}}
+            row = {**row, "type": "assistant", "message": {"content": [use]}}
+        tr.take(row, (n, 1))
+    return bool(tr.asked), tr.owed
+relay = lambda at, who="user": ("relay", f'<project_claude_message><relay from="coordinator"><cited id="c" author="{who}" at="2026-12-29T{at}Z" where="timeline">Yes</cited></relay></project_claude_message>')
+ask, quiet = ("post_message", "Shall I?"), ("no_reply_needed", {})
+assert after() == (False, True) and after(quiet) == (False, False) and after(("update_progress_checklist", "x")) == (False, True)
+assert after(ask, quiet) == (True, False) and after(ask, ("you", "Yes")) == (False, True)
+assert after(ask, ("post_message", "Done.")) == (False, False), "the last post decides"
+assert after(ask, ("update_progress_checklist", "x"), quiet) == (True, False), "progress is no post"
+assert after(ask, relay("13:01:30")) == (False, False), "an answer given in another chat"
+assert after(ask, relay("12:59:00")) == (True, False) and after(ask, relay("13:01:30", "coordinator")) == (True, False), "older words, or not the human's"
+assert after(("request_decision", {}), ("post_message", "The report is attached.")) == (True, False), "a card stays open"
+assert after(("post_widget", {"widget": "chart_display_v0", "text": "Sales by month."})) == (False, False)
 PY
 # Where a container could ask, a chat's own words are no title: neither under a foreign name nor in the status.
 curl -s -H 'Host: evil.example' "localhost:$PORT/" > "$T/closed"; get /api/status >> "$T/closed"
