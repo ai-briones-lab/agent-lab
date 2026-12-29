@@ -32,6 +32,9 @@ WORK=/work/repo
 BRANCH="${BRANCH:-main}"   # where a worker team's code goes
 # Where sessions start: the workspace if the project has one, else the code.
 if [ -d "$OUTER" ] || { [ "${MODE:-}" = chat ] && [ -d /work/.git ]; }; then ROOT=/work; else ROOT="$WORK"; fi
+# How many chats may be open at once from the Claude app ("lab limits <name> --chats N"): read
+# from the control folder each time the connection starts, so a new number needs no new container.
+chats() { local n; n="$(cat "$CONTROL/CHATS" 2>/dev/null)"; if [[ "$n" =~ ^[1-9][0-9]?$ ]]; then echo "$n"; else echo 4; fi; }
 
 # Empty lines in secrets/worker.env arrive as empty variables: drop them so they can't shadow the real credential.
 [ -n "${ANTHROPIC_API_KEY:-}" ] || unset ANTHROPIC_API_KEY
@@ -734,7 +737,7 @@ LEAD
 - Before the first push to a repository, when a push or a fetch is refused (\`Permission denied\`, \`Repository not found\`), for a second repository or a read-only key, and for what publishing does: skill \`lab-github-keys\`.
 
 ### Other sessions in this clone
-- Every session with you works in $( [ "$ws" = 1 ] && echo "\`/work\` and \`/work/repo\`" || echo "\`/work/repo\`" ): up to four from the Claude app, each \`./lab ask\`, each \`./lab chat --new\`. They share one working tree, one index and one checked-out branch$( [ "$ws" = 0 ] || echo " in each of the two" ).
+- Every session with you works in $( [ "$ws" = 1 ] && echo "\`/work\` and \`/work/repo\`" || echo "\`/work/repo\`" ): up to $(chats) from the Claude app, each \`./lab ask\`, each \`./lab chat --new\`. They share one working tree, one index and one checked-out branch$( [ "$ws" = 0 ] || echo " in each of the two" ).
 - Run \`git status\` before you edit. Uncommitted changes that are not yours belong to another session: leave them, and commit your own files by name (\`git add <paths>\`, not \`git add -A\`).
 - Switching branch, \`git stash\`, \`git reset --hard\` and a rebase change the files under every other session, and under your subagents. Stay on \`main\` there. For work on another branch, and for each subagent that writes code, use a tree of its own: \`git -C /work/repo worktree add $( [ "$ws" = 1 ] && echo /work/.trees || echo /work )/<branch> -b <branch>\` (it stays with the folder$( [ "$ws" = 0 ] || echo ", and the workspace does not track \`.trees/\`" )). If it has to happen in \`/work/repo\`, find the other sessions with ListAgents, ask them with SendMessage, and wait for their answer.
 
@@ -959,7 +962,7 @@ EOF
     free_hand 2>>"$LOGS/loop.err"
     state running "Remote Control: open \"$PROJECT\" in the Claude app (${MODEL:-default model})"
     claude remote-control --name "$PROJECT" --remote-control-session-name-prefix "$PROJECT" \
-      --spawn same-dir --capacity 4 --permission-mode bypassPermissions \
+      --spawn same-dir --capacity "$(chats)" --permission-mode bypassPermissions \
       >>"$LOGS/remote-control.log" 2>&1 &
     cpid=$!
     wait "$cpid"; rc=$?

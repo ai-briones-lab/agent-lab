@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests the cores and memory a container may use: by default all cores and the machine's
 # memory less a reserve, "./lab limits" for one project's own values, applied to running
-# containers without a restart. Stub docker that keeps containers as files
+# containers without a restart, and how many chats may be open at once. Stub docker that keeps containers as files
 # (tests/containers.inc), and a made-up /proc/meminfo. Run: tests/limits.sh
 set -euo pipefail
 
@@ -88,6 +88,90 @@ grep -qx 'update --cpus 12 --memory 15360m --memory-swap 15360m lab-demo-chat' "
 out="$(lab limits demo 2>&1)"; [[ "$out" == *"lab-demo-svc-sqlserver"*"up to 2 cores, 3.0 GB"* ]] || fail "lab limits does not show the service's container: $out"
 ok "--default goes back to the lab's values, a failed change is explained, and a service keeps its own"
 
+# How many chats may be open at once. The number is kept for the container to read; nothing is restarted for it.
+: > "$CALLS"
+out="$(lab limits demo --chats 10 2>&1)" || fail "--chats failed: $out"
+[ "$(cat "$P/control/CHATS")" = 10 ] || fail "the number of chats is not kept with the project"
+! grep -q "^\(stop\|rm\|restart\|run\|update\|kill\|exec\) " "$CALLS" || fail "--chats alone touched a container: $(cat "$CALLS")"
+[[ "$out" == *"up to 10 chats open at once"*"Nothing was restarted"*"--chats 10 --now"*"closes the open chats"* ]] || fail "--chats does not tell when it holds: $out"
+[[ "$(lab limits demo 2>&1)" == *"demo: up to 10 chats open at once from the Claude app (its own setting)"* && "$(lab limits team 2>&1)" == *"team: up to 4 chats"*"(the lab's default)"* ]] || fail "lab limits <name> does not show the chats"
+[[ "$(lab limits 2>&1)" == *"demo has its own: up to 10 chats"* ]] || fail "lab limits does not name the project with its own number of chats"
+[[ "$(lab status demo 2>&1)" == *"limits of its own, per agent container: 10 chats at once"* ]] || fail "status does not show the chats"
+for bad in "0" "33" "100" "-1" "many" "2.5" "04" "5 --cpus 2" "5 --default"; do
+  # shellcheck disable=SC2086
+  if lab limits demo --chats $bad >/dev/null 2>&1; then fail "accepted: --chats $bad"; fi
+done
+if lab limits --chats 5 >/dev/null 2>&1; then fail "--chats without a project was accepted"; fi
+if lab limits demo --now >/dev/null 2>&1; then fail "--now without a number was accepted"; fi
+[ "$(cat "$P/control/CHATS")" = 10 ] && ! grep -q '^CPUS=' "$P/project.env" || fail "a refused number of chats changed the project"
+ok "a project may have more chats open at once than the four of the others"
+
+# --now: only the connection to the Claude app starts again. The stub runs what "docker exec" is
+# given in a made-up container: a loop from before (its own number, 4) or today's, a claude
+# that is a stand-in, and pgrep and pkill that see that one alone.
+X="$T/box"; mkdir -p "$X/bin" "$X/lib/node_modules/@anthropic-ai/claude-code/bin" "$X/logs"
+cat > "$X/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe" <<BOX
+#!/bin/bash
+[ "\${1:-}" = remote-control ] || { echo stand-in; exit 0; }
+echo "\$*" >> "$X/started"; echo "\$\$ claude \$* " > "$X/now"
+[ -e "$X/job" ] || { setsid sleep 300 > /dev/null 2>&1 & echo \$! > "$X/job"; }
+exec python3 -c 'import os, signal, sys, time
+def end(*_): os.path.exists("$X/now") and os.remove("$X/now"); sys.exit(0)
+signal.signal(signal.SIGINT, end); signal.signal(signal.SIGTERM, end)   # a shell could not trap INT here: the loop starts this with "&"
+while True: time.sleep(0.1)'
+BOX
+chmod 755 "$X/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe"
+cat > "$X/bin/pgrep" <<BOX
+#!/bin/bash
+grep -E -- "\$(echo "\$2" | sed 's/^^/^[0-9]+ /')" "$X/now" 2>/dev/null | cut -d' ' -f1 | grep .
+BOX
+printf '#!/bin/bash\nkill -INT "$(cut -d" " -f1 "%s/now")"\n' "$X" > "$X/bin/pkill"
+chmod 755 "$X/bin/pgrep" "$X/bin/pkill"
+mv "$T/docker" "$T/docker.files"
+cat > "$T/docker" <<BOX
+#!/bin/bash
+[ "\$1" = exec ] && [ -e "$X/on" ] || exec "$T/docker.files" "\$@"
+echo "\$*" >> "\$CALLS"; shift
+while [[ "\$1" == -* ]]; do [ "\$1" != -u ] || shift; shift; done; shift
+a=(); for x in "\$@"; do x="\${x//\/usr\/local\/bin/$X/bin}"; a+=("\$x"); done
+if [ "\${a[0]}" = sh ]; then sed "s#/control/CHATS#$P/control/CHATS#" | PATH="$X/bin:\$PATH" "\${a[@]}"; else PATH="$X/bin:\$PATH" "\${a[@]}"; fi
+BOX
+chmod 755 "$T/docker"; touch "$X/on"
+part="$(sed -n '/^    claude remote-control --name/,/^    nap 30/p' "$SRC/worker/loop.sh")"
+[[ "$part" == *'--capacity "$(chats)"'* ]] || fail "the loop does not use the number"
+box() { # box <old|new>: a container whose loop is from before, or today's
+  local cap; rm -f "$X/started" "$X/now" "$X/job"; ln -sfn ../lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe "$X/bin/claude"
+  { echo 'nap() { sleep 0.5; }; state() { :; }; stopping=0; PROJECT=demo'; echo "LOGS='$X/logs'; CONTROL='$P/control'"
+    if [ "$1" = new ]; then grep '^chats() ' "$SRC/worker/loop.sh"; echo "while :; do"; echo "$part"; else echo "while :; do"; echo "${part/'"$(chats)"'/4}"; fi; echo done; } > "$X/bin/lab-loop"
+  PATH="$X/bin:$PATH" bash "$X/bin/lab-loop" & LOOP=$!
+  for _ in $(seq 50); do [ ! -e "$X/now" ] || break; sleep 0.1; done; [ -e "$X/now" ] || fail "the stand-in for a container did not start"
+}
+unbox() { kill "$LOOP" 2>/dev/null || true; kill "$(cut -d' ' -f1 "$X/now")" "$(cat "$X/job")" 2>/dev/null || true; wait "$LOOP" 2>/dev/null || true; }
+trap 'unbox; rm -rf "$T"' EXIT
+for age in old new; do
+  echo 4 > "$P/control/CHATS"; box "$age"; : > "$CALLS"
+  out="$(LAB_CHATS_WAIT=5 lab limits demo --chats 10 --now 2>&1)" || fail "--now failed with an $age loop: $out"
+  [[ "$out" == *"open chats are closing"*"connected again, with up to 10 chats"* ]] || fail "--now with an $age loop: $out"
+  [ "$(grep -o -- '--capacity [0-9]*' "$X/started" | tr '\n' ' ')" = "--capacity 4 --capacity 10 " ] || fail "$age loop: the connection did not take the number: $(cat "$X/started")"
+  grep -q -- '^remote-control --name demo --remote-control-session-name-prefix demo --spawn same-dir --capacity 10 --permission-mode bypassPermissions$' "$X/started" || fail "$age loop: the call changed otherwise: $(cat "$X/started")"
+  kill -0 "$LOOP" && kill -0 "$(cat "$X/job")" || fail "$age loop: the loop or a detached job ended with the connection"
+  ! grep -q "^\(stop\|rm\|restart\|run\|update\|kill\) " "$CALLS" || fail "$age loop: the container was touched: $(cat "$CALLS")"
+  [ "$(grep -c -- '-u root' "$CALLS" || true)" = "$([ "$age" = old ] && echo 1 || echo 0)" ] || fail "$age loop: the claude command was replaced where it need not, or not where it must"
+  unbox
+done
+rm -f "$X/now"
+if out="$(lab limits demo --chats 7 --now 2>&1)"; then fail "--now without a connection succeeded"; fi
+[[ "$out" == *"no connection to the Claude app"* ]] || fail "--now without a connection: $out"
+rm "$X/on"; touch "$P/control/PAUSE"
+if out="$(lab limits demo --chats 6 --now 2>&1)"; then fail "--now with a paused project succeeded"; fi
+[[ "$out" == *"is paused"* && "$(cat "$P/control/CHATS")" = 7 ]] || fail "--now with a paused project: $out"
+rm "$P/control/PAUSE" "$P/control/CHATS"
+trap 'rm -rf "$T"' EXIT
+eval "$(grep '^chats() ' "$SRC/worker/loop.sh")"; CONTROL="$T/ctl"; mkdir "$CONTROL"
+[ "$(chats)" = 4 ] || fail "without a number the loop does not take four"
+echo '4 --x' > "$CONTROL/CHATS"; [ "$(chats)" = 4 ] || fail "the loop takes an odd number"
+ok "--now starts only the connection again, with an old container's loop too; the loop and detached jobs go on"
+
 # The machine's memory changes (a VM that is lent more or less): new containers follow, and
 # --apply brings the existing ones along.
 printf 'MemTotal:       31457280 kB\nMemAvailable:   20971520 kB\n' > "$T/meminfo"; : > "$CALLS"
@@ -127,4 +211,4 @@ print(labdash.attention(labstat.project_info(labstat.project_dir("demo")), time.
 [[ "$out" == *"The chat agent's container reached its memory limit: 2 processes killed since it started (./lab limits demo)."* ]] || fail "the dashboard does not warn of processes killed for memory: $out"
 ok "status and the dashboard show when a container reached its memory limit"
 
-echo "PASS $passed/8"
+echo "PASS $passed/10"

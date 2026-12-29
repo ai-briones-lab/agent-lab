@@ -441,7 +441,15 @@ def service_text(s, project):
     return " · ".join(bits)
 
 
-def project_limits(env):
+def own_chats(pdir):
+    """How many chats at once the project was given (./lab limits --chats), or ""."""
+    try:
+        return (pdir / "control" / "CHATS").read_text()[:9].strip()
+    except (OSError, ValueError):
+        return ""
+
+
+def project_limits(env, chats=""):
     """The project's own limits per agent container (./lab limits), as text, or ""."""
     cpus, mem = env.get("CPUS", ""), env.get("MEMORY", "")
     bits = []
@@ -458,6 +466,8 @@ def project_limits(env):
         bits.append("the machine's swap")
     elif re.fullmatch(r"[1-9][0-9]*[mg]", swap):
         bits.append(f"{swap[:-1]} {'GB' if swap.endswith('g') else 'MB'} of swap")
+    if re.fullmatch(r"[1-9][0-9]?", chats):
+        bits.append(f"{chats} chat{'' if chats == '1' else 's'} at once")
     return ", ".join(bits)
 
 
@@ -1030,7 +1040,7 @@ def project_info(pdir, now=None, rich=False):
         "chat": chat,
         "tools": project_tools(pdir),
         "services": project_services(pdir, dock is not None),
-        "limits": project_limits(env),
+        "limits": project_limits(env, own_chats(pdir)),
         "files": project_files(pdir),
         "docker_ok": dock is not None,
         # Claude Code's estimates at API prices. The plan part is usage of the subscription, not a bill.

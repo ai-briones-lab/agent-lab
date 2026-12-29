@@ -122,6 +122,11 @@ Projects
   lab limits <name> [--cpus N|all] [--memory SIZE] [--swap SIZE|none|auto] | --default
                                     what each agent container of one project may use instead; SIZE
                                     as 8g or 512m. Applies to its containers at once, without a restart
+  lab limits <name> --chats N [--now]
+                                    how many chats of the project may be open at once from the Claude
+                                    app (default 4, at most 32). It holds once its connection to the
+                                    app starts again: --now does that at once, which closes the open
+                                    chats and leaves the container and its detached jobs running
   lab limits [name] --apply         give existing agent containers the limits in force now (after
                                     the machine's memory, its swap or lab.conf.local changed)
   lab swap                          the swap this machine has and what containers may use of it; without
@@ -1559,6 +1564,45 @@ project_limits() {
   LIMIT_ARGS=(--memory "$MEMORY" --memory-swap "$MEMSWAP" --oom-score-adj 500)
   [ -z "$CPUS" ] || LIMIT_ARGS+=(--cpus "$CPUS")
 }
+# How many chats a project's chat agent may have open from the Claude app at once ("lab limits
+# <name> --chats N", kept in control/CHATS, which the container reads). Remote Control takes
+# the number when it starts, so a new one holds once that connection was started again:
+# chats_now does that alone, and what runs detached in the container goes on.
+CHATS_DEFAULT=4
+chats_ok() { [[ "$1" =~ ^[1-9][0-9]?$ ]] && [ "$1" -le 32 ]; }   # 32: Claude Code's own default for Remote Control
+own_chats() { local v; v="$(cat "$(pdir "$1")/control/CHATS" 2>/dev/null || true)"; ! chats_ok "$v" || echo "$v"; }
+chats_of() { local v; v="$(own_chats "$1")"; echo "${v:-$CHATS_DEFAULT}"; }
+chats_text() { echo "$1 chat$( [ "$1" = 1 ] || echo s ) open at once from the Claude app"; }
+# The loop of a container made before control/CHATS has the number 4 in it, and a running loop
+# cannot be exchanged. There, the claude command (a link to the program) becomes a script that
+# puts the project's number into that one call. It goes with the container.
+CHATS_SHIM='#!/bin/bash
+# From "lab limits --chats": the loop of this container is older than control/CHATS.
+n="$(cat /control/CHATS 2>/dev/null)"; [[ "$n" =~ ^[1-9][0-9]?$ ]] || n=4
+if [ "${1:-}" = remote-control ]; then
+  a=() p=; for x in "$@"; do [ "$p" != --capacity ] || x="$n"; a+=("$x"); p="$x"; done
+  set -- "${a[@]}"
+fi
+exec -a claude "$(dirname "$(readlink -f "$0")")/../lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe" "$@"'
+chats_shim() { # chats_shim <container>: only where it is needed; fails when it could not be put there
+  ! "$DOCKER" exec "$1" grep -q 'CONTROL/CHATS' /usr/local/bin/lab-loop 2>/dev/null || return 0
+  "$DOCKER" exec -i -u root "$1" sh -c 'd=/usr/local/bin; [ -x "$d/../lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe" ] && cat > "$d/claude.tmp" && chmod 755 "$d/claude.tmp" && "$d/claude.tmp" --version >/dev/null && mv -f "$d/claude.tmp" "$d/claude" || { rm -f "$d/claude.tmp"; exit 1; }' <<< "$CHATS_SHIM"
+}
+chats_now() { # chats_now <name>: start the chat agent's connection to the Claude app again, and nothing else
+  local name="$1" c n i old new; c="$(cname "$name" chat)"; n="$(chats_of "$name")"
+  chats_shim "$c" || die "$c is from before this setting and could not be prepared for it: nothing was restarted. Its next container takes the number (./lab chat-stop $name, then ./lab chat $name)"
+  old="$("$DOCKER" exec "$c" pgrep -f "^claude remote-control " 2>/dev/null || true)"
+  [ -n "$old" ] && "$DOCKER" exec "$c" pkill -INT -f '^claude remote-control ' || die "$name has no connection to the Claude app right now (./lab status $name): nothing was restarted, and its next one takes the number"
+  say "$name: its open chats are closing; the connection comes back in about half a minute"
+  for i in $(seq "${LAB_CHATS_WAIT:-45}"); do
+    sleep 2
+    new="$("$DOCKER" exec "$c" pgrep -f "^claude remote-control .*--capacity $n " 2>/dev/null || true)"
+    if [ -n "$new" ] && [ "$new" != "$old" ]; then
+      say "$name: connected again, with up to $(chats_text "$n"). The container was not restarted"; return 0
+    fi
+  done
+  die "$name did not come back with the new number: see ./lab status $name and projects/$name/logs/chat/remote-control.log. The container still runs"
+}
 own_limits() { grep -q -e '^CPUS=' -e '^MEMORY=' -e '^SWAP=' "$(pdir "$1")/project.env" 2>/dev/null; }
 limits_text() { echo "$( [ -n "$CPUS" ] && echo "up to $CPUS cores" || echo "all cores" ) and $(size_text "$MEMORY") of memory$( [ -z "$SWAP" ] || echo ", plus $(size_text "$SWAP") of swap")"; }   # after project_limits
 # limits_apply <name>: give the project's existing agent containers what project_limits says
@@ -1595,22 +1639,39 @@ limits_containers() { # limits_containers [name]: a line per container, and what
         }'
 }
 cmd_limits() {
-  local usage="usage: lab limits [name] [--apply] | lab limits <name> [--cpus N|all] [--memory SIZE] [--swap SIZE|none|auto] | lab limits <name> --default"
-  local name="" cpus="" mem="" swap="" default=0 apply=0 p n M_CPUS M_MEM M_FREE M_SWAP M_SWAP_FREE CPUS MEMORY SWAP MEMSWAP LIMIT_ARGS
+  local usage="usage: lab limits [name] [--apply] | lab limits <name> [--cpus N|all] [--memory SIZE] [--swap SIZE|none|auto] | lab limits <name> --chats N [--now] | lab limits <name> --default"
+  local name="" cpus="" mem="" swap="" chats="" now=0 st="" default=0 apply=0 p n M_CPUS M_MEM M_FREE M_SWAP M_SWAP_FREE CPUS MEMORY SWAP MEMSWAP LIMIT_ARGS
   if [ $# -gt 0 ] && [[ "$1" != -* ]]; then name="$1"; shift; fi
   while [ $# -gt 0 ]; do
     case "$1" in
       --cpus) cpus="${2:?--cpus needs a number of cores, or all}"; shift 2 ;;
       --memory) mem="${2:?--memory needs a size, as 8g or 512m}"; shift 2 ;;
       --swap) swap="${2:?--swap needs a size, as 8g, or none, or auto}"; shift 2 ;;
+      --chats) chats="${2:?--chats needs a number, as 10}"; shift 2 ;;
+      --now) now=1; shift ;;
       --default) default=1; shift ;;
       --apply) apply=1; shift ;;
       *) die "$usage" ;;
     esac
   done
-  [ -n "$name" ] || { [ -z "$cpus$mem$swap" ] && [ "$default" = 0 ]; } || die "$usage"
-  [ "$((default + apply))" = 0 ] || { [ -z "$cpus$mem$swap" ] && [ "$((default + apply))" = 1 ]; } || die "--default and --apply each go alone. $usage"
+  [ -n "$name" ] || { [ -z "$cpus$mem$swap$chats" ] && [ "$default" = 0 ]; } || die "$usage"
+  [ "$((default + apply))" = 0 ] || { [ -z "$cpus$mem$swap$chats" ] && [ "$((default + apply))" = 1 ]; } || die "--default and --apply each go alone. $usage"
+  [ -z "$chats" ] || [ -z "$cpus$mem$swap" ] || die "--chats goes without the others: it applies in another way. $usage"
+  [ "$now" = 0 ] || [ -n "$chats" ] || die "--now goes with --chats. $usage"
   [ -z "$name" ] || need_project "$name"
+  if [ -n "$chats" ]; then
+    chats_ok "$chats" || die "--chats is a whole number from 1 to 32: '$chats'. Nothing was changed"
+    p="$(pdir "$name")"; st="$("$DOCKER" inspect -f '{{.State.Status}}' "$(cname "$name" chat)" 2>/dev/null || true)"
+    if [ "$now" = 1 ]; then
+      [ "$st" = running ] || die "the chat agent of $name does not run: without --now, its next start takes the number. Nothing was changed"
+      [ ! -e "$p/control/PAUSE" ] || die "$name is paused and would not connect again: ./lab resume $name first. Nothing was changed"
+    fi
+    mkdir -p "$p/control"; echo "$chats" > "$p/control/CHATS.tmp"; mv -f "$p/control/CHATS.tmp" "$p/control/CHATS"
+    if [ "$now" = 1 ]; then chats_now "$name"; return 0; fi
+    say "$name: up to $(chats_text "$chats"), from the next start of its connection to the Claude app on. Nothing was restarted"
+    [ "$st" != running ] || say "To start only that connection again: ./lab limits $name --chats $chats --now. It closes the open chats and ends what they run as background tasks; the container, and what runs detached in it, goes on"
+    return 0
+  fi
   machine
   if [ "$apply" = 1 ]; then
     for p in ${name:-$(cmd_list)}; do ! is_project "$p" || limits_apply "$p"; done
@@ -1651,12 +1712,14 @@ cmd_limits() {
   if [ -n "$name" ]; then
     project_limits "$name"
     say "$name: each agent container may use $(limits_text) ($(own_limits "$name" && echo "its own setting" || echo "the lab's default")). Change: ./lab limits $name --cpus N --memory SIZE --swap SIZE (as 8g; --swap none for no swap); back to the default: ./lab limits $name --default"
+    say "$name: up to $(chats_text "$(chats_of "$name")") ($( [ -n "$(own_chats "$name")" ] && echo "its own setting" || echo "the lab's default")), taken when its connection to the Claude app starts. Change: ./lab limits $name --chats N"
   else
     project_limits ""
     say "default for each agent container: $(limits_text)$( [[ "$LAB_MEMORY" =~ $MEM_RE ]] || echo " (the machine's less a reserve of $LAB_MEMORY_RESERVE for the machine itself and a service)"). In lab.conf.local: LAB_CPUS, LAB_MEMORY, LAB_MEMORY_RESERVE, LAB_SWAP. For one project: ./lab limits <name> --cpus N --memory SIZE --swap SIZE"
     for p in "$PROJECTS"/*/; do
-      n="$(basename "$p")"; is_project "$n" && own_limits "$n" || continue
-      project_limits "$n"; say "$n has its own: $(limits_text)"
+      n="$(basename "$p")"; is_project "$n" || continue
+      if own_limits "$n"; then project_limits "$n"; say "$n has its own: $(limits_text)"; fi
+      [ -z "$(own_chats "$n")" ] || say "$n has its own: up to $(chats_text "$(own_chats "$n")")"
     done
   fi
   limits_containers "$name"
