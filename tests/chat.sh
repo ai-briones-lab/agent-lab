@@ -17,7 +17,7 @@ passed=0
 ok() { passed=$((passed + 1)); echo "ok   $*"; }
 
 mkdir -p "$T/lab"
-cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/lablogin.py" "$SRC/templates" "$T/lab/"
+cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/labchat.py" "$SRC/lablogin.py" "$SRC/templates" "$T/lab/"
 : > "$T/lab/lab.conf"
 
 # The stub knows no container until "run" was called, then reports it as running.

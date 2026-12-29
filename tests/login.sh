@@ -20,7 +20,7 @@ passed=0
 ok() { passed=$((passed + 1)); echo "ok   $*"; }
 
 mkdir -p "$T/lab" "$T/c" "$T/bin" "$T/tmux"
-cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/lablogin.py" "$SRC/templates" "$T/lab/"
+cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/labchat.py" "$SRC/lablogin.py" "$SRC/templates" "$T/lab/"
 : > "$T/lab/lab.conf"
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
 # The lab is a checkout, so that it has a version to mark its containers with.

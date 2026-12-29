@@ -228,6 +228,10 @@ _FILE = re.compile(r"<attachment\b[^>]*?\bkind=\"(\w+)\"[^>]*?\bname=\"([^\"]*)\
 _WAKE = re.compile(r"<message\b[^>]*\btrust=\"principal\"[^>]*>(.*?)</message>", re.S)
 _CITED = re.compile(r"<cited\b[^>]*\bauthor=\"user\"[^>]*>(.*?)</cited>", re.S)
 _COMMAND = re.compile(r"<command-name>(.*?)</command-name>", re.S)
+_NOTE = re.compile(r"<note>(.*?)</note>", re.S)
+_STOPPED = re.compile(r"\[Request interrupted by user[^\]]*\]")
+_CODE = re.compile(r"```.*?(?:```|\Z)|`[^`\n]*`|https?://\S+", re.S)
+_QUESTION = re.compile(r"\?(?=[\s*_)\"'»”]|$)|\b(?:please|let me know|tell me|s'il (?:te|vous) pla[iî]t|dis-moi|dites-moi)\b", re.I)
 _ASKED = re.compile(r"\[This message comes from the lab's control room.*?\]\s*", re.S)   # how "lab ask" begins its message
 _ARGS = re.compile(r"<command-args>(.*?)</command-args>", re.S)
 
@@ -246,6 +250,8 @@ def heard(row):
     text = _ATTACHED.sub("", _REMINDER.sub("", text).strip(), count=1)
     if not text:
         return None
+    if _STOPPED.fullmatch(text):
+        return "note", "You interrupted Claude", text
     if row.get("isCompactSummary"):
         return "note", "The chat so far was summarised here, to make room", text
     if text.startswith("<command-") and _COMMAND.search(text):
@@ -267,6 +273,11 @@ def heard(row):
     return "note", re.sub(r"<[^>]*>", " ", text), text
 
 
+def asks(text):
+    """Whether a message seems to ask its reader for something: a guess from its words, code and links left out."""
+    return bool(_QUESTION.search(_CODE.sub(" ", str(text))))
+
+
 class Transcript:
     """Where the entries of one transcript are. It grows with the file, and holds positions and no text."""
 
@@ -285,7 +296,10 @@ class Transcript:
         self.said = set()      # a message sent while the agent works is written twice
         self.title = self.named = self.first = self.link = ""
         self.renamed = self.cited = ""       # of a thread of a Claude project: the title it gave itself, the words it was started for
+        self.note = self.spoke = ""          # what the coordinator told it to do, the first thing Claude said
         self.thread = self.resolved = False  # whether it is such a thread, and whether it closed itself
+        self.asked = False     # whether Claude asked the human something they have not answered
+        self.silent = False    # whether a thread's last turn ended with "nothing to tell the human"
 
     def feed(self, fd):
         st = os.fstat(fd)
@@ -332,15 +346,26 @@ class Transcript:
                 if b.get("type") == "tool_use":
                     self.uses[str(b["id"])] = at
                     given = b["input"] if isinstance(b.get("input"), dict) else {}
-                    if str(b.get("name")).endswith("__rename_thread") and isinstance(given.get("title"), str):
-                        self.renamed = given["title"]
-                    elif str(b.get("name")).endswith("__set_thread_resolved"):
-                        self.resolved = given.get("resolved") is True
+                    tool = str(b.get("name")).rpartition("__")[2] if str(b.get("name")).startswith("mcp__") else ""
+                    if tool == "rename_thread" and isinstance(given.get("title"), str):
+                        self.renamed, self.thread = given["title"], True
+                    elif tool == "set_thread_resolved":
+                        self.resolved, self.thread = given.get("resolved") is True, True
+                    elif tool == "no_reply_needed":
+                        self.silent = self.thread = True
+                    elif tool in ("post_message", "post_widget", "request_decision"):
+                        self.silent = False
+                        self.asked = self.asked or tool != "post_message" or asks(given.get("text") or "")
+                        self.spoke = self.spoke or short(str(given.get("text") or ""), 200)
                     if b.get("name") in ("Edit", "Write"):
                         self.writes.add(str(b["id"]))
                     show = True
                 elif str(b.get("text") or b.get("thinking") or "").strip():
                     show = True
+                    if str(b.get("text") or "").strip():
+                        self.spoke = self.spoke or short(str(b["text"]), 200)
+                        if not self.thread:        # what a thread writes outside its tools reaches nobody
+                            self.asked = asks(b["text"])
             if show:
                 self.rows.append(at)
         elif kind in ("user", "attachment"):
@@ -361,20 +386,22 @@ class Transcript:
                     return
                 self.said.add(mark)
                 self.rows.append(at)
+                self.silent = False
                 if said[0] == "note":
                     if said[2].startswith(("<relay", "<project_claude_message")):
                         self.thread = True
-                        words = _CITED.search(said[2])
+                        words, told = _CITED.search(said[2]), _NOTE.search(said[2])
+                        self.note = self.note or (short(html.unescape(told.group(1)), 200) if told else "")
                         self.cited = self.cited or (short(html.unescape(words.group(1)), 200) if words else "")
                     return
                 if said[0] == "you":
-                    self.resolved = False      # the human wrote again
+                    self.resolved = self.asked = False      # the human wrote again
                     self.thread = self.thread or '<message trigger="true"' in flat(row["message"]["content"] if kind == "user" else row["attachment"].get("prompt"))
                 if not said[2].startswith("/") and not self.first:
                     self.first = short(re.sub(r"\[(?:image|file): [^\]\n]*\]", "", said[2]), 200)
 
     def name(self, place=""):
-        return next((x for x in (self.renamed, self.named, self.title, self.first, self.cited) if x and not says_little(place, x)), "")
+        return next((x for x in (self.renamed, self.named, self.title, self.first, self.cited, self.note, self.spoke) if x and not says_little(place, x)), "")
 
 
 def says_little(place, title):
@@ -441,18 +468,21 @@ def peek(base, s, place=""):
 # ---------------------------------------------------------------- which chats are open now
 
 DAY = 86400
-_procs, _procs_at, _procs_lock = {}, 0.0, threading.Lock()
+_procs, _shells, _procs_at, _procs_lock = {}, set(), 0.0, threading.Lock()
 _facts = {}
+NOTES = {}        # (place, session) -> what the coordinator told a thread to do, when its title is only the human's message
 NAMES = {}        # (place, session) -> the best title its transcript gives. Text of a chat: only for pages that may show chats
 
 
 def running():
-    """{False: this machine's own processes, True: those in containers}, each as a set of (process id
-    as its own container counts it, its start). The start is counted from the boot, inside and outside alike."""
-    global _procs, _procs_at
+    """({False: this machine's own processes, True: those in containers}, each as {(process id as its own
+    container counts it, its start): its id here}, the ids here of processes that run a command of
+    Claude Code's). The start is counted from the boot, inside and outside alike."""
+    global _procs, _shells, _procs_at
     with _procs_lock:
         if time.time() - _procs_at > 2:
-            root, found = os.environ.get("LAB_PROC") or "/proc", {False: set(), True: set()}
+            root, found = os.environ.get("LAB_PROC") or "/proc", {False: {}, True: {}}
+            shells = set()
             for name in os.listdir(root):
                 if not name.isdigit():
                     continue
@@ -460,29 +490,45 @@ def running():
                     with open(f"{root}/{name}/status", "rb") as f:
                         ids = re.search(rb"^NSpid:\s*(.+)$", f.read(), re.M).group(1).split()
                     with open(f"{root}/{name}/stat", "rb") as f:     # the name in it may hold spaces and brackets
-                        found[len(ids) > 1].add((int(ids[-1]), f.read().rsplit(b") ", 1)[1].split()[19].decode()))
+                        what = f.read()
+                    rest = what.rsplit(b") ", 1)[1].split()
+                    found[len(ids) > 1][(int(ids[-1]), rest[19].decode())] = int(name)
+                    if re.match(rb"\d+ \((?:ba|z)?sh\) ", what):
+                        with open(f"{root}/{name}/cmdline", "rb") as f:   # the Bash tool begins every command so; other shells may serve an MCP server
+                            if b"/shell-snapshots/" in f.read(4096):
+                                shells.add(int(rest[1]))
                 except (OSError, *ODD):
                     continue                                         # it ended meanwhile
-            _procs, _procs_at = found, time.time()
-        return _procs
+            _procs, _shells, _procs_at = found, shells, time.time()
+        return _procs, _shells
 
 
 def facts(base, s, place):
-    """{title, thread, resolved} of a session from its whole transcript, kept until the file changes."""
+    """{title, note, thread, resolved, asked, silent} of a session from its whole transcript, kept until the file changes."""
     key, seen = (str(base), s["parts"], s["sid"]), (s["mtime"], s["size"])
     hit = _facts.get(key)
     if not hit or hit[0] != seen:
         try:
             with transcript(base, (*s["parts"], s["sid"] + ".jsonl")) as (_, tr):
-                out = {"title": tr.name(place), "thread": tr.thread, "resolved": tr.resolved}
+                out = {"title": tr.name(place), "thread": tr.thread, "resolved": tr.resolved, "asked": tr.asked, "silent": tr.silent,
+                       "note": "" if tr.renamed or tr.named or tr.title else tr.note}
         except (OSError, ValueError):
-            out = {"title": (peek(base, s, place) or ("",))[0], "thread": False, "resolved": False}
+            out = {"title": (peek(base, s, place) or ("",))[0], "note": "", "thread": False, "resolved": False, "asked": False, "silent": False}
         if len(_facts) > 2000:
             _facts.clear()
             NAMES.clear()
+            NOTES.clear()
         hit = _facts[key] = (seen, out)
-    NAMES[(place, s["sid"])] = hit[1]["title"]
+    NAMES[(place, s["sid"])], NOTES[(place, s["sid"])] = hit[1]["title"], hit[1]["note"]
     return hit[1]
+
+
+def best_name(place, sid):
+    """The title of a session that facts has read, or "". Threads started from one message of the human
+    would all be called by it: each is then called by what it was told to do."""
+    name, note = NAMES.get((place, sid), ""), NOTES.get((place, sid), "")
+    twins = name and note and any(k[0] == place and k[1] != sid and v == name for k, v in list(NAMES.items()))
+    return note if twins else name
 
 
 def began(base, parts):
@@ -504,7 +550,8 @@ def open_now(place, now):
     folder = (*parts[:-1], "sessions")
     try:
         with opened(base, folder, True):
-            procs = running()[place != SERVER]
+            procs, shells = running()
+            procs = procs[place != SERVER]
     except OSError:
         return None
     if not procs:
@@ -523,11 +570,12 @@ def open_now(place, now):
             sid = row["sessionId"]
             if row.get("kind") not in (None, "interactive") or not SID_RE.fullmatch(sid) or (int(row["pid"]), str(row["procStart"])) not in procs:
                 continue
+            process = procs[(int(row["pid"]), str(row["procStart"]))]
         except (OSError, *ODD):
             continue
         link, s, title, subs = str(row.get("bridgeSessionId") or ""), every.get(sid), "", []
+        said = facts(base, s, place) if s else {}
         if s:
-            facts(base, s, place)
             try:
                 with opened(base, (*s["parts"], sid, "custom-title.json")) as fd:
                     title = short(str(json.loads(os.read(fd, 1 << 16)).get("customTitle") or ""), 100)
@@ -539,6 +587,7 @@ def open_now(place, now):
                     "state": row["status"] if row.get("status") in ("busy", "idle", "waiting") else "",
                     "started": seconds(row.get("startedAt")), "since": seconds(row.get("statusUpdatedAt")), "active": int(s["mtime"]) if s else None,
                     "url": "https://claude.ai/code/" + link if labstat.CHAT_RE.fullmatch(link) else "",
+                    "background": process in shells, "asked": said.get("asked", False), "silent": said.get("silent", False),
                     "agents": sorted(subs, key=lambda a: (a["finished"], -a["moved"]))[:30]}
     return list(out.values())[:50]
 
@@ -558,6 +607,17 @@ def paused(place, chats, now):
             if f["thread"] and not f["resolved"]:
                 out.append({"id": s["sid"], "active": int(s["mtime"])})
     return out
+
+
+def fill(p, now):
+    """Put the open chats and paused threads into a project as labstat.project_info gives it, and their
+    number where it shows one. Without the titles of their transcripts: /api/status answers this."""
+    if p["chat"] and p["chat"]["state"] == "running":
+        p["open"] = open_now(p["name"], now)
+        p["paused"] = paused(p["name"], p["open"], now) if p["open"] is not None else []
+        if p["open"] is not None:
+            p["chat"]["sessions"] = len(p["open"])
+    return p
 
 
 # ---------------------------------------------------------------- code changes

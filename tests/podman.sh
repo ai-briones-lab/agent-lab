@@ -15,7 +15,7 @@ ok() { passed=$((passed + 1)); echo "ok   $*"; }
 
 mkdir -p "$T/lab/secrets" "$T/dev/net"
 touch "$T/dev/fuse" "$T/dev/net/tun"
-cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/lablogin.py" "$SRC/templates" "$T/lab/"
+cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/labchat.py" "$SRC/lablogin.py" "$SRC/templates" "$T/lab/"
 echo 'LAB_GIT_COAUTHOR="Ana Example <ana@example.invalid>"' > "$T/lab/lab.conf"
 echo 'ANTHROPIC_API_KEY=test' > "$T/lab/secrets/worker.env"
 # The stub keeps each container as a file named after it, from "run" to "rm".

@@ -1215,15 +1215,16 @@ def render_text(projects, now):
 # ---------------------------------------------------------------- commands
 
 def cmd_status(args):
+    import labchat   # which imports this module
     now = time.time()
     if args.project:
         pdir = project_dir(args.project)
         outside = None if pdir else outside_info(args.project, now)
         if not pdir and not outside:
             sys.exit(f"no such project: {args.project}")
-        projects = [outside or project_info(pdir, now)]
+        projects = [outside or labchat.fill(project_info(pdir, now), now)]
     else:
-        projects = [project_info(d, now) for d in project_dirs()] + outside_infos(now)
+        projects = [labchat.fill(project_info(d, now), now) for d in project_dirs()] + outside_infos(now)
     if args.json:
         print(json.dumps(projects, indent=1))
         return

@@ -128,21 +128,24 @@ assert "/p/tax-helper" in quiet and "/p/old-blog" in quiet and "stopped" in quie
 assert "Left behind" not in page, "a stopped container's subagents are shown"
 assert "/p/pixel-quest" in teams and "/p/recipe-box" not in teams
 tile = lambda k: re.search(k + r"</div><div class=v>(\d+)", page).group(1)
-assert (tile("Chats working"), tile("Your turn"), tile("Subagents")) == ("3", "4", "4"), "with evil-chat, and trail-map, whose container lists no chats"
+assert (tile("Chats working"), tile("Your turn"), tile("Subagents")) == ("3", "6", "4"), "with evil-chat, and trail-map, whose container lists no chats"
 assert "onclick=alert(3)" not in page
 PY
 # A container from before the list of chats: read from the agent's home and the machine's processes.
 python3 - "$T/page" <<'PY' || fail "overview: the chats of an older container"
-import sys
+import re, sys
 page = open(sys.argv[1]).read()
 box = page[page.index("/p/trail-map'>"):]
 box = box[:box.index("</section>")]
 at = [box.index(x) for x in ("Draw contour lines</b><span class='pill p-warn'><i>▲</i>needs you", "Why is the north arrow &lt;wrong&gt;?</b><span class='pill p-turn'><i>◆</i>your turn",
-                             "Make the map work offline</b><span class='pill p-live'><i>●</i>working", "Compare tile formats</span><div class=when>Explore · working for", "1 paused thread</summary>",
+                             "Make the map work offline</b><span class='pill p-live'><i>●</i>working", "Compare tile formats</span><div class=when>Explore · working for", "2 paused threads</summary>", "Colour the lakes</b><span class='pill p-idle'>",
                              "Print a map on paper</b><span class='pill p-idle'>")]
 assert at == sorted(at), at
-for no in ("Fix the legend", "An old thread", "Can the map work", "Trail-map", "Chat opened", "a b.png", "not known"):
+for no in ("Fix the legend", "An old thread", "Can the map work", "Trail-map", "a b.png", "not known", "interrupted", "Check the trails and the huts", "Untitled"):
     assert no not in box, no
+for title, state in (("Chat opened [^<]*", "empty"), ("Render all the tiles", "background work"), ("Only the trails.", "idle"), ("Only the huts.", "your turn"),
+                     ("The scale bar is next.", "your turn")):
+    assert re.search(f"<b>{title}</b><span class='pill p-\\w+'><i>.</i>{state}</span>", box), (title, state)
 assert box.count("working</span>") == 1, "a chat without a process is shown at work"
 line = page[page.index("Not in these totals"):]
 line = line[:line.index("</p>")]
@@ -152,6 +155,11 @@ PY
 curl -s -H 'Host: evil.example' "localhost:$PORT/" > "$T/closed"; get /api/status >> "$T/closed"
 ! grep -q 'north arrow\|map work offline\|contour\|on paper' "$T/closed" || fail "a chat's words are shown where the chats are closed"
 grep -q 'Chat opened' "$T/closed" || fail "a chat without a title that may be shown has none"
+for n in "b:The scale bar is next." "9:Only the trails." "a:Only the huts."; do
+  get "/chat/trail-map/0000001${n%%:*}-0000-4000-8000-000000000000" | grep >/dev/null "<h2 class=plain>${n#*:}</h2>" || fail "a chat's own page has another title than the overview: $n"
+done
+grep -q 'chat agent running · 8 sessions open' <<<"$(stat status trail-map)" && grep -q 'chat agent running · 1 session open' <<<"$(stat status house-docs)" \
+  || fail "status counts other chats than the dashboard"
 ok "chats of a container of any age are shown with their state, subagents and titles; paused ones are apart, unknown ones are named"
 
 get /p/recipe-box > "$T/page"

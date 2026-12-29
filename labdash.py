@@ -618,7 +618,7 @@ def team_card(p, now):
 # subagents' short tasks. What was said in one is never read: this page has no password.
 
 QUIET = 600        # a subagent that wrote nothing for this long may sit in a long command, or be gone
-CHAT_ORDER = {"needs you": 0, "your turn": 1, "working": 2, "subagents working": 2, "open": 3}
+CHAT_ORDER = {"needs you": 0, "your turn": 1, "working": 2, "subagents working": 2, "background work": 3, "open": 4}
 
 
 def chat_place(p):
@@ -637,8 +637,10 @@ def sub_state(a, now):
 
 
 def chat_state(c, now):
-    """(state for the pill, words). "your turn" is a chat whose last turn ended: whether it asked
-    something is not known. After a day of silence it no longer counts as waiting for anyone."""
+    """(state for the pill, words). "your turn" is a chat whose last turn ended. It is not the human's when
+    nothing was said in it, when a command it started still runs, or when a thread ended its turn by
+    saying that there is nothing to tell; but the last two are, while a question waits for the answer
+    (labchat.asks, a guess). After a day of silence it no longer counts as waiting for anyone."""
     if c["state"] == "waiting":
         return "backoff", "needs you"
     if c["state"] == "busy":
@@ -646,6 +648,10 @@ def chat_state(c, now):
     if any(sub_state(a, now) == "working" for a in c["agents"]):
         return "running", "subagents working"
     if c["state"] == "idle":
+        if not c["active"]:
+            return "quiet", "empty"
+        if not c.get("asked") and (c.get("background") or c.get("silent")):
+            return ("chat", "background work") if c.get("background") else ("quiet", "idle")
         return ("turn", "your turn") if now - (c["active"] or c["since"] or 0) < DAY else ("quiet", "idle")
     return "quiet", "open"
 
@@ -667,7 +673,7 @@ def unknown(p):
 def open_chats(p, now):
     """The chats that are open as far as is known now, those that want the human first."""
     chats = known_chats(p) or []
-    return sorted(chats, key=lambda c: (CHAT_ORDER.get(chat_state(c, now)[1], 4), -(c["active"] or c["since"] or 0)))
+    return sorted(chats, key=lambda c: (CHAT_ORDER.get(chat_state(c, now)[1], 5), -(c["active"] or c["since"] or 0)))
 
 
 def sub_row(a, now):
@@ -702,7 +708,7 @@ def reads():
 def opened_title(c, place=""):
     """A chat's title. The best one is in its transcript (a thread's own title, else the words it began
     with), and is text of the chat: it is shown where the chats may be read, and nowhere else."""
-    said = labchat.NAMES.get((place, c["id"]), "") if reads() else ""
+    said = labchat.best_name(place, c["id"]) if reads() else ""
     return short(labchat.mask(said), 100) or ("" if labchat.says_little(place, c["title"]) else c["title"]) or ("Chat opened " + time.strftime("%a %d %b, %H:%M", time.localtime(c["started"])) if c["started"] else "Untitled chat")
 
 
@@ -1276,7 +1282,7 @@ def html_chats(place, now):
             continue
         c = told.get(s["sid"])
         badge = pill(*chat_state(c, now)) if c else pill("running", "writing") if writing(s, now) else ""
-        title = short(labchat.mask(labchat.NAMES.get((place, s["sid"])) or seen[0]), 100) or (c and c["title"]) or "Untitled chat"
+        title = short(labchat.mask(labchat.best_name(place, s["sid"]) or seen[0]), 100) or (c and c["title"]) or "Untitled chat"
         rows.append(f"<a class=pick href='/chat/{e(place)}/{s['sid']}'><span class=row><b>{e(title)}</b>{badge}</span>"
                     f"<span class=when>last wrote {e(stamp(s['mtime']))}</span></a>")
     more = f"<p class='mute small'>The {labchat.LISTED} latest of {len(every)}.</p>" if len(every) > labchat.LISTED else ""
@@ -1319,9 +1325,10 @@ def html_chat(place, sid, agent, what, call, start, now):
         live = not a["finished"] and now - a["moved"] < QUIET
     else:
         live = chat_state(c, now)[1] in ("working", "needs you") if c else writing(s, now)
-    chat_title = labchat.NAMES.get((place, sid)) or (labchat.peek(base, s, place) or ("",))[0] or (c and c["title"]) or "Untitled chat"
+    labchat.facts(base, s, place)
+    chat_title = labchat.best_name(place, sid) or (opened_title(c, place) if c else "Untitled chat")
     with labchat.transcript(base, a["parts"] if a else (*s["parts"], sid + ".jsonl")) as (fd, tr):
-        title = short(labchat.mask((a["task"] or a["role"]) if a else tr.name(place) or chat_title), 140)
+        title = short(labchat.mask((a["task"] or a["role"]) if a else chat_title), 140)
         view = labchat.View(url, chat_url, fd, tr, subs, live)
         up = [f"<a href='{chat_url}'>{e(short(labchat.mask(chat_title), 40))}</a>"] if agent or what else ["chat"]
         if agent:
@@ -1418,11 +1425,7 @@ def info(pdir, now, ttl=2):
         hit = _cache.get(pdir.name)
         if not hit or now - hit[0] > ttl:
             p = labstat.project_info(pdir, now, rich=True)
-            if p["chat"] and p["chat"]["state"] == "running":
-                # Without the titles their transcripts give: this is also what /api/status answers.
-                p["open"] = labchat.open_now(pdir.name, now)
-                p["paused"] = labchat.paused(pdir.name, p["open"], now) if p["open"] is not None else []
-            hit = _cache[pdir.name] = (now, p)
+            hit = _cache[pdir.name] = (now, labchat.fill(p, now))
         return hit[1]
 
 

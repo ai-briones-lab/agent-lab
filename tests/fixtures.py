@@ -379,12 +379,13 @@ def photo_chat(root):
     a.say("Two cards are misread: the 1 in *1/2 cup* is taken for a 7.")
 
 
-def process(root, pid, start, inside=None):
+def process(root, pid, start, inside=None, parent=0, command="claude"):
     """One entry of a made-up /proc (LAB_PROC). inside: the process's number in its container."""
     d = Path(root) / "proc" / str(pid)
     d.mkdir(parents=True, exist_ok=True)
     (d / "status").write_text(f"Name:\tclaude\nPid:\t{pid}\nNSpid:\t{pid}" + (f"\t{inside}" if inside else "") + "\n")
-    (d / "stat").write_text(f"{inside or pid} (claude (x) y) S " + " ".join(["0"] * 18) + f" {start} 0 0\n")
+    (d / "stat").write_text(f"{inside or pid} ({'claude (x) y' if command == 'claude' else 'bash'}) S {parent} " + " ".join(["0"] * 17) + f" {start} 0 0\n")
+    (d / "cmdline").write_text(command.replace(" ", "\0"))
 
 
 def session(home, pid, start, sid, status, opened_min, **more):
@@ -396,10 +397,10 @@ def session(home, pid, start, sid, status, opened_min, **more):
         "statusUpdatedAt": (NOW - 300) * 1000, "bridgeSessionId": f"session_01Trail{pid}", **more}))
 
 
-def thread(home, n, words, ago_s, cited=False):
+def thread(home, n, words, ago_s, cited=False, note="Look into it."):
     """A chat that is a thread of a Claude project: started by the coordinator, with the human's message."""
     t = Talk(home, f"0000001{n}-0000-4000-8000-000000000000", NOW - ago_s - 7 * 4)
-    t.row(type="user", message={"role": "user", "content": '<relay from="coordinator" reason="spawn">\n<note>Look into it.</note>'
+    t.row(type="user", message={"role": "user", "content": '<relay from="coordinator" reason="spawn">\n<note>' + note + "</note>"
           + (f'\n<cited id="cmsg_1" author="user">{words}</cited>' if cited else "") + "</relay>"})
     if not cited:
         t.you(f'@"/home/chat/uploads/a b.png" <wake reason="mention"><project><message trigger="true" from="human" trust="principal" id="cmsg_1">'
@@ -433,7 +434,34 @@ def trail_map(root):
     t.call("toolu_s", "mcp__hearthbot__set_thread_resolved", resolved=True)       # closed
     touch(t, 7300)
     touch(thread(home, 6, "An old thread", 90000), 90000)
-    for pid, start, n, status in ((41, 1001, 1, "busy"), (42, 1002, 2, "idle"), (43, 1003, 3, "waiting")):
+    # Idle, and not the human's turn: nothing said yet (7), a command at work (8), nothing to tell (9). A
+    # question stays theirs through both (a). 9 and a began with one message. b begins in the middle.
+    post = lambda t, text: t.call("toolu_p", "mcp__hearthbot__post_message", text=text)
+    mute = lambda t: t.call("toolu_n", "mcp__hearthbot__no_reply_needed", reason="nothing_to_add")
+    t = thread(home, 8, "Render all the tiles", 600)
+    post(t, "The render runs, see https://tiles.example/?z=1")
+    touch(t, 600)
+    t = thread(home, 9, "Check the trails and the huts", 700, note="Only the trails.")
+    post(t, "The trails are right.")
+    t.row(type="user", origin={"kind": "task-notification"}, message={"role": "user", "content": '<relay from="coordinator"><note>Thanks.</note></relay>'})
+    mute(t)
+    touch(t, 700)
+    t = thread(home, "a", "Check the trails and the huts", 800, note="Only the huts.")
+    post(t, "Two huts have moved. Shall I correct them?")
+    mute(t)
+    touch(t, 800)
+    t = Talk(home, sid("b"), NOW - 860)
+    t.say("The scale bar is next.")
+    touch(t, 850)
+    t = thread(home, "c", "x", 7100, note="Colour the lakes")
+    t.file.write_text(t.file.read_text().splitlines()[0] + "\n")
+    t.you("[Request interrupted by user]")
+    touch(t, 7100)
+    process(root, 9148, 2001, 148, parent=9048, command="/bin/bash -c source /home/chat/.claude/shell-snapshots/snapshot-bash-x.sh")
+    process(root, 9150, 2002, 150, parent=9050, command="/bin/bash -c source /home/chat/.claude/shell-snapshots/snapshot-bash-x.sh")
+    process(root, 9149, 2003, 149, parent=9049, command="/bin/bash -c run-an-mcp-server")
+    for pid, start, n, status in ((41, 1001, 1, "busy"), (42, 1002, 2, "idle"), (43, 1003, 3, "waiting"), (47, 1007, 7, "idle"),
+                                  (48, 1008, 8, "idle"), (49, 1009, 9, "idle"), (50, 1010, "a", "idle"), (51, 1011, "b", "idle")):
         process(root, 9000 + pid, start, pid)
         session(home, pid, start, sid(n), status, 90)
     session(home, 44, 1004, sid(4), "busy", 200)                             # left behind by a dead process
@@ -441,7 +469,7 @@ def trail_map(root):
     session(home, 45, 1005, sid(5), "busy", 200)                             # its number was given to another one
     process(root, 9046, 1006, 46)
     session(home, 46, 1006, sid(6), "busy", 200, kind="headless")
-    (home / "sessions" / "47.json").write_text('{"pid": [], "sessionId": 5}')
+    (home / "sessions" / "60.json").write_text('{"pid": [], "sessionId": 5}')
 
 
 def build(root, evil=False):

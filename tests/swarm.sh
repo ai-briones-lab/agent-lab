@@ -15,7 +15,7 @@ passed=0
 ok() { passed=$((passed + 1)); echo "ok   $*"; }
 
 mkdir -p "$T/lab/secrets"
-cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/lablogin.py" "$SRC/labswarm.py" "$SRC/templates" "$T/lab/"
+cp -r "$SRC/lab" "$SRC/labstat.py" "$SRC/labchat.py" "$SRC/lablogin.py" "$SRC/labswarm.py" "$SRC/templates" "$T/lab/"
 : > "$T/lab/lab.conf"
 (umask 077; printf 'ANTHROPIC_API_KEY=test-key\nCLAUDE_CODE_OAUTH_TOKEN=test-token\n' > "$T/lab/secrets/worker.env"; echo plan > "$T/lab/secrets/worker.mode")
 export CALLS="$T/calls" C="$T/containers" N="$T/networks"; mkdir -p "$C" "$N"; : > "$CALLS"
