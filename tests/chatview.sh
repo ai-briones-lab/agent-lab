@@ -76,6 +76,22 @@ grep -q '2 files changed.*+7</b> <b class=minus>−2' "$T/out" || fail "the chan
 get /chats/recipe-box | grep >/dev/null "href='$CHAT'>.*Import recipes from photos" || fail "the project's list of chats lacks it"
 ok "a chat shows messages, tool calls with results, changes by Edit and by commands as diffs, and its subagents"
 
+# --- a chat that is open and in which nothing was said: Claude Code has written no file yet
+N=/chat/recipe-box/00000002-0000-4000-8000-000000000000; F="$T/lab/projects/recipe-box/chat-home/.claude/projects/-work/${N##*/}.jsonl"
+[ ! -e "$F" ] || fail "the fixture's chat has a transcript"
+for how in "no" "an empty"; do
+  [ "$(code_of "$U$N")" = 200 ] && grep -q 'Nothing has been said in this chat yet' "$T/out" && ! grep -q 'No such chat' "$T/out" || fail "an open chat with $how transcript is not shown"
+  : > "$F"
+done
+for path in "$N/changes" "$N/tool/toolu_01" "$N/agent/a1b2c3" "${N%2-*}7-0000-4000-8000-000000000000" /chat/recipe-box/00000077-0000-4000-8000-000000000000; do
+  [ "$(code_of "$U$path")" = 404 ] || fail "$path is there"
+done
+[ "$(code_of -H 'Host: evil.example' "$U$N")" = 403 ] || fail "an open chat without messages is served to a foreign page"
+printf '%s\n' '{"type":"user","origin":{"kind":"human"},"message":{"role":"user","content":"the first words"}}' > "$F"
+get "$N" > "$T/out"; grep -q 'the first words' "$T/out" && ! grep -q 'Nothing has been said' "$T/out" || fail "the first message does not appear"
+rm "$F"
+ok "an open chat without messages says so, and shows the first one"
+
 # --- long chats, long outputs, a chat that goes on
 cat > "$T/more.py" <<'PY'
 import sys, time

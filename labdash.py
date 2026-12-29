@@ -681,9 +681,13 @@ def read_links(p, c):
     return f"<div class=acts2>{''.join(links)}</div>" if links else ""
 
 
+def opened_title(c):
+    return c["title"] or ("Chat opened " + time.strftime("%a %d %b, %H:%M", time.localtime(c["started"])) if c["started"] else "Untitled chat")
+
+
 def chat_block(p, c, now):
     kind, words = chat_state(c, now)
-    title = c["title"] or ("Chat opened " + time.strftime("%a %d %b, %H:%M", time.localtime(c["started"])) if c["started"] else "Untitled chat")
+    title = opened_title(c)
     since = c["active"] or c["since"]
     when = f"working for {dur(now - c['since'])}" if words == "working" and c["since"] else f"last active {ago(since, now)} ago" if since else ""
     inner = (f"<span class=row><b>{e(title)}</b>{pill(kind, words)}</span>"
@@ -1238,13 +1242,23 @@ HIDES = ("<p class='mute small'>What looks like a key, token or password is show
          + ". That catches the usual forms, not every secret.</p>")
 
 
+def html_silent(place, c, now):
+    """A chat that is open and has no transcript yet: Claude Code writes the file with the first message."""
+    title = short(labchat.mask(opened_title(c)), 140)
+    link = f"<div class=acts2><a href='{e(c['url'])}' target=_blank rel='noopener noreferrer'>open in Claude ↗</a></div>" if c["url"] else ""
+    body = (f"<div class=read data-chat><section class=card><div class=row><h2 class=plain>{e(title)}</h2>{pill(*chat_state(c, now))}</div>{link}"
+            "<p class=mute>Nothing has been said in this chat yet. Its messages appear here by themselves.</p></section></div>")
+    return page(title, chat_crumbs(place, "chat"), body, 10)
+
+
 def html_chat(place, sid, agent, what, call, start, now):
     """A chat, or with "agent" one of its subagents: its entries, or with "what" its code changes, or
     one tool call in full. None when there is no such thing."""
     base, _ = labchat.base_dir(place)
     s = next((x for x in labchat.sessions(place) if x["sid"] == sid), None)
     if not s:
-        return None
+        c = None if agent or what else open_state(place, now).get(sid)
+        return html_silent(place, c, now) if c else None
     subs = labchat.subagents(base, s["parts"], sid)
     a = next((x for x in subs if x["id"] == agent), None)
     if agent and not a:
