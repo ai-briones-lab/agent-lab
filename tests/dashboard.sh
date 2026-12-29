@@ -157,12 +157,13 @@ import sys
 sys.path.insert(0, sys.argv[1])
 from labchat import Transcript, asks
 for x in ("The fix is ready, but it restarts the server, so it needs your yes", "It still waits for your yes to restart the queue.", "You decide.", "This waits for you.",
-          "Shall I have it set up?", "**What I'd do on your yes**\n- move the data", "Your decision: A or B", "Please approve the next prompt.", "If you agree, tell me.",
+          "Shall I have it set up?", "**What I'd do on your yes**\n- move the data", "Your decision: A or B", "Please approve the next prompt.", "If you agree, tell me.", "It waits for your answer.", "I start on your OK.", "Nothing is deleted without your approval.",
           "You don't need to do anything for the backup. It runs. The restart needs your yes.", "Il me faut ton accord."):
     assert asks(x), x
 for x in ("The fix is on main.", "See https://a.example/?q=1 or `what?`", "It waits for the build.", 'Requests such as "it needs your yes" and “which one?” now count.',
           "The switch itself is your decision. You don't need to do anything now.", "After two matching evenings, you'll be asked for your yes.",
           "If a chat drops out of auto again, tell me.", "Fixed and live, please reopen the page once.", "Nothing waits for you.",
+          "If the coordinator passes your answer on to a thread, the question is settled.", "It was urgent, so I didn't wait for your answer.", "Your choice stays: the dark theme.",
           "The dashboard was missing some threads that wait for your answer.", "The command installs it, and asks for your approval if the control room runs it.", "Thanks for your answer."):
     assert not asks(x), x
 

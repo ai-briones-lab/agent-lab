@@ -236,12 +236,13 @@ _QUESTION = re.compile(r"\?(?=[\s*_)]|$)")
 # A request made without a question mark, in one sentence.
 _REQUEST = re.compile(
     r"\b(?:please(?! (?:re-?open|reload|refresh|note|ignore)\b)|let me know|tell me|up to you|you (?:decide|choose)|(?:waits?|waiting) (?:for|on) you|needs? you"
-    r"|your (?:explicit |final |own )?(?:yes|ok|okay|go|go-ahead|approval|permission|confirmation|decision|choice|call|word|answer|reply)"
-    r"|s['’]il (?:te|vous) pla[iî]t|dis-moi|dites-moi|(?:ton|votre) (?:accord|feu vert|avis|choix)|(?:ta|votre) (?:décision|réponse)|à (?:toi|vous) de)\b", re.I)
+    r"|(?:needs?|wants?|requires?|awaits?|awaiting|pending|have|get|give me|is|it['’]s|for|on|with|without|until|after) your (?:explicit |final |own )?(?:yes|ok|okay|go|go-ahead|approval|permission|confirmation|decision|choice|call|word|answer|reply)"
+    r"|s['’]il (?:te|vous) pla[iî]t|dis-moi|dites-moi|(?:ton|votre) (?:accord|feu vert|avis|choix)|(?:ta|votre) (?:décision|réponse)|à (?:toi|vous) de)\b"
+    r"|^\W*your (?:decision|choice|call)\W*:", re.I)
 # The same words about another day, about nothing to do, or about an answer that was given.
 _NOT_YET = re.compile(
     r"^\W*(?:if|when|whenever|once|after|as soon as|si|quand|dès que|après) (?!you\b|tu\b|vous\b)|\b(?:you['’]ll|you will) be asked\b|\bI(?:['’]ll| will) ask\b"
-    r"|\b(?:nothing|no longer|does(?:n['’]t| not)|do(?:n['’]t| not)) (?:needs?|waits?|waiting)\b|\b(?:threads|chats|those|ones) that (?:waits?|needs?)\b|\basks for your\b|\b(?:thanks|thank you) for your\b|\b(?:got|received|following|per) your\b", re.I)
+    r"|\b(?:nothing|no longer|does(?:n['’]t| not)|do(?:n['’]t| not)|did(?:n['’]t| not)|without) (?:needs?|waits?|waiting)\b|\b(?:threads|chats|those|ones) that (?:waits?|needs?)\b|\basks for your\b|\b(?:thanks|thank you) for your\b|\b(?:got|received|following|per) your\b", re.I)
 _NO_HURRY = re.compile(r"\byou (?:do(?:n['’]t| not) (?:need|have) to|need(?:n['’]t| not)) (?:do|decide|answer)\b|\bnothing (?:for you )?to do\b|\bno action\b|\bnothing (?:is )?needed\b", re.I)
 _REPLY = re.compile(r"(?:yes|yep|ok|okay|no|sure|go|do it|oui|non|d['’]accord|vas-y)\b(?:\W+\w+){0,7}\W*", re.I)      # a first message that only answers something
 _ASKED = re.compile(r"\[This message comes from the lab's control room.*?\]\s*", re.S)   # how "lab ask" begins its message
