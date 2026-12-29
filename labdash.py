@@ -4,8 +4,8 @@
 Standard library only. The pages are plain server-rendered HTML that work without
 JavaScript (they reload themselves). With JavaScript, /app.js swaps in fresh content
 every few seconds and adds tooltips. Nothing here changes a project; the one page that acts
-is /login (signing in to Claude again, lablogin.py), guarded in "may_act". The pages that
-show what was said in a chat (/chats, /chat; labchat.py) are for signed-in devices only.
+is /login (signing in to Claude again, lablogin.py). It and the pages that show what was said
+in a chat (/chats, /chat; labchat.py) are guarded in "closed".
 Every string that comes from an agent (commits, tasks, notes, logs, state) is escaped.
 
 The look is a terminal's: one monospace font, hairlines, no decoration. It comes in a few
@@ -672,7 +672,7 @@ def sub_row(a, now):
 
 
 def read_links(p, c):
-    """Under a chat: read it here, or go on with it in the Claude app. Who is not signed in is asked to."""
+    """Under a chat: read it here, or go on with it in the Claude app."""
     links = []
     if not p["outside"] and labchat.SID_RE.fullmatch(c["id"]):
         links.append(f"<a href='/chat/{e(p['name'])}/{c['id']}'>read the chat →</a>")
@@ -1314,25 +1314,6 @@ def html_chat(place, sid, agent, what, call, start, now):
         return page(title, chat_crumbs(place, *up), "".join(h), 10 if newest else 0)
 
 
-def html_device(back, code="", said=""):
-    """Where a device signs in to read chats, with a code from the server."""
-    body = (f"<div class=read><section class=card><h2 class=plain>Sign in this device to read chats</h2>"
-            + (f"<p class=bad>{e(said)}</p>" if said else "")
-            + "<p>Chats show everything that was said and done in them, so they need more than the address of this page.</p>"
-              "<p>Ask the control room: <b>give me a dashboard sign-in code</b>. It runs <code>./lab dashboard sign-in</code> and shows you one, "
-              "good for ten minutes. This device then stays signed in for 90 days.</p>"
-              f"<form method=post action='/device'><input type=hidden name=token value='{TOKEN}'><input type=hidden name=back value='{e(back)}'>"
-              f"<input name=code value='{e(code)}' required autocomplete=off autocapitalize=characters spellcheck=false placeholder='XXXX-XXXX' aria-label=Code "
-              "style='font:inherit;font-size:18px;padding:10px;width:100%;box-sizing:border-box;margin:6px 0 10px'>"
-              "<button style='font:inherit;padding:12px 16px'>Sign in</button></form></section></div>")
-    return page("Sign in", "<a href='/'><span class=logo></span>Agent Lab</a><span class=sep>/</span>sign in", body, 0)
-
-
-def back_path(x):
-    """Where to go after signing in: a page of a chat, never another site."""
-    return x if re.fullmatch(r"/chats?/[A-Za-z0-9_/-]{1,300}", x or "") and "//" not in x else "/"
-
-
 # ---------------------------------------------------------------- page shell and server
 
 _request = threading.local()   # the theme of the request being answered (each request has its thread)
@@ -1380,13 +1361,13 @@ def info(pdir, now, ttl=2):
 class Handler(BaseHTTPRequestHandler):
     server_version = "agent-lab"
 
-    def may_act(self):
-        """Why /login does nothing for this request, or "". The dashboard has no password: who
-        reaches it may act. So it must listen on this machine only (a container could reach
-        any other address), and be asked for under a name that a foreign web page cannot
-        point here (DNS rebinding)."""
+    def closed(self, who="anyone who reaches it could sign in"):
+        """Why /login and the chats are closed to this request, or "". The dashboard has no
+        password: who reaches it may act and read. So it must listen on this machine only (a
+        container could reach any other address), and be asked for under a name that a foreign
+        web page cannot point here (DNS rebinding)."""
         if not getattr(self.server, "local", False):
-            return "the dashboard listens beyond this machine (LAB_DASHBOARD_BIND), where anyone who reaches it could sign in."
+            return f"the dashboard listens beyond this machine (LAB_DASHBOARD_BIND), where {who}."
         host = (urlparse("//" + self.headers.get("Host", "")).hostname or "").lower()
         own = (urlparse(os.environ.get("LAB_DASHBOARD_URL", "")).hostname or "").lower()
         try:
@@ -1409,10 +1390,8 @@ class Handler(BaseHTTPRequestHandler):
             data = {k: v[0] for k, v in parse_qs(self.rfile.read(size).decode("ascii", "replace")).items()}
         except OSError:
             return None
-        if self.path == "/device":
-            return self.device(data)
-        if self.may_act() or not hmac.compare_digest(data.get("token", "").encode(), TOKEN.encode()):
-            return self.send(403, html_login(time.time(), self.may_act(), "This page was out of date: try again."), login=True)
+        if self.closed() or not hmac.compare_digest(data.get("token", "").encode(), TOKEN.encode()):
+            return self.send(403, html_login(time.time(), self.closed(), "This page was out of date: try again."), login=True)
         target, said = data.get("target", ""), ""
         if target not in lablogin.TARGETS:
             return self.send(400, "bad request", "text/plain")
@@ -1440,24 +1419,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    def device(self, data):
-        back = back_path(data.get("back"))
-        if not hmac.compare_digest(data.get("token", "").encode(), TOKEN.encode()):
-            return self.send(403, html_device(back, data.get("code", "")[:20], "This page was out of date: try again."), login=True)
-        value = labchat.sign_in(data.get("code", "")[:100], self.headers.get("User-Agent", ""))
-        if not value:
-            return self.send(403, html_device(back, "", "That code is not right, was used already, or is older than ten minutes. Ask for a new one if it was copied well."), login=True)
-        safe = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
-        self.send_response(303)
-        self.send_header("Location", back)
-        self.send_header("Set-Cookie", f"{labchat.COOKIE}={value}; Path=/; Max-Age={labchat.DEVICE_TTL}; SameSite=Lax; HttpOnly{safe}")
-        self.send_header("Content-Length", "0")
-        self.end_headers()
-
     def chat_page(self, path, query, now):
-        """The pages under /chats and /chat: nothing of them, not even whether one exists, without a signed-in device."""
-        if not labchat.signed_in(self.headers.get("Cookie")):
-            return self.send(403, html_device(back_path(path)), login=True)
+        """The pages under /chats and /chat: nothing of them where "closed" says so."""
+        why = self.closed("the project containers could read every chat")
+        if why:
+            return self.send(403, page("Chats", "<a href='/'><span class=logo></span>Agent Lab</a>",
+                                       f"<section class=card>Reading chats is off here: {e(why)}</section>", 0))
         m = re.fullmatch(r"/chats/(_server|[a-z0-9-]+)", path)
         if m and labchat.base_dir(m.group(1)):
             return self.send(200, html_chats(m.group(1), now))
@@ -1523,10 +1490,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/":
                 return self.send(200, html_overview([info(d, now) for d in labstat.project_dirs()], now, labstat.outside_infos(now)))
             if path == "/login":
-                return self.send(200, html_login(now, self.may_act()), login=True)
-            if path == "/device":
-                code = re.fullmatch(r"code=([A-Za-z0-9-]{1,20})", url.query)
-                return self.send(200, html_device("/", code.group(1) if code else ""), login=True)
+                return self.send(200, html_login(now, self.closed()), login=True)
             if path.startswith(("/chats/", "/chat/")):
                 return self.chat_page(path, url.query, now)
             if path == "/app.js":

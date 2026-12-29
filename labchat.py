@@ -2,30 +2,26 @@
 """labchat: the chats on the dashboard, to read: what was said, each tool call with its
 result, code changes as diffs, and the subagents. labdash.py serves the pages.
 
-  python3 labchat.py sign-in | devices | sign-out     (./lab dashboard sign-in ...)
-
 Standard library only, and nothing here changes a chat. Claude Code writes every session as
 it goes to <home>/.claude/projects/<folder>/<session>.jsonl, and its subagents to
 <session>/subagents/agent-<id>.jsonl. A chat agent's home is projects/<name>/chat-home on
 this machine, so no container has to help. The agent writes there too: files are opened
 without following a link anywhere on the way, and every field may be missing or odd.
 
-What was said in a chat can hold keys, so two things guard it: only a signed-in device gets
-these pages (the second half of this file), and "mask" hides what looks like a secret in
-every text that leaves here. The second is a guess and never a reason to drop the first.
+What was said in a chat can hold keys. There is no sign-in: the human alone reaches the
+dashboard, over their VPN, and labdash.py serves these pages only where a container cannot
+ask for them ("closed"). And "mask" hides what looks like a secret in every text that leaves
+here: a guess, never a reason to open these pages wider.
 """
 import calendar
 import contextlib
 import difflib
 import hashlib
-import hmac
 import html
 import json
 import os
 import re
-import secrets as rnd
 import stat
-import sys
 import threading
 import time
 from collections import OrderedDict
@@ -682,101 +678,3 @@ def when(row):
         return max(0, calendar.timegm(x))
     except (ValueError, OverflowError):
         return 0
-
-
-# ---------------------------------------------------------------- signed-in devices
-
-SECRETS = LAB_ROOT / "secrets"
-CODE_FILE, DEVICES_FILE = SECRETS / "dashboard-code.json", SECRETS / "dashboard-devices.json"
-CODE_TTL, CODE_TRIES = 600, 10          # a code: seconds it is good for, wrong tries before it is void
-DEVICE_TTL = 90 * 86400
-COOKIE = "lab_device"
-ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"   # none that look alike
-_devices_lock = threading.Lock()
-
-
-def digest(x):
-    return hashlib.sha256(x.encode("utf-8", "replace")).hexdigest()
-
-
-def load(path, empty):
-    try:
-        data = json.loads(path.read_text())
-        return data if isinstance(data, type(empty)) else empty
-    except (OSError, ValueError):
-        return empty
-
-
-def store(path, data):
-    old = os.umask(0o077)
-    try:
-        SECRETS.mkdir(exist_ok=True)
-        tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}")
-        tmp.write_text(json.dumps(data))
-        os.replace(tmp, path)
-    finally:
-        os.umask(old)
-
-
-def devices(now=None):
-    now = now or time.time()
-    return [d for d in load(DEVICES_FILE, []) if isinstance(d, dict) and isinstance(d.get("key"), str)
-            and isinstance(d.get("made"), (int, float)) and 0 <= now - d["made"] < DEVICE_TTL]
-
-
-def new_code():
-    raw = "".join(rnd.choice(ALPHABET) for _ in range(8))
-    store(CODE_FILE, {"key": digest(raw), "until": time.time() + CODE_TTL, "tries": CODE_TRIES})
-    return raw[:4] + "-" + raw[4:]
-
-
-def sign_in(code, agent):
-    """The cookie's value for a device that gave the right code, which is then used up; or None."""
-    raw = re.sub(r"[^A-Z0-9]", "", code.upper())[:40]
-    with _devices_lock:
-        c = load(CODE_FILE, {})
-        if not isinstance(c.get("until"), (int, float)) or c["until"] < time.time() or not isinstance(c.get("tries"), int) or c["tries"] < 1:
-            return None
-        if not hmac.compare_digest(str(c.get("key")).encode(), digest(raw).encode()):
-            store(CODE_FILE, {**c, "tries": c["tries"] - 1})
-            return None
-        CODE_FILE.unlink()
-        value = rnd.token_urlsafe(32)
-        what = next((w for k, w in (("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"), ("Macintosh", "Mac"),
-                                    ("Windows", "Windows"), ("Linux", "Linux")) if k in agent), "browser")
-        store(DEVICES_FILE, devices() + [{"key": digest(value), "made": int(time.time()), "what": what}])
-        return value
-
-
-def signed_in(cookies):
-    """Whether a request's Cookie header names a device that signed in."""
-    m = re.search(rf"(?:^|;\s*){COOKIE}=([A-Za-z0-9_-]{{20,100}})(?:;|$)", cookies or "")
-    key = digest(m.group(1)) if m else ""
-    return bool(key) and any(hmac.compare_digest(d["key"].encode(), key.encode()) for d in devices())
-
-
-def main(args):
-    if args == ["sign-in"]:
-        code, url = new_code(), os.environ.get("LAB_DASHBOARD_URL", "").rstrip("/")
-        print(f"Code to read chats on the dashboard: {code}")
-        print(f"It signs in one device, once, within {CODE_TTL // 60} minutes; the device then stays signed in for {DEVICE_TTL // 86400} days.")
-        print(f"Open {url}/device?code={code}" if url else "Open any chat on the dashboard and enter it there.")
-    elif args == ["devices"]:
-        found = devices()
-        print(f"{plural(len(found), 'device')} can read chats on the dashboard")
-        for d in found:
-            print(f"  {str(d.get('what'))[:20]:<10} signed in {time.strftime('%d %b %Y, %H:%M', time.localtime(d['made']))}, "
-                  f"until {time.strftime('%d %b %Y', time.localtime(d['made'] + DEVICE_TTL))}")
-    elif args == ["sign-out"]:
-        for f in (CODE_FILE, DEVICES_FILE):
-            with contextlib.suppress(FileNotFoundError):
-                f.unlink()
-        print("Every device is signed out: ./lab dashboard sign-in gives a code for the next one")
-    else:
-        print("usage: lab dashboard [sign-in | devices | sign-out]", file=sys.stderr)
-        return 2
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))

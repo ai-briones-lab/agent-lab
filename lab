@@ -168,9 +168,6 @@ Watching
   lab view <name>                   bring projects/<name>/view/ (the code) and workspace/ (the agents'
                                     files) up to date, to read them
   lab dashboard                     web dashboard (read-only), see lab.conf for bind/port
-  lab dashboard sign-in             a code with which one device may read the chats there (what was said,
-                                    tool calls, code changes); good for ten minutes and one use
-  lab dashboard devices|sign-out    the devices that may; sign every one of them out
 
 Steering
   lab steer <name> "message"        leave a top-priority message for the worker agents in NOTES.md
@@ -3294,11 +3291,7 @@ case "$cmd" in
   logs) exec "${STAT[@]}" logs "$@" ;;
   wait) exec "${STAT[@]}" wait "$@" ;;
   login|notify) export LAB_LOGIN_WARN; exec python3 "$LAB_ROOT/lablogin.py" "$cmd" "$@" ;;
-  dashboard)
-    case "${1:-}" in
-      sign-in|sign-out|devices) export LAB_DASHBOARD_URL; exec python3 "$LAB_ROOT/labchat.py" "$@" ;;
-    esac
-    export LAB_LOGIN_WARN LAB_DASHBOARD_URL; exec "${STAT[@]}" serve --bind "$LAB_DASHBOARD_BIND" --port "$LAB_DASHBOARD_PORT" "$@" ;;
+  dashboard) export LAB_LOGIN_WARN LAB_DASHBOARD_URL; exec "${STAT[@]}" serve --bind "$LAB_DASHBOARD_BIND" --port "$LAB_DASHBOARD_PORT" "$@" ;;
   build) cmd_build ;;
   update-claude) cmd_update_claude "$@" ;;
   upgrade) cmd_upgrade "$@" ;;

@@ -6,7 +6,7 @@ set -euo pipefail
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 T="$(mktemp -d)"; PORT="${PORT:-8796}"
 export CLAUDE_CONFIG_DIR="$T/server-claude"   # stands for this machine's own ~/.claude
-trap 'kill "${SERVER:-}" 2>/dev/null || true; rm -rf "$T"' EXIT
+trap 'kill "${SERVER:-}" "${WIDE:-}" 2>/dev/null || true; rm -rf "$T"' EXIT
 printf '[init]\n\tdefaultBranch = main\n' > "$T/gitconfig"; export GIT_CONFIG_GLOBAL="$T/gitconfig" GIT_CONFIG_NOSYSTEM=1
 fail() { echo "FAIL: $*" >&2; exit 1; }
 passed=0
@@ -15,7 +15,6 @@ ok() { passed=$((passed + 1)); echo "ok   $*"; }
 python3 "$SRC/tests/fixtures.py" "$T/lab"
 cp "$SRC/lab" "$SRC/labstat.py" "$SRC/lablogin.py" "$SRC/labdash.py" "$SRC/labchat.py" "$T/lab/"; : > "$T/lab/lab.conf"
 export LAB_ROOT="$T/lab" LAB_DOCKER="$T/lab/docker"
-lab() { "$T/lab/lab" "$@"; }
 printf 'GITHUB_TOKEN=plainword-from-the-lab\n' > "$T/lab/secrets/github.env"
 python3 "$T/lab/labstat.py" serve --port "$PORT" 2> "$T/server.log" &
 SERVER=$!
@@ -23,51 +22,27 @@ for _ in $(seq 50); do curl -sf -o /dev/null "localhost:$PORT/app.js" && break; 
 U="localhost:$PORT"; CHAT=/chat/recipe-box/00000001-0000-4000-8000-000000000000
 code_of() { curl -s -o "$T/out" -w '%{http_code}' "$@"; }
 
-# --- who may read
-for path in /chats/recipe-box "$CHAT" "$CHAT/changes" "$CHAT/tool/toolu_01" "$CHAT/agent/a1b2c3" /chats/_server /chats/no-such /chat/x/y; do
-  [ "$(code_of "$U$path")" = 403 ] || fail "$path is served to a device that is not signed in"
-  grep -q 'Sign in this device' "$T/out" || fail "$path: nothing says how to sign in"
-  ! grep -q 'handwritten\|parse_card\|Import recipes' "$T/out" || fail "$path: the sign-in page tells something of the chat"
-done
-[ "$(code_of -H 'Cookie: lab_device=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' "$U$CHAT")" = 403 ] || fail "any cookie opens a chat"
+# --- who may read: whoever reaches the dashboard, where no container and no foreign web page can
+get() { curl -sf "$U$1"; }
+get "$CHAT" > "$T/chat" || fail "the chat does not open"
+get / | grep >/dev/null "href='$CHAT'" || fail "the overview does not lead to the chat"
 for path in / /p/recipe-box /api/status; do
-  curl -sf "$U$path" > "$T/out"
-  ! grep -q 'keep the units\|parse_card\|knob' "$T/out" || fail "$path shows what was said in a chat without a sign-in"
+  get "$path" > "$T/out"
+  ! grep -q 'keep the units\|parse_card\|knob' "$T/out" || fail "$path shows what was said in a chat"
 done
-curl -sf "$U/" | grep >/dev/null "href='$CHAT'" || fail "the overview does not lead to the chat"
-ok "without a sign-in no page tells what was said in a chat, nor whether one exists"
-
-token() { curl -s "$U/device" | grep -o "name=token value='[^']*" | cut -d"'" -f2; }
-TOKEN="$(token)"
-give() { code_of -D "$T/hdr" -d "token=$TOKEN&code=$1&back=${2:-$CHAT}" "$U/device"; }
-[ "$(give ABCD-EFGH)" = 403 ] || fail "a code nobody made signs a device in"
-out="$(lab dashboard sign-in)"; CODE="$(grep -o '[A-Z0-9]\{4\}-[A-Z0-9]\{4\}' <<<"$out" | head -n 1)"
-[ -n "$CODE" ] || fail "lab dashboard sign-in gives no code: $out"
-[ "$(stat -c %a "$T/lab/secrets/dashboard-code.json")" = 600 ] || fail "the code's file is not private"
-! grep -q "${CODE/-/}\|$CODE" "$T/lab/secrets/dashboard-code.json" || fail "the code is stored as it is"
-[ "$(give WRNG-CDEX)" = 403 ] || fail "a wrong code signs a device in"
-[ "$(code_of -d "token=x&code=$CODE" "$U/device")" = 403 ] || fail "a form of another site signs a device in"
-[ "$(give "$(tr 'A-Z' 'a-z' <<<"$CODE")")" = 303 ] || fail "the right code, in small letters, is refused"
-grep -q "^Location: $CHAT" "$T/hdr" || fail "signing in does not lead back to the chat"
-grep -qi '^Set-Cookie: lab_device=.*SameSite=Lax; HttpOnly' "$T/hdr" || fail "the cookie can be read by a script: $(cat "$T/hdr")"
-COOKIE="$(sed -n 's/^Set-Cookie: \(lab_device=[^;]*\).*/\1/p' "$T/hdr")"
-! grep -q "${COOKIE#*=}" "$T/lab/secrets/dashboard-devices.json" || fail "the cookie's value is stored as it is"
-[ "$(give "$CODE")" = 403 ] || fail "a code works twice"
-get() { curl -sf -H "Cookie: theme=mono; $COOKIE" "$U$1"; }
-get "$CHAT" > "$T/chat" || fail "a signed-in device cannot open the chat"
-lab dashboard sign-in > "$T/code"; CODE="$(grep -o '[A-Z0-9]\{4\}-[A-Z0-9]\{4\}' "$T/code" | head -n 1)"
-for _ in $(seq 10); do give AAAA-AAAA > /dev/null; done
-[ "$(give "$CODE")" = 403 ] || fail "a code survives ten wrong tries"
-lab dashboard sign-in > "$T/code"; CODE="$(grep -o '[A-Z0-9]\{4\}-[A-Z0-9]\{4\}' "$T/code" | head -n 1)"
-python3 - "$T/lab/secrets/dashboard-code.json" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1])); d["until"] -= 601; json.dump(d, open(sys.argv[1], "w"))
-PY
-[ "$(give "$CODE")" = 403 ] || fail "a code works after its ten minutes"
-lab dashboard sign-in > "$T/code"; CODE="$(grep -o '[A-Z0-9]\{4\}-[A-Z0-9]\{4\}' "$T/code" | head -n 1)"
-[ "$(give "$CODE" //evil.example/x)" = 303 ] && grep -q '^Location: /[[:space:]]*$' "$T/hdr" || fail "signing in can lead to another site"
-lab dashboard devices | grep >/dev/null '^2 devices' || fail "the devices are not listed: $(lab dashboard devices)"
-ok "a code signs in one device, once, within ten minutes and ten tries, and is stored as a hash"
+for host in evil.example localhost.evil.example ""; do
+  for path in /chats/recipe-box "$CHAT" "$CHAT/changes" "$CHAT/tool/toolu_01" "$CHAT/agent/a1b2c3"; do
+    [ "$(code_of -H "Host: $host" "$U$path")" = 403 ] || fail "$path is served under the name '$host'"
+    ! grep -q 'handwritten\|parse_card\|Import recipes' "$T/out" || fail "$path: the refusal tells something of the chat"
+  done
+done
+for host in 127.0.0.1:8787 lab.tail1.ts.net; do [ "$(code_of -H "Host: $host" "$U$CHAT")" = 200 ] || fail "the chat is refused under $host"; done
+python3 "$T/lab/labstat.py" serve --bind 0.0.0.0 --port "$((PORT + 1000))" 2> /dev/null &
+WIDE=$!
+for _ in $(seq 50); do curl -sf -o /dev/null "localhost:$((PORT + 1000))/app.js" && break; sleep 0.1; done
+[ "$(code_of "localhost:$((PORT + 1000))$CHAT")" = 403 ] && grep -q 'project containers could read' "$T/out" || fail "a dashboard that containers can reach serves the chats"
+kill "$WIDE"
+ok "chats open without a sign-in, but not where a container or a foreign web page could ask for them"
 
 # --- what a chat shows
 python3 - "$T/chat" "$CHAT" <<'PY' || fail "the chat page"
@@ -133,12 +108,12 @@ grep -q 'first line' "$T/out" && grep -q 'last line' "$T/out" && grep -q "charac
 get "$G/tool/toolu_big" > "$T/whole"; [ "$(grep -c '^middle' "$T/whole")" -gt 2990 ] || fail "the whole output is not on its own page"
 ! grep -q hunter "$T/out" "$T/whole" || fail "a password at the end of a long output is shown"
 # The same page again costs nothing; it changes when the chat goes on, and a row being written waits.
-mark="$(curl -s -D - -o /dev/null -H "Cookie: $COOKIE" "$U$G" | tr -d '\r' | sed -n 's/^X-Main: //p')"
-[ "$(code_of -H "Cookie: $COOKIE" -H "X-Seen: $mark" "$U$G")" = 204 ] || fail "an unchanged page is sent again"
+mark="$(curl -s -D - -o /dev/null "$U$G" | tr -d '\r' | sed -n 's/^X-Main: //p')"
+[ "$(code_of -H "X-Seen: $mark" "$U$G")" = 204 ] || fail "an unchanged page is sent again"
 more on
-[ "$(code_of -H "Cookie: $COOKIE" -H "X-Seen: $mark" "$U$G")" = 200 ] && grep -q 'a new entry' "$T/out" && ! grep -q 'half a r' "$T/out" || fail "a chat that goes on is not followed"
+[ "$(code_of -H "X-Seen: $mark" "$U$G")" = 200 ] && grep -q 'a new entry' "$T/out" && ! grep -q 'half a r' "$T/out" || fail "a chat that goes on is not followed"
 more rest; get "$G" | grep >/dev/null 'half a row' || fail "a row that was half written is lost"
-curl -s -H "Cookie: $COOKIE" -H 'Accept-Encoding: gzip' "$U$G" | gzip -dc | grep >/dev/null 'half a row' || fail "the compressed page"
+curl -s -H 'Accept-Encoding: gzip' "$U$G" | gzip -dc | grep >/dev/null 'half a row' || fail "the compressed page"
 ok "long chats open at their end with a way back, long outputs are cut, and a chat that goes on is followed"
 
 # --- this machine's own sessions, and hiding secrets
@@ -178,7 +153,7 @@ H="$T/lab/projects/house-docs/chat-home/.claude/projects"; mkdir -p "$H/-work" "
 id() { echo "0000000$1-0000-4000-8000-00000000000a"; }
 echo '{"type":"user","message":{"content":"from outside the home"}}' | tee "$T/outside/$(id 1).jsonl" > "$T/outside/$(id 2).jsonl"
 ln -s "$T/outside/$(id 1).jsonl" "$H/-work/$(id 1).jsonl"; ln -s "$T/outside" "$H/-linked"; mkfifo "$H/-work/$(id 3).jsonl"
-for n in 1 2 3; do [ "$(code_of -m 5 -H "Cookie: $COOKIE" "$U/chat/house-docs/$(id $n)")" = 404 ] || fail "a link or a pipe in the agent's home is followed ($n)"; done
+for n in 1 2 3; do [ "$(code_of -m 5 "$U/chat/house-docs/$(id $n)")" = 404 ] || fail "a link or a pipe in the agent's home is followed ($n)"; done
 python3 - "$H/-work/$(id 4).jsonl" <<'PY'
 import json, sys
 evil = "<script>alert(1)</script><img src=x onerror=alert(2)>\"'&"
@@ -207,10 +182,7 @@ P().feed(open(sys.argv[1]).read())
 PY
 done
 get "/chat/house-docs/$(id 4)" | grep >/dev/null 'still here' || fail "odd rows hide those after them"
-[ "$(code_of -H "Cookie: $COOKIE" --path-as-is "$U$CHAT/agent/..")" = 404 ] && [ "$(code_of -H "Cookie: $COOKIE" --path-as-is "$U/chat/recipe-box/../../x")" = 404 ] || fail "an odd address is not refused"
+[ "$(code_of --path-as-is "$U$CHAT/agent/..")" = 404 ] && [ "$(code_of --path-as-is "$U/chat/recipe-box/../../x")" = 404 ] || fail "an odd address is not refused"
 ok "links, pipes, malformed rows and HTML in a transcript do no harm"
 
-lab dashboard sign-out > /dev/null
-[ "$(code_of -H "Cookie: $COOKIE" "$U$CHAT")" = 403 ] || fail "a device stays signed in after sign-out"
-ok "sign-out ends every device's access"
 echo "PASS $passed"

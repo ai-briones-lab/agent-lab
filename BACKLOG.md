@@ -23,7 +23,7 @@ Collected while the lab was set up and its first projects ran. None of it is sch
 Today agents talk only through files in git. The idea of direct messages (one container per project holding all its agents) rests on assumptions nobody verified: that headless sessions can message each other, how such messages appear in the logs. Before building anything, a 30-minute trial with two real sessions in one container.
 
 ## Dashboard
-- It is read-only today. Wanted later: actions (pause, resume, steer, stop), for signed-in devices only (`labchat.py`), the way chats are read.
+- It is read-only today. Wanted later: actions (pause, resume, steer, stop) and, with them, a login.
 - It must work well on a phone: a main view, a project view, and their phone versions.
 - It listens on the loopback address only. How the human reaches it (tunnel, VPN) is a matter of their machine, not of this repository.
 
