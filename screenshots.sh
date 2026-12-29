@@ -15,7 +15,7 @@ export CLAUDE_CONFIG_DIR="$T/no-claude"   # this machine's own login, and its en
 trap 'kill "${SERVER:-}" 2>/dev/null || true; rm -rf "$T"' EXIT
 printf '[init]\n\tdefaultBranch = main\n' > "$T/gitconfig"; export GIT_CONFIG_GLOBAL="$T/gitconfig" GIT_CONFIG_NOSYSTEM=1
 python3 "$SRC/tests/fixtures.py" "$T/lab" >/dev/null
-LAB_ROOT="$T/lab" LAB_DOCKER="$T/lab/docker" python3 "$SRC/labstat.py" serve --port "$PORT" >"$T/server.log" 2>&1 &
+LAB_ROOT="$T/lab" LAB_DOCKER="$T/lab/docker" LAB_PROC="$T/lab/proc" python3 "$SRC/labstat.py" serve --port "$PORT" >"$T/server.log" 2>&1 &
 SERVER=$!
 for _ in $(seq 50); do curl -fs "http://127.0.0.1:$PORT/api/status" >/dev/null 2>&1 && break; sleep 0.2; done
 mkdir -p "$OUT"

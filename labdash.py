@@ -650,10 +650,23 @@ def chat_state(c, now):
     return "quiet", "open"
 
 
+def known_chats(p):
+    """The open chats of a project, or None when it is not known which are open: as read here
+    (labchat.open_now), else as its status file tells them."""
+    if p.get("open") is not None:
+        return p["open"]
+    st, holds = chat_place(p)
+    return st["chats"] if holds else None
+
+
+def unknown(p):
+    """Whether chats may be open in a project that cannot be told here."""
+    return known_chats(p) is None and bool(p["outside"] or (p["chat"] and p["chat"]["state"] == "running"))
+
+
 def open_chats(p, now):
     """The chats that are open as far as is known now, those that want the human first."""
-    st, holds = chat_place(p)
-    chats = (st["chats"] or []) if holds else []
+    chats = known_chats(p) or []
     return sorted(chats, key=lambda c: (CHAT_ORDER.get(chat_state(c, now)[1], 4), -(c["active"] or c["since"] or 0)))
 
 
@@ -681,13 +694,21 @@ def read_links(p, c):
     return f"<div class=acts2>{''.join(links)}</div>" if links else ""
 
 
-def opened_title(c):
-    return c["title"] or ("Chat opened " + time.strftime("%a %d %b, %H:%M", time.localtime(c["started"])) if c["started"] else "Untitled chat")
+def reads():
+    """Whether this request may be shown what was said in the chats (Handler.closed)."""
+    return getattr(_request, "reads", False)
+
+
+def opened_title(c, place=""):
+    """A chat's title. The best one is in its transcript (a thread's own title, else the words it began
+    with), and is text of the chat: it is shown where the chats may be read, and nowhere else."""
+    said = labchat.NAMES.get((place, c["id"]), "") if reads() else ""
+    return short(labchat.mask(said), 100) or ("" if labchat.says_little(place, c["title"]) else c["title"]) or ("Chat opened " + time.strftime("%a %d %b, %H:%M", time.localtime(c["started"])) if c["started"] else "Untitled chat")
 
 
 def chat_block(p, c, now):
     kind, words = chat_state(c, now)
-    title = opened_title(c)
+    title = opened_title(c, p["name"])
     since = c["active"] or c["since"]
     when = f"working for {dur(now - c['since'])}" if words == "working" and c["since"] else f"last active {ago(since, now)} ago" if since else ""
     inner = (f"<span class=row><b>{e(title)}</b>{pill(kind, words)}</span>"
@@ -713,30 +734,39 @@ def chats_html(p, now, full=False):
     c = p["chat"] or {}
     if not p["outside"] and c.get("state") != "running":
         return f"<p class='said mute'>{e(c.get('detail') or 'The chat agent is ' + str(c.get('state')) + '.')}</p>"
-    if holds and st["chats"] is not None:
+    if known_chats(p) is not None:
         chats = open_chats(p, now)
-        return "<div class=chats>" + "".join(chat_block(p, x, now) for x in chats) + "</div>" if chats else "<p class='said mute'>No chat open.</p>"
+        return ("<div class=chats>" + "".join(chat_block(p, x, now) for x in chats) + "</div>" if chats else "<p class='said mute'>No chat open.</p>") + paused_html(p, now)
     # What is left when the chats are not told: a file that is old, or one from before they were listed.
     n = st["sessions"] if p["outside"] else c.get("sessions")
     bits = [f"{plural(n, 'chat')} open" if n is not None and (holds or not p["outside"]) else "Open chats not known"]
     if st and not holds:
         bits.append(f"last heard from {ago(st['written'], now)} ago")
-    out = f"<p class='said mute'>{e(', '.join(bits))}.</p>"
+    out = f"<p class='said mute'>{e(', '.join(bits))}. Whether they work or wait for you is not known.</p>"
     if holds and st["agents"]:
         out += "<div class=chats>" + "".join(sub_row({**a, "finished": False, "started": None, "moved": None}, now) for a in st["agents"]) + "</div>"
     for x in [] if p["outside"] else c.get("open_sessions") or []:
         url = x["url"] if re.fullmatch(r"https://claude\.ai/code/[A-Za-z0-9_]+", x["url"]) else ""
         out += chat_block(p, {"id": x["id"], "title": x["title"], "state": "", "started": None, "since": None, "active": None,
                               "url": url, "agents": []}, now)
-    if full and not p["outside"] and (holds or not st):
-        out += (f"<p class='mute small'>This chat container is older than the list of chats. Recreating it brings the list, and closes "
-                f"its open chats: ./lab chat-stop {e(p['name'])}, then ./lab chat {e(p['name'])}.</p>")
+    if full and not p["outside"]:
+        out += ("<p class='mute small'>The lab reads which chats are open from the files Claude Code keeps in the agent's home, and from the "
+                "machine's list of processes. One of the two is missing here.</p>")
     return out
+
+
+def paused_html(p, now):
+    """The threads that have no process now, folded: they are neither at work nor counted as open."""
+    rows = "".join(f"<a class=chead href='/chat/{e(p['name'])}/{c['id']}'><span class=row><b>{e(opened_title({'title': '', 'started': None, **c}, p['name']))}</b>"
+                   f"{pill('paused')}</span><span class=when>last active {e(ago(c['active'], now))} ago</span></a>" for c in p.get("paused") or [])
+    return (f"<div class=chat><details id='d-{e(p['name'])}-paused'><summary>{plural(len(p['paused']), 'paused thread')}</summary>{rows}"
+            "<p class='mute small'>Not running now: a message in the thread starts it again. One you closed in the Claude app can be among them for a day.</p>"
+            "</details></div>") if rows else ""
 
 
 def last_active(p):
     st, _ = chat_place(p)
-    told = [c["active"] or 0 for c in (st or {}).get("chats") or []]
+    told = [c["active"] or 0 for c in known_chats(p) or (st or {}).get("chats") or []]
     return max([(p["chat"] or {}).get("last_activity") or 0] + told)
 
 
@@ -745,7 +775,8 @@ def is_quiet(p, now):
     st, holds = chat_place(p)
     if p["chat"]["state"] == "stopped":
         return True
-    return holds and (not st["chats"] if st["chats"] is not None else st["sessions"] == 0)
+    chats = known_chats(p)
+    return not chats and not p.get("paused") if chats is not None else bool(holds and st["sessions"] == 0)
 
 
 def chat_card(p, now):
@@ -811,23 +842,38 @@ def section(title, note=""):
     return f"<div class=sect><h2>{e(title)}</h2><span>{e(note)}</span></div>"
 
 
+def server_chats(now):
+    """The sessions on this machine itself, in the shape of a project, for what draws chats."""
+    chats = labchat.open_now(labchat.SERVER, now)
+    return {"name": labchat.SERVER, "outside": None, "chat": {"state": "running"}, "open": chats,
+            "paused": labchat.paused(labchat.SERVER, chats, now) if chats is not None else []}
+
+
+def not_counted(places):
+    """A line under the totals for the places whose chats are not in them, or ""."""
+    names = [f"<a class=lk href='/p/{e(p['name'])}'>{e(p['name'])}</a>" for p in places if unknown(p)]
+    return f"<p class='mute small'>Not in these totals, because what their chats do is not known: {', '.join(names)}.</p>" if names else ""
+
+
 def html_overview(projects, now, outside=()):
     notes = [(lvl, f"<b><a href='/p/{e(p['name'])}'>{e(p['name'])}</a></b> · {e(text)}")
              for p in projects for lvl, text in attention(p, now)]
     notes += [(lvl, f"<b><a href='/login'>logins</a></b> · {e(text)}") for lvl, text in login_notes(now)]
     notes.sort(key=lambda x: x[0] != "bad")
-    everywhere = [c for p in [*projects, *outside] for c in open_chats(p, now)]
+    server = server_chats(now)
+    everywhere = [c for p in [*projects, *outside, server] for c in open_chats(p, now)]
     said = [chat_state(c, now)[1] for c in everywhere]
     turn = sum(w in ("your turn", "needs you") for w in said)
     subs = sum(sub_state(a, now) == "working" for c in everywhere for a in c["agents"])
     # Containers from before the chats were listed tell only how many subagents there are.
-    subs += sum(len(chat_place(p)[0]["agents"]) for p in [*projects, *outside] if chat_place(p)[1] and chat_place(p)[0]["chats"] is None)
+    subs += sum(len(chat_place(p)[0]["agents"]) for p in [*projects, *outside] if known_chats(p) is None and chat_place(p)[1])
 
     def tile(k, v, note):
         return f"<div class='card tile'><div class=k>{k}</div><div class=v>{v}</div><div class=s>{note}</div></div>"
 
     body = ["<div class='grid tiles'>", tile("Chats working", sum("working" in w for w in said), f"of {len(said)} open"),
             tile("Your turn", turn, "for you" if turn else "nothing waits"), tile("Subagents", subs, "working now"), "</div>",
+            not_counted([*projects, *outside]),
             alerts_card(notes, fold=min(3, max(1, sum(lvl == "bad" for lvl, _ in notes))))]
     if not projects:
         body.append("<section class=card>No projects yet. Ask the control room to start one.</section>")
@@ -838,6 +884,9 @@ def html_overview(projects, now, outside=()):
         body.append(section("Chats"))
         body.append("<div class='grid projects'>" + "".join(chat_card(p, now) for p in busy) + "</div>" if busy
                     else "<p class=mute>No chat is open in any project.</p>")
+    if server["open"] or server["paused"]:
+        body.append(f"<div class='grid projects'><section class=card><div class=row><h2><a href='/chats/{labchat.SERVER}'>lab server</a></h2></div>"
+                    f"<p class=said>Chats on the machine itself, outside the projects</p>{chats_html(server, now)}</section></div>")
     body.append(f"<a class=logins href='/chats/{labchat.SERVER}'><span>Chats on the lab server →</span><span class=mute>the control room and others outside the projects</span></a>")
     if outside:
         body.append(section("Outside the lab") + "<div class='grid projects'>" + "".join(outside_card(p, now) for p in outside) + "</div>")
@@ -1201,9 +1250,9 @@ def chat_crumbs(place, *more):
 
 
 def open_state(place, now):
-    """{session: its chat} of what a project's container says is open; empty when it does not say."""
+    """{session: its chat} of what is open in a place; empty when that is not known."""
     d = labstat.project_dir(place)
-    p = info(d, now) if d else None
+    p = server_chats(now) if place == labchat.SERVER else info(d, now) if d else None
     return {c["id"]: c for c in open_chats(p, now)} if p and p["chat"] else {}
 
 
@@ -1222,12 +1271,12 @@ def html_chats(place, now):
     told = open_state(place, now)
     rows = []
     for s in every[:labchat.LISTED]:
-        seen = labchat.peek(base, s)
+        seen = labchat.peek(base, s, place)
         if not seen:
             continue
         c = told.get(s["sid"])
         badge = pill(*chat_state(c, now)) if c else pill("running", "writing") if writing(s, now) else ""
-        title = short(labchat.mask(seen[0]), 100) or (c and c["title"]) or "Untitled chat"
+        title = short(labchat.mask(labchat.NAMES.get((place, s["sid"])) or seen[0]), 100) or (c and c["title"]) or "Untitled chat"
         rows.append(f"<a class=pick href='/chat/{e(place)}/{s['sid']}'><span class=row><b>{e(title)}</b>{badge}</span>"
                     f"<span class=when>last wrote {e(stamp(s['mtime']))}</span></a>")
     more = f"<p class='mute small'>The {labchat.LISTED} latest of {len(every)}.</p>" if len(every) > labchat.LISTED else ""
@@ -1244,7 +1293,7 @@ HIDES = ("<p class='mute small'>What looks like a key, token or password is show
 
 def html_silent(place, c, now):
     """A chat that is open and has no transcript yet: Claude Code writes the file with the first message."""
-    title = short(labchat.mask(opened_title(c)), 140)
+    title = short(labchat.mask(opened_title(c, place)), 140)
     link = f"<div class=acts2><a href='{e(c['url'])}' target=_blank rel='noopener noreferrer'>open in Claude ↗</a></div>" if c["url"] else ""
     body = (f"<div class=read data-chat><section class=card><div class=row><h2 class=plain>{e(title)}</h2>{pill(*chat_state(c, now))}</div>{link}"
             "<p class=mute>Nothing has been said in this chat yet. Its messages appear here by themselves.</p></section></div>")
@@ -1270,9 +1319,9 @@ def html_chat(place, sid, agent, what, call, start, now):
         live = not a["finished"] and now - a["moved"] < QUIET
     else:
         live = chat_state(c, now)[1] in ("working", "needs you") if c else writing(s, now)
-    chat_title = (labchat.peek(base, s) or ("",))[0] or (c and c["title"]) or "Untitled chat"
+    chat_title = labchat.NAMES.get((place, sid)) or (labchat.peek(base, s, place) or ("",))[0] or (c and c["title"]) or "Untitled chat"
     with labchat.transcript(base, a["parts"] if a else (*s["parts"], sid + ".jsonl")) as (fd, tr):
-        title = short(labchat.mask((a["task"] or a["role"]) if a else tr.name() or chat_title), 140)
+        title = short(labchat.mask((a["task"] or a["role"]) if a else tr.name(place) or chat_title), 140)
         view = labchat.View(url, chat_url, fd, tr, subs, live)
         up = [f"<a href='{chat_url}'>{e(short(labchat.mask(chat_title), 40))}</a>"] if agent or what else ["chat"]
         if agent:
@@ -1368,7 +1417,12 @@ def info(pdir, now, ttl=2):
     with _cache_lock:
         hit = _cache.get(pdir.name)
         if not hit or now - hit[0] > ttl:
-            hit = _cache[pdir.name] = (now, labstat.project_info(pdir, now, rich=True))
+            p = labstat.project_info(pdir, now, rich=True)
+            if p["chat"] and p["chat"]["state"] == "running":
+                # Without the titles their transcripts give: this is also what /api/status answers.
+                p["open"] = labchat.open_now(pdir.name, now)
+                p["paused"] = labchat.paused(pdir.name, p["open"], now) if p["open"] is not None else []
+            hit = _cache[pdir.name] = (now, p)
         return hit[1]
 
 
@@ -1500,6 +1554,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         m = re.search(r"(?:^|;\s*)theme=([a-z]+)(?:;|$)", self.headers.get("Cookie", ""))
         _request.theme = m.group(1) if m and m.group(1) in THEMES else DEFAULT_THEME
+        _request.reads = not self.closed()
         try:
             if path == "/":
                 return self.send(200, html_overview([info(d, now) for d in labstat.project_dirs()], now, labstat.outside_infos(now)))

@@ -14,7 +14,7 @@ ok() { passed=$((passed + 1)); echo "ok   $*"; }
 
 python3 "$SRC/tests/fixtures.py" "$T/lab"
 cp "$SRC/lab" "$SRC/labstat.py" "$SRC/lablogin.py" "$SRC/labdash.py" "$SRC/labchat.py" "$T/lab/"; : > "$T/lab/lab.conf"
-export LAB_ROOT="$T/lab" LAB_DOCKER="$T/lab/docker"
+export LAB_ROOT="$T/lab" LAB_DOCKER="$T/lab/docker" LAB_PROC="$T/lab/proc"
 printf 'GITHUB_TOKEN=plainword-from-the-lab\n' > "$T/lab/secrets/github.env"
 python3 "$T/lab/labstat.py" serve --port "$PORT" 2> "$T/server.log" &
 SERVER=$!
@@ -133,10 +133,10 @@ curl -s -H 'Accept-Encoding: gzip' "$U$G" | gzip -dc | grep >/dev/null 'half a r
 ok "long chats open at their end with a way back, long outputs are cut, and a chat that goes on is followed"
 
 # --- this machine's own sessions, and hiding secrets
-python3 - "$SRC/tests" "$CLAUDE_CONFIG_DIR" "$T/secrets.txt" <<'PY'
+python3 - "$SRC/tests" "$CLAUDE_CONFIG_DIR" "$T/secrets.txt" "$T/lab" <<'PY'
 import sys, time
 sys.path.insert(0, sys.argv[1])
-from fixtures import Talk
+from fixtures import Talk, process, session
 key = "-----BEGIN OPENSSH " + "PRIVATE KEY-----\n" + "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ\n" * 3 + "-----END OPENSSH " + "PRIVATE KEY-----"
 hide = {"sk-" + "ant-oat01-abcdefghijklmnop": "{}", "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1": "remote {} set", "plainword-from-the-lab": "it was {}, he said",
         "s3cretpw": "postgres://app:{}@db/x", "Tr0ub4dor": 'password: "{}"', "correcthorse": "DB_PASSWORD={}", "abc123def456ghi": "Authorization: Bearer {}",
@@ -144,6 +144,9 @@ hide = {"sk-" + "ant-oat01-abcdefghijklmnop": "{}", "ghp_" + "a1B2c3D4e5F6g7H8i9
 keep = ["max_tokens: 4096", "TOKEN = rnd.token_urlsafe(32)", "password=$DB_PASSWORD", "secrets/worker.env", "the token is read by the lab", "https://example.org/a:b@c"]
 open(sys.argv[3], "w").write("\n".join(x for x in hide if "\n" not in x))
 t = Talk(sys.argv[2], "00000009-0000-4000-8000-000000000000", int(time.time()) - 50, folder="-srv-lab")
+process(sys.argv[4], 77, 555)
+session(sys.argv[2], 77, 555, "00000009-0000-4000-8000-000000000000", "busy", 5)
+session(sys.argv[2], 41, 1001, "00000008-0000-4000-8000-000000000000", "busy", 5)   # that process is one of a container
 t.you("Control room question")
 t.say("\n".join(keep))
 for n, (x, how) in enumerate(hide.items()):
@@ -155,6 +158,10 @@ t.result("e", "ok", told={"type": "create", "filePath": "/x/key", "content": key
 PY
 S=/chat/_server/00000009-0000-4000-8000-000000000000
 get /chats/_server | grep >/dev/null 'Control room question' || fail "the server's own chats are not listed"
+sleep 2.1   # the list of processes is read every two seconds
+get / > "$T/out"
+[ "$(grep -o "<b>[^<]*</b><span class='pill p-live'><i>●</i>working" "$T/out" | grep -c 'Control room question')" = 1 ] && grep -q '>lab server</a>' "$T/out" \
+  && ! grep -q '00000008-' "$T/out" || fail "the server's own open chat is not on the overview"
 for path in "$S" "$S/changes" "$S/tool/c1" "$S/tool/e"; do
   get "$path" > "$T/out"; ! grep -nFf "$T/secrets.txt" "$T/out" || fail "$path shows a secret"
 done

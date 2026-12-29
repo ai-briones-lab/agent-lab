@@ -223,6 +223,8 @@ def flat(c):
 
 
 _REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>\s*", re.S)
+_ATTACHED = re.compile(r'(?:@"[^"\n]*"\s*)+(?=<wake\b)')      # files that came with a message stand before it
+_FILE = re.compile(r"<attachment\b[^>]*?\bkind=\"(\w+)\"[^>]*?\bname=\"([^\"]*)\"[^>]*>(?:\s*</attachment>)?")
 _WAKE = re.compile(r"<message\b[^>]*\btrust=\"principal\"[^>]*>(.*?)</message>", re.S)
 _CITED = re.compile(r"<cited\b[^>]*\bauthor=\"user\"[^>]*>(.*?)</cited>", re.S)
 _COMMAND = re.compile(r"<command-name>(.*?)</command-name>", re.S)
@@ -241,7 +243,7 @@ def heard(row):
     else:
         text, origin, meta = flat([b for b in content(row) if b.get("type") != "tool_result"]), row.get("origin"), row.get("isMeta")
     kind = origin.get("kind") if isinstance(origin, dict) else None
-    text = _REMINDER.sub("", text).strip()
+    text = _ATTACHED.sub("", _REMINDER.sub("", text).strip(), count=1)
     if not text:
         return None
     if row.get("isCompactSummary"):
@@ -252,7 +254,7 @@ def heard(row):
     if _ASKED.match(text):
         return "room", "", _ASKED.sub("", text, count=1) or text
     if kind == "human" or (kind is None and not meta and not text.startswith("<")):
-        said = [html.unescape(x).strip() for x in _WAKE.findall(text)] if text.startswith("<wake") else []
+        said = [html.unescape(_FILE.sub(r"[\1: \2]", x)).strip() for x in _WAKE.findall(text)] if text.startswith("<wake") else []
         return "you", "", "\n\n".join(said) or text
     cited = [html.unescape(x).strip() for x in _CITED.findall(text)]
     if text.startswith("<relay"):
@@ -282,6 +284,8 @@ class Transcript:
         self.agents = {}       # tool call -> the subagent it started
         self.said = set()      # a message sent while the agent works is written twice
         self.title = self.named = self.first = self.link = ""
+        self.renamed = self.cited = ""       # of a thread of a Claude project: the title it gave itself, the words it was started for
+        self.thread = self.resolved = False  # whether it is such a thread, and whether it closed itself
 
     def feed(self, fd):
         st = os.fstat(fd)
@@ -327,6 +331,11 @@ class Transcript:
             for b in content(row):
                 if b.get("type") == "tool_use":
                     self.uses[str(b["id"])] = at
+                    given = b["input"] if isinstance(b.get("input"), dict) else {}
+                    if str(b.get("name")).endswith("__rename_thread") and isinstance(given.get("title"), str):
+                        self.renamed = given["title"]
+                    elif str(b.get("name")).endswith("__set_thread_resolved"):
+                        self.resolved = given.get("resolved") is True
                     if b.get("name") in ("Edit", "Write"):
                         self.writes.add(str(b["id"]))
                     show = True
@@ -352,11 +361,26 @@ class Transcript:
                     return
                 self.said.add(mark)
                 self.rows.append(at)
-                if said[0] != "note" and not said[2].startswith("/") and not self.first:
-                    self.first = short(said[2], 200)
+                if said[0] == "note":
+                    if said[2].startswith(("<relay", "<project_claude_message")):
+                        self.thread = True
+                        words = _CITED.search(said[2])
+                        self.cited = self.cited or (short(html.unescape(words.group(1)), 200) if words else "")
+                    return
+                if said[0] == "you":
+                    self.resolved = False      # the human wrote again
+                    self.thread = self.thread or '<message trigger="true"' in flat(row["message"]["content"] if kind == "user" else row["attachment"].get("prompt"))
+                if not said[2].startswith("/") and not self.first:
+                    self.first = short(re.sub(r"\[(?:image|file): [^\]\n]*\]", "", said[2]), 200)
 
-    def name(self):
-        return self.named or self.title or self.first
+    def name(self, place=""):
+        return next((x for x in (self.renamed, self.named, self.title, self.first, self.cited) if x and not says_little(place, x)), "")
+
+
+def says_little(place, title):
+    """Whether a title is only the project's name, as the Claude app gives it to a chat nobody named
+    ("Recipe-box", "recipe-box-graceful-unicorn")."""
+    return bool(place and re.fullmatch(re.escape(place) + r"(?:-[a-z]+-[a-z]+(?:-\d+)?)?", title.strip().replace(" ", "-"), re.I))
 
 
 def read_row(fd, at):
@@ -378,7 +402,7 @@ def transcript(base, parts):
         with _index_lock:
             tr = _index.pop(key, None) or Transcript()
             _index[key] = tr
-            while len(_index) > 24:
+            while len(_index) > 48:
                 _index.popitem(last=False)
         with tr.lock:
             tr.feed(fd)
@@ -388,7 +412,7 @@ def transcript(base, parts):
 _peeked = {}
 
 
-def peek(base, s):
+def peek(base, s, place=""):
     """(title, link) of a session for a list, from the two ends of its file; None when nobody spoke in it."""
     key = (str(base), s["parts"], s["sid"])
     hit = _peeked.get(key)
@@ -405,12 +429,134 @@ def peek(base, s):
                     tr.take(json.loads(line), (0, 0))
                 except ODD:
                     continue
-        out = (tr.name(), tr.link) if tr.rows or tr.name() else None
+        out = (tr.name(place), tr.link) if tr.rows or tr.name() else None
     except OSError:
         pass
     if len(_peeked) > 2000:
         _peeked.clear()
     _peeked[key] = ((s["mtime"], s["size"]), out)
+    return out
+
+
+# ---------------------------------------------------------------- which chats are open now
+
+DAY = 86400
+_procs, _procs_at, _procs_lock = {}, 0.0, threading.Lock()
+_facts = {}
+NAMES = {}        # (place, session) -> the best title its transcript gives. Text of a chat: only for pages that may show chats
+
+
+def running():
+    """{False: this machine's own processes, True: those in containers}, each as a set of (process id
+    as its own container counts it, its start). The start is counted from the boot, inside and outside alike."""
+    global _procs, _procs_at
+    with _procs_lock:
+        if time.time() - _procs_at > 2:
+            root, found = os.environ.get("LAB_PROC") or "/proc", {False: set(), True: set()}
+            for name in os.listdir(root):
+                if not name.isdigit():
+                    continue
+                try:
+                    with open(f"{root}/{name}/status", "rb") as f:
+                        ids = re.search(rb"^NSpid:\s*(.+)$", f.read(), re.M).group(1).split()
+                    with open(f"{root}/{name}/stat", "rb") as f:     # the name in it may hold spaces and brackets
+                        found[len(ids) > 1].add((int(ids[-1]), f.read().rsplit(b") ", 1)[1].split()[19].decode()))
+                except (OSError, *ODD):
+                    continue                                         # it ended meanwhile
+            _procs, _procs_at = found, time.time()
+        return _procs
+
+
+def facts(base, s, place):
+    """{title, thread, resolved} of a session from its whole transcript, kept until the file changes."""
+    key, seen = (str(base), s["parts"], s["sid"]), (s["mtime"], s["size"])
+    hit = _facts.get(key)
+    if not hit or hit[0] != seen:
+        try:
+            with transcript(base, (*s["parts"], s["sid"] + ".jsonl")) as (_, tr):
+                out = {"title": tr.name(place), "thread": tr.thread, "resolved": tr.resolved}
+        except (OSError, ValueError):
+            out = {"title": (peek(base, s, place) or ("",))[0], "thread": False, "resolved": False}
+        if len(_facts) > 2000:
+            _facts.clear()
+            NAMES.clear()
+        hit = _facts[key] = (seen, out)
+    NAMES[(place, s["sid"])] = hit[1]["title"]
+    return hit[1]
+
+
+def began(base, parts):
+    """When a transcript's first row was written, or None."""
+    try:
+        with opened(base, parts) as fd:
+            m = re.search(rb'"timestamp":\s*"([0-9T:-]{19})', os.pread(fd, 1 << 18, 0))
+        return when({"timestamp": m.group(1).decode()}) or None if m else None
+    except OSError:
+        return None
+
+
+def open_now(place, now):
+    """The chats open in a place, as labstat.read_status tells them, or None when that cannot be known.
+    Claude Code keeps a file per session at work or waiting, <home>/sessions/<process>.json, and leaves
+    it behind when the process dies: one counts while its process runs. Read from here, so a chat
+    container of any age will do."""
+    base, parts = base_dir(place)
+    folder = (*parts[:-1], "sessions")
+    try:
+        with opened(base, folder, True):
+            procs = running()[place != SERVER]
+    except OSError:
+        return None
+    if not procs:
+        return None                  # a container runs, so its processes are hidden from this user
+    every, out = {s["sid"]: s for s in sessions(place)}, {}
+
+    def seconds(v):
+        return int(v / 1000) if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v < 1e15 else None
+
+    for name, st in listing(base, folder):
+        if not re.fullmatch(r"\d+\.json", name) or not stat.S_ISREG(st.st_mode):
+            continue
+        try:
+            with opened(base, (*folder, name)) as fd:
+                row = json.loads(os.read(fd, 1 << 20))
+            sid = row["sessionId"]
+            if row.get("kind") not in (None, "interactive") or not SID_RE.fullmatch(sid) or (int(row["pid"]), str(row["procStart"])) not in procs:
+                continue
+        except (OSError, *ODD):
+            continue
+        link, s, title, subs = str(row.get("bridgeSessionId") or ""), every.get(sid), "", []
+        if s:
+            facts(base, s, place)
+            try:
+                with opened(base, (*s["parts"], sid, "custom-title.json")) as fd:
+                    title = short(str(json.loads(os.read(fd, 1 << 16)).get("customTitle") or ""), 100)
+            except (OSError, *ODD):
+                pass
+            subs = [{"role": short(a["role"], 40), "task": short(a["task"], 100), "finished": a["finished"], "started": began(base, a["parts"]),
+                     "moved": int(a["moved"])} for a in subagents(base, s["parts"], sid) if now - a["moved"] < 3600]
+        out[sid] = {"id": sid, "title": "" if says_little(place, title) else title,
+                    "state": row["status"] if row.get("status") in ("busy", "idle", "waiting") else "",
+                    "started": seconds(row.get("startedAt")), "since": seconds(row.get("statusUpdatedAt")), "active": int(s["mtime"]) if s else None,
+                    "url": "https://claude.ai/code/" + link if labstat.CHAT_RE.fullmatch(link) else "",
+                    "agents": sorted(subs, key=lambda a: (a["finished"], -a["moved"]))[:30]}
+    return list(out.values())[:50]
+
+
+def paused(place, chats, now):
+    """Threads of Claude projects that wrote within a day, did not close themselves and have no process:
+    [{id, active}]. The app ends the process of a silent thread and starts one when a message
+    comes. That a person closed a thread in the app is not written anywhere here."""
+    base, _ = base_dir(place)
+    there = {c["id"] for c in chats}
+    out = []
+    for s in sessions(place):
+        if now - s["mtime"] >= DAY or len(out) == 20:
+            break
+        if s["sid"] not in there:
+            f = facts(base, s, place)
+            if f["thread"] and not f["resolved"]:
+                out.append({"id": s["sid"], "active": int(s["mtime"])})
     return out
 
 

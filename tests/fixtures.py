@@ -2,7 +2,7 @@
 """Builds a fake lab (projects, git history, agent logs, a stub docker) to try the dashboard on.
 
   python3 tests/fixtures.py DIR [--evil]
-  LAB_ROOT=DIR LAB_DOCKER=DIR/docker python3 labstat.py serve
+  LAB_ROOT=DIR LAB_DOCKER=DIR/docker LAB_PROC=DIR/proc python3 labstat.py serve
 
 Everything is dated relative to now, so the pages look alive. --evil adds a project whose
 every agent-controlled string tries to inject HTML.
@@ -379,6 +379,71 @@ def photo_chat(root):
     a.say("Two cards are misread: the 1 in *1/2 cup* is taken for a 7.")
 
 
+def process(root, pid, start, inside=None):
+    """One entry of a made-up /proc (LAB_PROC). inside: the process's number in its container."""
+    d = Path(root) / "proc" / str(pid)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "status").write_text(f"Name:\tclaude\nPid:\t{pid}\nNSpid:\t{pid}" + (f"\t{inside}" if inside else "") + "\n")
+    (d / "stat").write_text(f"{inside or pid} (claude (x) y) S " + " ".join(["0"] * 18) + f" {start} 0 0\n")
+
+
+def session(home, pid, start, sid, status, opened_min, **more):
+    """The file Claude Code keeps of a running session, and leaves behind when its process dies."""
+    d = Path(home) / "sessions"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{pid}.json").write_text(json.dumps({
+        "pid": pid, "sessionId": sid, "procStart": str(start), "kind": "interactive", "status": status, "startedAt": (NOW - opened_min * 60) * 1000,
+        "statusUpdatedAt": (NOW - 300) * 1000, "bridgeSessionId": f"session_01Trail{pid}", **more}))
+
+
+def thread(home, n, words, ago_s, cited=False):
+    """A chat that is a thread of a Claude project: started by the coordinator, with the human's message."""
+    t = Talk(home, f"0000001{n}-0000-4000-8000-000000000000", NOW - ago_s - 7 * 4)
+    t.row(type="user", message={"role": "user", "content": '<relay from="coordinator" reason="spawn">\n<note>Look into it.</note>'
+          + (f'\n<cited id="cmsg_1" author="user">{words}</cited>' if cited else "") + "</relay>"})
+    if not cited:
+        t.you(f'@"/home/chat/uploads/a b.png" <wake reason="mention"><project><message trigger="true" from="human" trust="principal" id="cmsg_1">'
+              f'{words}\n<attachment kind="image" name="a b.png" id="file_1"></attachment></message></project></wake>')
+    return t
+
+
+def trail_map(root):
+    """A project whose chat container is from before the list of chats: its status file has none, and
+    what is open is read from the agent's home and the machine's processes."""
+    chat_project(root, "trail-map", age_h=300, sessions=3)
+    p = root / "projects" / "trail-map"
+    (p / "logs" / "chat" / "status.json").write_text(json.dumps({
+        "format": 1, "name": "trail-map", "written": NOW - 20, "headline": "Offline maps are next", "sessions": 3, "branch": "main",
+        "commit_count": 12, "unpushed": 0, "dirty": 0, "commits": [], "agents": [{"role": "Explore", "task": "Compare tile formats"}]}))
+    home, sid = p / "chat-home" / ".claude", "0000001{}-0000-4000-8000-000000000000".format
+    touch = lambda t, ago_s: os.utime(t.file, (NOW - ago_s, NOW - ago_s))
+    t = thread(home, 1, "Can the map work without a network?", 40)
+    t.call("toolu_r", "mcp__hearthbot__rename_thread", title="Make the map work offline")
+    touch(t, 40)
+    a = Talk(home, sid(1), NOW - 6 * 60, agent="b1")
+    a.meta(agentType="Explore", description="Compare tile formats", toolUseId="toolu_x")
+    a.say("Reading")
+    touch(a, 20)
+    touch(thread(home, 2, "Why is the north arrow &lt;wrong&gt;?", 900), 900)
+    (home / "projects" / "-work" / sid(2)).mkdir()
+    (home / "projects" / "-work" / sid(2) / "custom-title.json").write_text('{"customTitle":"Trail-map","by":"remote"}')
+    touch(thread(home, 3, "Draw contour lines", 500, cited=True), 500)
+    touch(thread(home, 4, "Print a map on paper", 7200), 7200)              # its process ended: paused
+    t = thread(home, 5, "Fix the legend", 7300)
+    t.call("toolu_s", "mcp__hearthbot__set_thread_resolved", resolved=True)       # closed
+    touch(t, 7300)
+    touch(thread(home, 6, "An old thread", 90000), 90000)
+    for pid, start, n, status in ((41, 1001, 1, "busy"), (42, 1002, 2, "idle"), (43, 1003, 3, "waiting")):
+        process(root, 9000 + pid, start, pid)
+        session(home, pid, start, sid(n), status, 90)
+    session(home, 44, 1004, sid(4), "busy", 200)                             # left behind by a dead process
+    process(root, 9045, 7777, 45)
+    session(home, 45, 1005, sid(5), "busy", 200)                             # its number was given to another one
+    process(root, 9046, 1006, 46)
+    session(home, 46, 1006, sid(6), "busy", 200, kind="headless")
+    (home / "sessions" / "47.json").write_text('{"pid": [], "sessionId": 5}')
+
+
 def build(root, evil=False):
     root = Path(root)
     (root / "projects").mkdir(parents=True)
@@ -403,6 +468,7 @@ def build(root, evil=False):
             sub("Explore", f"Look at how others name tags, part {i}", 70, 2700 + i, True) for i in (1, 2, 3)]),
         chat(3, "", "idle", 60 * 50, 86400 * 2, link=False)])
     photo_chat(root)
+    trail_map(root)
     chat_project(root, "garden-bot", age_h=400)
     told(root, "garden-bot", "Watering plan is live", [chat(4, "Frost warning", "idle", 200, 700)])
     chat_project(root, "tax-helper", age_h=900)

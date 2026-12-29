@@ -19,7 +19,7 @@ ok() { passed=$((passed + 1)); echo "ok   $*"; }
 # command before it then fails on the closed pipe every now and then.
 
 python3 "$SRC/tests/fixtures.py" "$T/lab" --evil
-export LAB_ROOT="$T/lab" LAB_DOCKER="$T/lab/docker"
+export LAB_ROOT="$T/lab" LAB_DOCKER="$T/lab/docker" LAB_PROC="$T/lab/proc"
 stat() { python3 "$SRC/labstat.py" "$@"; }
 
 # --- status reads the main branch (the shared repo's HEAD is parked elsewhere)
@@ -128,15 +128,38 @@ assert "/p/tax-helper" in quiet and "/p/old-blog" in quiet and "stopped" in quie
 assert "Left behind" not in page, "a stopped container's subagents are shown"
 assert "/p/pixel-quest" in teams and "/p/recipe-box" not in teams
 tile = lambda k: re.search(k + r"</div><div class=v>(\d+)", page).group(1)
-assert (tile("Chats working"), tile("Your turn"), tile("Subagents")) == ("2", "2", "3"), "with the one of evil-chat"
+assert (tile("Chats working"), tile("Your turn"), tile("Subagents")) == ("3", "4", "4"), "with evil-chat, and trail-map, whose container lists no chats"
 assert "onclick=alert(3)" not in page
 PY
+# A container from before the list of chats: read from the agent's home and the machine's processes.
+python3 - "$T/page" <<'PY' || fail "overview: the chats of an older container"
+import sys
+page = open(sys.argv[1]).read()
+box = page[page.index("/p/trail-map'>"):]
+box = box[:box.index("</section>")]
+at = [box.index(x) for x in ("Draw contour lines</b><span class='pill p-warn'><i>▲</i>needs you", "Why is the north arrow &lt;wrong&gt;?</b><span class='pill p-turn'><i>◆</i>your turn",
+                             "Make the map work offline</b><span class='pill p-live'><i>●</i>working", "Compare tile formats</span><div class=when>Explore · working for", "1 paused thread</summary>",
+                             "Print a map on paper</b><span class='pill p-idle'>")]
+assert at == sorted(at), at
+for no in ("Fix the legend", "An old thread", "Can the map work", "Trail-map", "Chat opened", "a b.png", "not known"):
+    assert no not in box, no
+assert box.count("working</span>") == 1, "a chat without a process is shown at work"
+line = page[page.index("Not in these totals"):]
+line = line[:line.index("</p>")]
+assert "/p/house-docs" in line and line.count("<a ") == 1, line
+PY
+# Where a container could ask, a chat's own words are no title: neither under a foreign name nor in the status.
+curl -s -H 'Host: evil.example' "localhost:$PORT/" > "$T/closed"; get /api/status >> "$T/closed"
+! grep -q 'north arrow\|map work offline\|contour\|on paper' "$T/closed" || fail "a chat's words are shown where the chats are closed"
+grep -q 'Chat opened' "$T/closed" || fail "a chat without a title that may be shown has none"
+ok "chats of a container of any age are shown with their state, subagents and titles; paused ones are apart, unknown ones are named"
+
 get /p/recipe-box > "$T/page"
 for no in 'class=ring' 'Spend (est.)' 'Plan usage' 'Last 24 hours' "class=bar"; do
   ! grep -q "$no" "$T/page" || fail "project page: a project without a team shows a team's $no"
 done
 grep -q 'Import recipes from photos' "$T/page" || fail "project page: chats missing"
-get /p/house-docs | grep >/dev/null '1 chat open.*older than the list of chats' || fail "project page: a container from before the list is not explained"
+get /p/house-docs | grep >/dev/null '1 chat open.*is not known.*One of the two is missing here' || fail "project page: chats that cannot be told are not explained"
 # The logins have a line of their own, not a place among the themes.
 python3 - "$T/page" <<'PY' || fail "the logins are not on a line of their own"
 import re, sys
